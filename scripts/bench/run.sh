@@ -23,7 +23,7 @@
 #                  `clang -O2`. `lat build` did not pass clang any `-O` flag
 #                  until 2026-12-28, so the shipped executable used to be
 #                  clang's `-O0` output and this column answered "how much of the
-#                  gap is the missing optimizer" (`docs/BENCH.md` §2.12). The
+#                  gap is the missing optimizer" (`docs/perf/BENCH.md` §2.12). The
 #                  driver now passes `-O2` (DEVIATIONS D-94), so this column and
 #                  the shipped one should agree: the column is a cheap guard that
 #                  the flag stays, and the `-O0` numbers in the docs are history.
@@ -104,7 +104,7 @@ fi
 # number of calls, which is exponential in the argument). The sizes are picked so
 # the VM spends ~0.1–1 s per benchmark; the ceilings that stop them from being
 # larger — the VM's step budget, its arena, the native stack — are in
-# docs/BENCH.md and in each file's header.
+# docs/perf/BENCH.md and in each file's header.
 BENCHES=(
     "arith:2000000:2000000:checked u64 add + compare per step"
     "fib:28:635621:recursive calls (2·fib(n)−1)"
@@ -342,7 +342,7 @@ How to read this
     `vec`/`deque` stop at 262 144 elements and `string` at ~262 144 appends), and
     the native stack — a loop that builds an aggregate allocates an `alloca` per
     iteration at `-O0` and dies at ~131 000 (DEVIATIONS D-91).
-  * docs/BENCH.md explains the measurements and the two defects found by
+  * docs/perf/BENCH.md explains the measurements and the two defects found by
     measuring (D-90, D-91). Benchmarks are not part of the language: SPEC §15
     defers them, so this is a comparison tool, not a language feature.
 EOF

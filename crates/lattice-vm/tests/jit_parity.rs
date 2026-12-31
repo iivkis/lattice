@@ -1,4 +1,4 @@
-//! The two executors of `docs/JIT.md` §7 must agree.
+//! The two executors of `docs/perf/JIT.md` §7 must agree.
 //!
 //! A compiled body is only enabled when the whole loop is in it — the check
 //! `fast::plan_function` makes — but "the plan was accepted" is not evidence that
@@ -12,6 +12,7 @@
 //! crosses an edge on every iteration) with a call inside it (so the body cannot
 //! be a single region and the call's answer has to come back into a lane).
 
+use lattice_ast::core::FloatTy;
 use lattice_ast::Hash;
 use lattice_lir::lir::{LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy, LirValue};
 use lattice_vm::machine::Machine;
@@ -368,7 +369,7 @@ fn a_loop_that_leaks_into_an_uncompiled_region_is_not_entered() {
                 vec![(2, u64ty())],
                 vec![LirInstr::Const(
                     lattice_ast::core::LitVal::Float(2.5),
-                    LirTy::Float { bits: 64 },
+                    LirTy::float(FloatTy::F64),
                 )],
                 vec![Some(9)],
                 LirTerm::Jmp {
@@ -536,7 +537,7 @@ fn a_trap_inside_machine_code_reports_the_interpreters_trap() {
     );
 }
 
-/// A call from the interpreter into a compiled body (J5, `docs/JIT.md` §6), and
+/// A call from the interpreter into a compiled body (J5, `docs/perf/JIT.md` §6), and
 /// the recursion that call starts: both executors answer the same, and the JIT's
 /// counters say the *whole* recursion stayed in machine code.
 ///
@@ -584,6 +585,165 @@ fn a_call_into_a_compiled_body_answers_what_the_interpreter_answers() {
 /// limit was checked (DEVIATIONS D-102). So only the compiled side is asserted
 /// here — the parity that matters, that the trap is the interpreter's own, is the
 /// `Trap::CallDepth` it reports.
+/// Smart tier-up (`LAT_JIT` unset, `docs/perf/JIT.md` J4): a loop with a handful
+/// of iterations interprets to the same answer and compiles nothing - the
+/// compilation would cost more than the loop it could save.
+#[test]
+fn smart_tier_up_leaves_a_short_loop_interpreted() {
+    let program = program();
+    let mut machine = Machine::new(&program);
+    machine.enable_smart_jit();
+    let out = machine
+        .run("main", vec![Value::Int(1)])
+        .expect("the program runs");
+    assert_eq!(out.rets, vec![Value::Int(1023)]);
+    let stats = machine.jit_stats().expect("counting").clone();
+    assert_eq!(stats.entries, 0, "a short loop was compiled: {stats:?}");
+    assert_eq!(stats.compiled, 0, "a short loop was compiled: {stats:?}");
+    assert!(stats.tier_deferred > 0, "nothing was deferred: {stats:?}");
+}
+
+/// The same loop grown past the threshold: interpretation banks its steps,
+/// the chain hands back at a region boundary, and the rest runs compiled -
+/// to the interpreter's answer.
+#[test]
+fn smart_tier_up_compiles_a_long_loop_and_answers_the_same() {
+    let f = LirFn {
+        name: "main".into(),
+        core_hash: Hash::zero(),
+        hash: Hash::zero(),
+        params: vec![(0, u64ty()), (1, u64ty())],
+        rets: vec![u64ty()],
+        entry: 0,
+        regions: vec![
+            region(
+                0,
+                vec![(0, u64ty()), (1, u64ty())],
+                vec![LirInstr::BinK {
+                    op: "cmp:Lt".into(),
+                    lhs: 1,
+                    k: lattice_ast::core::LitVal::Int(100_000),
+                    lit_ty: u64ty(),
+                    ty: LirTy::Bool,
+                }],
+                vec![Some(2)],
+                LirTerm::Br {
+                    cond: 2,
+                    then_args: vec![0, 1],
+                    then_region: 1,
+                    else_args: vec![0, 1],
+                    else_region: 2,
+                },
+            ),
+            region(
+                1,
+                vec![(3, u64ty()), (4, u64ty())],
+                vec![
+                    LirInstr::Bin {
+                        op: "addTrap".into(),
+                        lhs: 3,
+                        rhs: 4,
+                        ty: u64ty(),
+                    },
+                    LirInstr::BinK {
+                        op: "addNocheck".into(),
+                        lhs: 4,
+                        k: lattice_ast::core::LitVal::Int(1),
+                        lit_ty: u64ty(),
+                        ty: u64ty(),
+                    },
+                ],
+                vec![Some(5), Some(6)],
+                LirTerm::Jmp {
+                    target: 0,
+                    args: vec![5, 6],
+                },
+            ),
+            region(
+                2,
+                vec![(7, u64ty()), (8, u64ty())],
+                Vec::new(),
+                Vec::new(),
+                LirTerm::Ret(vec![7], Vec::new()),
+            ),
+        ],
+        is_poll: false,
+        state_slots: Vec::new(),
+        calls: Vec::new(),
+    };
+    let program = LirProgram {
+        functions: vec![f],
+        ..LirProgram::default()
+    };
+    let interpreted = {
+        let mut machine = Machine::new(&program);
+        machine.disable_jit();
+        machine
+            .run("main", vec![Value::Int(0), Value::Int(0)])
+            .expect("the interpreter runs it")
+            .rets
+    };
+    let mut machine = Machine::new(&program);
+    machine.enable_smart_jit();
+    let compiled = machine
+        .run("main", vec![Value::Int(0), Value::Int(0)])
+        .expect("smart tier-up runs it");
+    assert_eq!(compiled.rets, interpreted);
+    // 0 + 1 + ... + 99999
+    assert_eq!(compiled.rets, vec![Value::Int(4_999_950_000)]);
+    let stats = machine.jit_stats().expect("counting").clone();
+    assert!(
+        stats.tier_compiled >= 1,
+        "the long loop never tiered up: {stats:?}"
+    );
+    assert!(stats.entries > 0, "no step ran compiled: {stats:?}");
+    assert_eq!(stats.traps, 0, "machine code trapped: {stats:?}");
+}
+
+/// Shallow recursion in smart mode stays interpreted (the bank never clears
+/// the threshold, and the depth guard never fires), answering the same.
+#[test]
+fn smart_tier_up_leaves_shallow_recursion_interpreted() {
+    let program = call_program();
+    let mut machine = Machine::new(&program);
+    machine.enable_smart_jit();
+    // Twenty levels: below the depth guard (32) and far below the bank
+    // threshold, so nothing compiles.
+    let out = machine
+        .run("main", vec![Value::Int(20)])
+        .expect("the program runs");
+    assert_eq!(out.rets, vec![Value::Int(20)]);
+    let stats = machine.jit_stats().expect("counting").clone();
+    assert_eq!(
+        stats.entries, 0,
+        "shallow recursion was compiled: {stats:?}"
+    );
+    assert!(stats.tier_deferred > 0, "nothing was deferred: {stats:?}");
+}
+
+/// Deep recursion in smart mode compiles at the depth guard instead of
+/// spending hundreds of interpreted frames on the host stack (D-102), and
+/// then traps on the frame pool exactly where eager mode does.
+#[test]
+fn smart_tier_up_compiles_deep_recursion_before_the_host_stack() {
+    let program = call_program();
+    let mut machine = Machine::new(&program);
+    machine.enable_smart_jit();
+    let err = machine
+        .run("main", vec![Value::Int(300)])
+        .expect_err("the depth trap fires");
+    let text = format!("{err:?}");
+    assert!(
+        text.contains("call depth limit exceeded"),
+        "the trap is not the interpreter's call-depth trap: {text}"
+    );
+    let stats = machine.jit_stats().expect("counting").clone();
+    assert!(
+        stats.tier_compiled >= 1,
+        "deep recursion never compiled: {stats:?}"
+    );
+}
+
 #[test]
 fn a_recursion_past_the_pool_traps_instead_of_running_off_it() {
     let limit = call_depth_regions();

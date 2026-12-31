@@ -1,7 +1,7 @@
 //! `lat build --target lbc` and `lat run x.latb` (§11.4, §15.2): the producer and
 //! the consumer of the VM's own artifact.
 //!
-//! The payload is the executable LIR program (`docs/BENCH.md` §2.16), so the trust
+//! The payload is the executable LIR program (`docs/perf/BENCH.md` §2.16), so the trust
 //! step is linear: the container decodes it, re-encodes it to prove the bytes are
 //! canonical, recomputes each function's content address, and validates SSA, edges,
 //! types and the aggregate table (`lattice_lir::payload::verify`). The `lir_hash`
@@ -156,10 +156,11 @@ fn an_edited_payload_is_refused_rather_than_run() {
 }
 
 #[test]
-fn a_source_payload_from_an_older_producer_still_runs() {
-    // The payload kind is a property of the payload, not of the container: a
-    // bundle written before this form existed must still load, and then the old
-    // trust step (re-derive both hashes from source) is what runs.
+fn a_source_payload_from_an_older_producer_is_refused() {
+    // No-legacy (D-126): the source payload form was removed. A bundle
+    // whose payload is checked source instead of LIR is refused, not
+    // re-derived through the frontend — `lat build --target lbc` writes
+    // the only form there is.
     let dir = project("legacy", &[]);
     lat(
         &dir,
@@ -167,11 +168,13 @@ fn a_source_payload_from_an_older_producer_still_runs() {
     );
     let bytes = std::fs::read(dir.join("add.latb")).unwrap();
     let mut container = Container::parse(&bytes).expect("parse");
-    container.payload = lattice_vm::container::payload_of_source(PROGRAM);
+    let mut payload = lattice_vm::container::PAYLOAD_VERSION.to_vec();
+    payload.extend_from_slice(PROGRAM.as_bytes());
+    container.payload = payload;
     std::fs::write(dir.join("add.latb"), container.encode()).unwrap();
     let (code, text) = code_and_text(&lat(&dir, &["run", "add.latb"]));
-    assert_eq!(code, 0, "{text}");
-    assert_eq!(text.trim(), "42", "{text}");
+    assert_ne!(code, 0, "{text}");
+    assert!(text.contains("E8001/PAYLOAD"), "{text}");
 }
 
 #[test]
@@ -288,4 +291,78 @@ fn garbage_bytes_are_not_a_container() {
     let (code, text) = code_and_text(&lat(&dir, &["run", "junk.latb"]));
     assert_eq!(code, 1, "{text}");
     assert!(text.contains("E8001"), "{text}");
+}
+
+/// Indirect calls (D-93) have a payload form: a bundle whose program calls
+/// through a `FnPtr` word is built, carried, and runs from the bundle with the
+/// same answer the VM gives the source (`apply_twice(sq, 3)` = 101).
+#[test]
+fn an_indirect_call_has_a_payload_form_and_runs_from_the_bundle() {
+    let src = "pub fn sq(x: u64) -> u64 { x * x }\n\n\
+               pub fn apply_twice(f: FnPtr[u64], x: u64) -> u64 {\n\
+               \x20 let a = f(x);\n\
+               \x20 let b = f(a + 1u64);\n\
+               \x20 b + 1u64\n\
+               }\n\n\
+               pub fn main() -> i64 {\n\
+               \x20 apply_twice(sq, 3u64) as i64\n\
+               }\n";
+    let dir = project("indirect", &[]);
+    std::fs::write(dir.join("add.lat"), src).unwrap();
+    let (code, text) = code_and_text(&lat(
+        &dir,
+        &["build", "--target", "lbc", "-o", "add.latb", "add.lat"],
+    ));
+    assert_eq!(code, 0, "{text}");
+    let (code, text) = code_and_text(&lat(&dir, &["run", "add.latb"]));
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("101"), "the bundle must answer 101: {text}");
+}
+
+/// The payload verifier applies the agreement rule to the decoded program: a
+/// word that names a function the program does not contain is refused, not run.
+#[test]
+fn a_payload_whose_word_names_no_function_is_refused() {
+    use lattice_lir::lir::LirInstr;
+    let src = "pub fn sq(x: u64) -> u64 { x * x }\n\n\
+               pub fn apply_twice(f: FnPtr[u64], x: u64) -> u64 {\n\
+               \x20 let a = f(x);\n\
+               \x20 let b = f(a + 1u64);\n\
+               \x20 b + 1u64\n\
+               }\n\n\
+               pub fn main() -> i64 { apply_twice(sq, 3u64) as i64 }\n";
+    let dir = project("ghost-word", &[]);
+    std::fs::write(dir.join("add.lat"), src).unwrap();
+    let (code, text) = code_and_text(&lat(
+        &dir,
+        &["build", "--target", "lbc", "-o", "add.latb", "add.lat"],
+    ));
+    assert_eq!(code, 0, "{text}");
+    let bytes = std::fs::read(dir.join("add.latb")).unwrap();
+    let container = Container::parse(&bytes).expect("parse");
+    let body = container
+        .payload
+        .strip_prefix(b"FORMAT_VERSION=3\n".as_slice())
+        .expect("version prefix")
+        .strip_prefix(lattice_lir::payload::MAGIC)
+        .expect("kind line");
+    let mut program = lattice_lir::payload::decode(body).expect("decode");
+    lattice_lir::payload::verify(body, &program).expect("the honest bundle verifies");
+
+    let mut renamed = 0;
+    for f in &mut program.functions {
+        for r in &mut f.regions {
+            for ins in &mut r.instrs {
+                if let LirInstr::FnAddr { symbol, .. } = ins {
+                    *symbol = "ghost".into();
+                    renamed += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(renamed, 1, "the program takes one address");
+    let edited = lattice_lir::payload::encode(&program).expect("encode");
+    let err = lattice_lir::payload::verify(&edited, &program)
+        .expect_err("a word naming no function must be refused");
+    assert_eq!(err.subcode, Some("FNPTR_SIGNATURE"), "{}", err.message);
 }

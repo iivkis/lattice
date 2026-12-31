@@ -11,12 +11,10 @@ fn word(text: &str) -> own String {
     out.push_str(text);
     out
 }
-
 pub fn main() -> i64 {
     let mut v: own Vec[own String] = Vec::new();
     v.push(word("hello"));
     v.push(word("world!"));
-
     let first = v.len() as i64;
     let popped = match v.pop() {
         Some(s) => s,
@@ -24,7 +22,6 @@ pub fn main() -> i64 {
     };
     let popped_len = popped.len() as i64;
     popped.free();
-
     let removed = match v.remove(0) {
         Some(s) => s,
         None => String::new(),
@@ -32,21 +29,17 @@ pub fn main() -> i64 {
     let removed_len = removed.len() as i64;
     removed.free();
     let after = v.len() as i64;
-
     v.clear();
     v.push(word("xy"));
     let refilled = v.len() as i64;
-
     let mut outer: own Vec[own Vec[own String]] = Vec::new();
     outer.push(v);
     let nested = outer.len() as i64;
     outer.free();
-
-    let ok = first == 2
-        && popped_len == 6
-        && removed_len == 5
-        && after == 0
-        && refilled == 1
-        && nested == 1;
-    if ok { 87 } else { 13 }
+    let ok = first == 2 && popped_len == 6 && removed_len == 5 && after == 0 && refilled == 1 && nested == 1;
+    if ok {
+        87
+    } else {
+        13
+    }
 }

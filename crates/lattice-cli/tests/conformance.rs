@@ -9,11 +9,19 @@ use std::process::Command;
 /// Arithmetic over the boundary classes accounted for 13266 cells; D-71 added the
 /// comparison family (8/32/64-bit, signed and unsigned) and the shift family
 /// (`0`, `1`, `bits-1` amounts), which is 684 more, and the fast mode adds the
-/// reduction cells. The numbers are pinned because "the matrix is green" means
-/// nothing if the matrix shrank: a cell that quietly disappears is a check that
-/// stopped happening.
-const CELLS_STRICT: usize = 14161;
-const CELLS_FAST: usize = 14623;
+/// reduction cells. D-13 then extended every float family to `f16` and `bf16`:
+/// the float family (6165 cells per format), float→int casts (60), int→float
+/// casts (18 per target) and the strict reductions (18), twice over — 12522
+/// more strict cells, plus the fast-bound and γ samples for the two formats.
+/// The numbers are pinned because "the matrix is green" means nothing if the
+/// matrix shrank: a cell that quietly disappears is a check that stopped happening.
+///
+/// The D-11 audit (2026-12-30) added the families the matrix had never
+/// enumerated — bitwise logic and `min`/`max`/`mid` rows in the int family,
+/// the `negTrap`/`negNocheck` family, float→float casts and int→int casts:
+/// +827 cells in both modes (27510 strict, 28434 fast).
+const CELLS_STRICT: usize = 27510;
+const CELLS_FAST: usize = 28434;
 
 fn lat(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_lat"))
@@ -60,6 +68,7 @@ fn json_has_the_contract_fields() {
             "{out}"
         );
         assert!(out.contains("\"unchecked\":[]"), "{out}");
+        assert!(out.contains("\"aarch64_compiled\":true"), "{out}");
     } else {
         assert!(out.contains("\"status\":\"unchecked\""), "{out}");
         assert!(out.contains("\"native_checked\":0"), "{out}");
@@ -100,6 +109,7 @@ fn missing_clang_is_unchecked_not_a_failure() {
     assert!(out.contains("\"status\":\"unchecked\""), "{out}");
     assert!(out.contains("\"failed\":0"), "{out}");
     assert!(out.contains("\"native_checked\":0"), "{out}");
+    assert!(out.contains("\"aarch64_compiled\":false"), "{out}");
     assert!(out.contains("no clang on PATH"), "{out}");
     std::fs::remove_dir_all(empty).unwrap();
 }

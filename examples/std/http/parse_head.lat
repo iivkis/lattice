@@ -1,0 +1,16 @@
+//! example: std::http::parse_head
+//! expect: exit 0
+use std::http::parse_head;
+pub fn main() -> i64 eff() cost(time <= 100000, work <= 100000, mem <= 8192) {
+    let v = r"POST /submit?q=1 HTTP/1.1
+Host: example.test
+Content-Length: 5
+
+hello".as_bytes();
+    let h = parse_head(v);
+    if h.ok && h.method.len() == 4u64 && h.target.len() == 11u64 && h.head_len == 68u64 && h.content_length == 5u64 {
+        0
+    } else {
+        1
+    }
+}

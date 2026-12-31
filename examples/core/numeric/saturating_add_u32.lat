@@ -1,0 +1,10 @@
+//! example: core::numeric::saturating_add_u32
+//! expect: exit 0
+use core::numeric::saturating_add_u32;
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 8, work <= 8, mem <= 8) {
+    if saturating_add_u32(4294967295u32, 1u32) == 4294967295u32 {
+        0
+    } else {
+        1
+    }
+}

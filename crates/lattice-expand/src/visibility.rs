@@ -177,8 +177,8 @@ pub(crate) enum Sight<'a> {
 /// silent skip.
 fn walk_item(item: &Item, f: &mut dyn FnMut(Sight)) {
     match &item.kind {
-        ItemKind::Use(_) | ItemKind::Syntax(_) | ItemKind::Macro(_) => {}
-        ItemKind::MacroInvoke { .. } => {}
+        ItemKind::Use(_) | ItemKind::Surface(_) => {}
+        ItemKind::SurfaceInvoke { .. } => {}
         ItemKind::Mod(m) => {
             if let Some(inner) = &m.items {
                 for member in inner {
@@ -337,15 +337,7 @@ fn walk_type(t: &lattice_ast::surface::Type, f: &mut dyn FnMut(Sight)) {
                 walk_type(ty, f);
             }
         }
-        TypeKind::Impl(bounds) => {
-            for bound in bounds {
-                walk_bound(bound, f);
-            }
-        }
-        TypeKind::Exists { ty, body, .. } => {
-            walk_type(ty, f);
-            walk_type(body, f);
-        }
+        TypeKind::Some(bound) | TypeKind::Any(bound) => walk_bound(bound, f),
         TypeKind::Unit | TypeKind::Never => {}
     }
 }

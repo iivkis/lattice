@@ -4,12 +4,12 @@
 //! aggregate SSA type, so `repr("C")` layout is carried by the byte offsets in
 //! `getelementptr`, exactly as the layout module computed them.
 
-use lattice_ast::core::Decay;
+use lattice_ast::core::{Decay, FloatTy};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
 use lattice_lir::exports::CStruct;
 use lattice_lir::lir::{
-    multi_return_layout, reduction_plan, LirFn, LirInstr, LirProgram, LirTerm, LirTy,
+    multi_return_layout, reduction_plan, FfiParamMode, LirFn, LirInstr, LirProgram, LirTerm, LirTy,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -59,6 +59,7 @@ enum TrapHelperOp {
     Sub,
     Mul,
     Neg,
+    Div,
 }
 
 impl TrapHelperOp {
@@ -68,6 +69,7 @@ impl TrapHelperOp {
             TrapHelperOp::Sub => "sub",
             TrapHelperOp::Mul => "mul",
             TrapHelperOp::Neg => "neg",
+            TrapHelperOp::Div => "div",
         }
     }
 }
@@ -109,6 +111,12 @@ struct Emitter {
     /// signature to select the caller-owned aggregate ABI; a builtin with the
     /// same SSA shape must not accidentally be changed.
     internal_returns: std::collections::BTreeMap<String, Vec<LirTy>>,
+    /// Segmented (poll) functions and every spawnable target, keyed by name
+    /// and `#hash` spellings (D-104 native poll protocol). A plain call to a
+    /// poll function runs it through `lat_run_poll`; a nursery spawn hands
+    /// its tick to the scheduler. Non-poll spawn targets are keyed too, with
+    /// `is_poll = false` (their tick is a generated adapter).
+    poll_sigs: std::collections::BTreeMap<String, PollSig>,
     /// String/bytes literal payloads interned as module-level constants, keyed
     /// by their bytes.  Identifier is the `@lat_str_N` suffix, so identical
     /// literals share one object and pointer identity keeps meaning value
@@ -137,6 +145,60 @@ struct Emitter {
 /// an allocated one and `lat_free` can tell that the object is not owned.
 const LIT_HEADER_BYTES: usize = 64;
 const LIT_STATIC_MAGIC: u64 = 0x4c41_5453;
+
+/// The `float`/`double` → `bfloat` narrowing libcalls, defined in the module
+/// (hidden linkage, kept by `llvm.used`) whenever the IR mentions `bfloat`.
+/// Hidden rather than internal so that C compiled by clang in the same link
+/// — the conformance harness, any runtime glue — can bind its own bf16
+/// conversions to the same definition, while the symbol still never reaches
+/// a shared object's dynamic table.
+///
+/// On a target without native bf16 (x86-64 without AVX512-BF16, RISC-V
+/// without Zvfbfmin) LLVM legalises every bf16 operation to widen-to-`f32`,
+/// operate, then call `__truncsfbf2` — a symbol several compiler-runtimes
+/// simply do not ship yet, which turned a correct module into an
+/// "undefined symbol" at link time (D-13). The narrowing itself is nine
+/// integer instructions: add the round-to-nearest-even bias to the `f32`
+/// bit pattern and take the top half, with NaNs canonicalised to a quiet
+/// NaN of the same sign and infinities falling out of the carry into the
+/// exponent. Defining it here makes the answer independent of which
+/// compiler-rt the host happens to link; on a target with native bf16 the
+/// backend never calls it and the body is dead weight of a few bytes.
+const BF16_NARROWING_LIBCALLS: &str = r#"
+define hidden bfloat @__truncsfbf2(float %f) {
+entry:
+  %bits = bitcast float %f to i32
+  %exp = lshr i32 %bits, 23
+  %exp8 = and i32 %exp, 255
+  %frac = and i32 %bits, 8388607
+  %hasfrac = icmp ne i32 %frac, 0
+  %isnan = and i1 %hasfrac, true
+  %expall = icmp eq i32 %exp8, 255
+  %isnan2 = and i1 %expall, %hasfrac
+  %sign16 = and i32 %bits, -2147483648
+  %signshift = lshr i32 %sign16, 16
+  %nan16 = or i32 %signshift, 32704
+  %lsb = lshr i32 %bits, 16
+  %lsb1 = and i32 %lsb, 1
+  %bias = add i32 %lsb1, 32767
+  %rounded = add i32 %bits, %bias
+  %shifted = lshr i32 %rounded, 16
+  %normal = and i32 %shifted, 65535
+  %result = select i1 %isnan2, i32 %nan16, i32 %normal
+  %r16 = trunc i32 %result to i16
+  %rbf = bitcast i16 %r16 to bfloat
+  ret bfloat %rbf
+}
+
+define hidden bfloat @__truncdfbf2(double %d) {
+entry:
+  %f = fptrunc double %d to float
+  %r = call bfloat @__truncsfbf2(float %f)
+  ret bfloat %r
+}
+
+@llvm.used = appending global [2 x ptr] [ptr @__truncsfbf2, ptr @__truncdfbf2], section "llvm.used"
+"#;
 
 impl Emitter {
     fn symbol(&self, name: &str) -> String {
@@ -327,9 +389,12 @@ fn ir_ty(t: &LirTy) -> String {
         LirTy::Unit => "i8".into(),
         LirTy::Bool => "i1".into(),
         LirTy::Int { bits, .. } => format!("i{bits}"),
-        LirTy::Float { bits: 16 } => "half".into(),
-        LirTy::Float { bits: 32 } => "float".into(),
-        LirTy::Float { .. } => "double".into(),
+        LirTy::Float { kind } => match kind {
+            FloatTy::F16 => "half".into(),
+            FloatTy::BF16 => "bfloat".into(),
+            FloatTy::F32 => "float".into(),
+            FloatTy::F64 => "double".into(),
+        },
         // Opaque pointers: an aggregate lives in memory and is reached by `ptr`.
         // A slice is two words: the address and the live element count. It is a
         // first-class value, not a pointer plus a convention (D-01.4).
@@ -358,9 +423,12 @@ fn llvm_c_ty(ty: &LirTy) -> String {
         LirTy::Unit | LirTy::Erased => "i8".into(),
         LirTy::Bool => "i1".into(),
         LirTy::Int { bits, .. } => format!("i{bits}"),
-        LirTy::Float { bits: 16 } => "half".into(),
-        LirTy::Float { bits: 32 } => "float".into(),
-        LirTy::Float { .. } => "double".into(),
+        LirTy::Float { kind } => match kind {
+            FloatTy::F16 => "half".into(),
+            FloatTy::BF16 => "bfloat".into(),
+            FloatTy::F32 => "float".into(),
+            FloatTy::F64 => "double".into(),
+        },
         LirTy::Ptr { .. } | LirTy::Fn { .. } => "ptr".into(),
         LirTy::Slice { .. } => "{ ptr, i64 }".into(),
         LirTy::Arr { elem, len } => format!("[{} x {}]", len, llvm_c_ty(elem)),
@@ -449,11 +517,35 @@ fn emit_trap_helpers(e: &mut Emitter) {
             LirTy::Int { bits, signed } => (bits, signed),
             _ => (64, true),
         };
+        if op == TrapHelperOp::Div {
+            // `MIN / -1` is the one overflowing signed division, and
+            // there is no `sdiv.with.overflow` intrinsic: test for it
+            // directly. A zero divisor never reaches here — DivZero
+            // obligations are contractual and decided statically
+            // (D-58 audit, 2026-12-30).
+            let trap = e.need_intrinsic("llvm.trap", "void", &[]);
+            let min = -(1i128 << (bits - 1));
+            let _ = writeln!(e.out, "define {it} @{name}({it} %a, {it} %b) {{");
+            let _ = writeln!(e.out, "entry:");
+            let _ = writeln!(e.out, "  %neg1 = icmp eq {it} %b, -1");
+            let _ = writeln!(e.out, "  %ismin = icmp eq {it} %a, {min}");
+            let _ = writeln!(e.out, "  %ovf = and i1 %neg1, %ismin");
+            let _ = writeln!(e.out, "  br i1 %ovf, label %trap, label %ok");
+            let _ = writeln!(e.out, "trap:");
+            let _ = writeln!(e.out, "  call void @{trap}()");
+            let _ = writeln!(e.out, "  unreachable");
+            let _ = writeln!(e.out, "ok:");
+            let _ = writeln!(e.out, "  %q = sdiv {it} %a, %b");
+            let _ = writeln!(e.out, "  ret {it} %q");
+            let _ = writeln!(e.out, "}}\n");
+            continue;
+        }
         let prefix = if signed { "s" } else { "u" };
         let operation = match op {
             TrapHelperOp::Add => "add",
             TrapHelperOp::Sub | TrapHelperOp::Neg => "sub",
             TrapHelperOp::Mul => "mul",
+            TrapHelperOp::Div => "div",
         };
         let intrinsic = format!("llvm.{prefix}{operation}.with.overflow.i{bits}");
         let pair = format!("{{ {it}, i1 }}");
@@ -481,7 +573,54 @@ fn emit_trap_helpers(e: &mut Emitter) {
 }
 
 /// Emit a whole program.
+/// Whether a value of this type is one LLVM passes as a single first-class
+/// value, so an indirect call can name its parameter list directly.
+fn first_class(t: &LirTy) -> bool {
+    matches!(
+        t,
+        LirTy::Bool
+            | LirTy::Int { .. }
+            | LirTy::Float { .. }
+            | LirTy::Ptr { .. }
+            | LirTy::Slice { .. }
+    )
+}
+
+/// The native side of D-93 (b). The whole-program agreement rule lives in
+/// `lattice_lir::fnptr`, because the payload verifier applies it too; native
+/// adds two conditions of its own. A value that is not one first-class machine
+/// value has no indirect form yet, and a segmented (`poll`) function has no
+/// single code address to call. Both are refused before any IR is written.
+fn check_fn_values(program: &LirProgram) -> Result<(), Diagnostic> {
+    lattice_lir::fnptr::check_agreement(program)?;
+    let (targets, sigs) = lattice_lir::fnptr::collect(program);
+    let refuse = |message: String| {
+        Diagnostic::new(ErrorCode::Erasure, Span::dummy(), message).with_subcode("FNPTR_SIGNATURE")
+    };
+    for (args, rets) in &sigs {
+        if !args.iter().all(first_class) || !rets.iter().all(first_class) || rets.len() > 1 {
+            return Err(refuse(
+                "a call through a `FnPtr` value passes or returns a value that is not a single \
+                 machine value (aggregates and units have no native indirect form yet, D-93)"
+                    .into(),
+            ));
+        }
+    }
+    for name in &targets {
+        let Some(f) = program.functions.iter().find(|f| f.name == *name) else {
+            continue;
+        };
+        if f.is_poll {
+            return Err(refuse(format!(
+                "`{name}` is a segmented function; its address cannot be called natively yet (D-93)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> Result<String, Diagnostic> {
+    check_fn_values(program)?;
     let internal_returns = program
         .functions
         .iter()
@@ -493,6 +632,20 @@ pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> Result<String, D
             ]
         })
         .collect();
+    let mut poll_sigs: std::collections::BTreeMap<String, PollSig> =
+        std::collections::BTreeMap::new();
+    for f in &program.functions {
+        let sig = PollSig {
+            tick: format!("latpoll_{}", mangle(&f.name)),
+            is_poll: f.is_poll,
+            state_size: poll_state_size(f),
+            out_size: multi_return_layout(&f.rets).map_or(8, |(size, _)| size),
+            yielded_size: poll_yielded_size(f).unwrap_or(8),
+        };
+        poll_sigs.insert(f.name.clone(), sig.clone());
+        poll_sigs.insert(format!("#{}", f.core_hash.hex), sig.clone());
+        poll_sigs.insert(format!("#{}", f.hash.hex), sig);
+    }
     let mut e = Emitter {
         out: String::new(),
         error: None,
@@ -523,6 +676,7 @@ pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> Result<String, D
         export_structs: program.exports.structs.clone(),
         symbols: std::collections::BTreeMap::new(),
         internal_returns,
+        poll_sigs,
         strings: std::collections::BTreeMap::new(),
         spills: String::new(),
         spill_mark: None,
@@ -553,6 +707,36 @@ pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> Result<String, D
             return Err(error);
         }
         let _ = writeln!(e.out);
+    }
+    // Tick adapters for plain (non-poll) spawn targets: the scheduler drives
+    // every strand through the uniform tick signature, so a task that runs
+    // to completion in one segment still needs a tick-shaped wrapper.
+    {
+        let mut spawn_targets: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for f in &program.functions {
+            for r in &f.regions {
+                for ins in &r.instrs {
+                    if let LirInstr::Call { target, .. } = ins {
+                        if let Some(name) = target
+                            .strip_prefix("nursery.spawn:")
+                            .or_else(|| target.strip_prefix("nursery.pump:"))
+                        {
+                            spawn_targets.insert(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for f in &program.functions {
+            if !f.is_poll && spawn_targets.contains(&f.name) {
+                emit_adapter_tick(&mut e, f, opts);
+                if let Some(error) = e.error.take() {
+                    return Err(error);
+                }
+                let _ = writeln!(e.out);
+            }
+        }
     }
     let entry_has_result = program
         .functions
@@ -628,14 +812,373 @@ pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> Result<String, D
         );
     }
     if opts.emit_main {
-        if let Some(shim) = main_shim(program, "main", &opts.native_results, &result_tags)? {
+        let declared_names: std::collections::BTreeSet<String> =
+            e.declared.iter().map(|(name, _)| name.clone()).collect();
+        if let Some(shim) = main_shim(
+            program,
+            "main",
+            &opts.native_results,
+            &result_tags,
+            &declared_names,
+        )? {
             let _ = write!(e.out, "{shim}");
         }
+    }
+    if e.out.contains("bfloat") {
+        let _ = write!(e.out, "{BF16_NARROWING_LIBCALLS}");
     }
     Ok(e.out)
 }
 
+/// Per-region-parameter incoming edge values for poll phi construction:
+/// target region → parameter index → `(value, predecessor region, block
+/// label)` triples (the label differs from the region for slice guards).
+type PollIncoming = std::collections::BTreeMap<u32, Vec<Vec<(u32, u32, String)>>>;
+
+/// The native poll-protocol signature of one segmented (or spawnable)
+/// function (D-104): buffer sizes the call sites and the scheduler need,
+/// derived once per module so every site packs identically.
+#[derive(Clone)]
+struct PollSig {
+    tick: String,
+    is_poll: bool,
+    state_size: u32,
+    out_size: u32,
+    yielded_size: u32,
+}
+
+/// Align `v` up to `a` (a power of two in every layout here).
+fn align_up_u32(v: u32, a: u32) -> u32 {
+    if a <= 1 {
+        return v;
+    }
+    v.div_ceil(a).saturating_mul(a)
+}
+
+/// Resume slots of a poll function: `(region, param value, state offset, ty)`
+/// for every parameter of every `Suspend`/`Yield` target, laid out after the
+/// 8-byte state word (0 = fresh, else resume region + 1). This is the
+/// emitter's own layout of the same slot set erasure records in
+/// `state_slots`; the state image never leaves the native leg, so the two
+/// need not share offsets — only the set.
+fn poll_slots(f: &LirFn) -> Vec<(u32, u32, u32, LirTy)> {
+    let targets = poll_resume_regions(f);
+    let mut slots = Vec::new();
+    let mut cursor = 8u32;
+    for r in &f.regions {
+        if !targets.contains(&r.id) {
+            continue;
+        }
+        for (v, ty) in &r.params {
+            let align = ty.align().unwrap_or(1).max(1);
+            cursor = align_up_u32(cursor, align);
+            slots.push((r.id, *v, cursor, ty.clone()));
+            cursor = cursor.saturating_add(ty.size().unwrap_or(8));
+        }
+    }
+    slots
+}
+
+/// The regions a tick can resume at: every `Suspend`/`Yield` target. A
+/// target with no parameters has no slots but is still a resume point —
+/// the dispatch switch needs it regardless.
+fn poll_resume_regions(f: &LirFn) -> Vec<u32> {
+    let mut targets: Vec<u32> = Vec::new();
+    for r in &f.regions {
+        let cut = match &r.term {
+            LirTerm::Suspend { target, .. } | LirTerm::Yield { target, .. } => Some(*target),
+            _ => None,
+        };
+        if let Some(t) = cut {
+            if !targets.contains(&t) {
+                targets.push(t);
+            }
+        }
+    }
+    for t in poll_slice_regions(f) {
+        if !targets.contains(&t) {
+            targets.push(t);
+        }
+    }
+    targets
+}
+
+/// Regions a loop back-edge jumps to: the landing pads where a slice cut
+/// may return control to the scheduler (REACTOR.md §5, native leg). A
+/// back-edge is an edge R→T where T dominates R; dominators are the
+/// standard iterative dataflow over the region graph. The entry region is
+/// excluded — its dispatch word (0) is the fresh-entry sentinel.
+fn poll_slice_regions(f: &LirFn) -> std::collections::BTreeSet<u32> {
+    let mut slice = std::collections::BTreeSet::new();
+    let entry = f.entry;
+    let ids: std::collections::BTreeSet<u32> = f.regions.iter().map(|r| r.id).collect();
+    if !ids.contains(&entry) {
+        return slice;
+    }
+    let mut preds: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+    let mut succs: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+    for r in &f.regions {
+        for (t, _) in edges(&r.term) {
+            if ids.contains(&t) {
+                preds.entry(t).or_default().push(r.id);
+                succs.entry(r.id).or_default().push(t);
+            }
+        }
+    }
+    // Roots are the entry region plus every segment landing pad: a
+    // Suspend/Yield target is entered from the dispatch switch, never by
+    // an edge, so plain edge-reachability from the entry would stop at
+    // the first cut. Dominators are computed over a virtual root above
+    // all roots (sentinel id u32::MAX).
+    let virt = u32::MAX;
+    let mut roots: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    roots.insert(entry);
+    for r in &f.regions {
+        if let LirTerm::Suspend { target, .. } | LirTerm::Yield { target, .. } = &r.term {
+            if ids.contains(target) {
+                roots.insert(*target);
+            }
+        }
+    }
+    let mut reachable: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    let mut work: Vec<u32> = roots.iter().copied().collect();
+    while let Some(n) = work.pop() {
+        if reachable.insert(n) {
+            if let Some(ss) = succs.get(&n) {
+                work.extend(ss.iter().copied());
+            }
+        }
+    }
+    let mut dom: std::collections::BTreeMap<u32, std::collections::BTreeSet<u32>> =
+        std::collections::BTreeMap::new();
+    dom.insert(virt, std::collections::BTreeSet::from([virt]));
+    for id in &reachable {
+        let mut init: std::collections::BTreeSet<u32> = reachable.clone();
+        init.insert(virt);
+        if roots.contains(id) {
+            init = std::collections::BTreeSet::from([virt, *id]);
+        }
+        dom.insert(*id, init);
+    }
+    loop {
+        let mut changed = false;
+        for id in &reachable {
+            if roots.contains(id) {
+                continue;
+            }
+            let mut meet: Option<std::collections::BTreeSet<u32>> = None;
+            if let Some(ps) = preds.get(id) {
+                for p in ps {
+                    if !reachable.contains(p) {
+                        continue;
+                    }
+                    match &meet {
+                        None => meet = Some(dom[p].clone()),
+                        Some(m) => meet = Some(m.intersection(&dom[p]).copied().collect()),
+                    }
+                }
+            }
+            if let Some(mut m) = meet {
+                m.insert(*id);
+                if dom[id] != m {
+                    dom.insert(*id, m);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for r in &f.regions {
+        if !reachable.contains(&r.id) {
+            continue;
+        }
+        for (t, _) in edges(&r.term) {
+            if t != entry && reachable.contains(&t) && dom[&r.id].contains(&t) {
+                slice.insert(t);
+            }
+        }
+    }
+    slice
+}
+
+fn poll_state_size(f: &LirFn) -> u32 {
+    let mut end = 8u32;
+    for (_, _, offset, ty) in poll_slots(f) {
+        end = end.max(offset.saturating_add(ty.size().unwrap_or(8)));
+    }
+    align_up_u32(end, 8).max(8)
+}
+
+/// Best-effort static types of a function's values, for sizing `yield`
+/// images before any region is emitted. Mirrors the `ty` fields the emitter
+/// itself records; a value whose type cannot be recovered aborts the size
+/// computation (the caller then refuses the tick honestly rather than
+/// guessing a buffer size).
+fn scanned_value_types(f: &LirFn) -> std::collections::BTreeMap<u32, LirTy> {
+    let mut tys: std::collections::BTreeMap<u32, LirTy> = std::collections::BTreeMap::new();
+    for (v, t) in &f.params {
+        tys.insert(*v, t.clone());
+    }
+    for r in &f.regions {
+        for (v, t) in &r.params {
+            tys.insert(*v, t.clone());
+        }
+    }
+    for _ in 0..3 {
+        let mut grew = false;
+        for r in &f.regions {
+            for (i, ins) in r.instrs.iter().enumerate() {
+                let Some(dst) = r.result_of(i) else { continue };
+                if tys.contains_key(&dst) {
+                    continue;
+                }
+                let ty = match ins {
+                    LirInstr::Const(_, ty)
+                    | LirInstr::Bin { ty, .. }
+                    | LirInstr::BinK { ty, .. }
+                    | LirInstr::Tern { ty, .. }
+                    | LirInstr::Un { ty, .. }
+                    | LirInstr::Construct { ty, .. }
+                    | LirInstr::Field { ty, .. }
+                    | LirInstr::Load { ty, .. }
+                    | LirInstr::Update { result: ty, .. } => Some(ty.clone()),
+                    LirInstr::Cast { to, .. } => Some(to.clone()),
+                    LirInstr::Call { rets, .. } => match rets.as_slice() {
+                        [only] => Some(only.clone()),
+                        [] => None,
+                        _ => Some(LirTy::Ptr {
+                            to: Box::new(LirTy::int(8, false)),
+                            mutable: false,
+                        }),
+                    },
+                    LirInstr::Copy(src) => tys.get(src).cloned(),
+                    LirInstr::Len(_) => Some(LirTy::int(64, false)),
+                    LirInstr::Alloca { ty, .. } | LirInstr::Alloc { ty, .. } => Some(LirTy::Ptr {
+                        to: Box::new(ty.clone()),
+                        mutable: true,
+                    }),
+                    LirInstr::MakeSlice { elem, text, .. }
+                    | LirInstr::SliceAt { elem, text, .. } => Some(LirTy::Slice {
+                        elem: Box::new(elem.clone()),
+                        mutable: true,
+                        text: *text,
+                    }),
+                    LirInstr::Offset { ty, .. } => Some(ty.clone()),
+                    _ => None,
+                };
+                if let Some(ty) = ty {
+                    tys.insert(dst, ty);
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    tys
+}
+
+/// Size of the yielded image buffer for a tick: an 8-byte length prefix plus
+/// the largest packed `Yield` values image. `None` when some yielded value's
+/// type is not statically recoverable.
+fn poll_yielded_size(f: &LirFn) -> Option<u32> {
+    let tys = scanned_value_types(f);
+    let mut worst = 0u32;
+    for r in &f.regions {
+        if let LirTerm::Yield { values, .. } = &r.term {
+            let mut vts = Vec::with_capacity(values.len());
+            for v in values {
+                vts.push(tys.get(v)?.clone());
+            }
+            let (size, _) = multi_return_layout(&vts)?;
+            worst = worst.max(size);
+        }
+    }
+    Some(worst.saturating_add(8).max(8))
+}
+
+/// A unique `%lat.g{n}` name for a GEP temporary in the current function.
+fn gep_temp(e: &mut Emitter, base: &str, offset: u32) -> String {
+    let n = e.fresh_temp().unwrap_or(0);
+    let name = format!("%lat.g{n}");
+    let _ = writeln!(
+        e.out,
+        "  {name} = getelementptr inbounds i8, ptr {base}, i64 {offset}"
+    );
+    name
+}
+
+/// Copy the bytes of `%v{value}` (of LIR type `ty`) into storage at `dst`
+/// (a bare SSA pointer name). Aggregates are already pointers to their
+/// block; a slice is stored as its `{ptr, i64}` pair; anything else is a
+/// scalar SSA value and is spilled first so the copy has an address.
+fn pack_into(e: &mut Emitter, dst: &str, value: u32, ty: &LirTy) {
+    let size = u64::from(ty.size().unwrap_or(8).max(1));
+    match ty {
+        LirTy::Struct { .. } | LirTy::Arr { .. } => {
+            emit_memcpy(e, dst, &format!("%v{value}"), size);
+        }
+        LirTy::Slice { .. } => {
+            let _ = writeln!(
+                e.out,
+                "  store {{ ptr, i64 }} %v{value}, ptr {dst}, align 8"
+            );
+        }
+        _ => {
+            let Some(slot) = e.fresh_value() else {
+                e.fail("no fresh SSA id for a poll pack slot");
+                return;
+            };
+            e.spill(format!(
+                "%v{slot} = alloca i8, i64 {size}, align 8 ; poll pack"
+            ));
+            let _ = writeln!(
+                e.out,
+                "  store {} %v{value}, ptr %v{slot}, align {}",
+                ir_ty(ty),
+                ty.align().unwrap_or(1).max(1)
+            );
+            emit_memcpy(e, dst, &format!("%v{slot}"), size);
+        }
+    }
+}
+
+/// Define SSA value `name` as the value of type `ty` stored at `src` (a bare
+/// SSA pointer). The inverse of [`pack_into`]: aggregates get a fresh block
+/// in the current frame (the state's bytes are copied, because the producing
+/// tick's stack is gone); scalars load out of the image.
+fn unpack_from(e: &mut Emitter, name: &str, src: &str, ty: &LirTy) {
+    let size = ty.size().unwrap_or(8).max(1);
+    match ty {
+        LirTy::Struct { .. } | LirTy::Arr { .. } => {
+            let _ = writeln!(e.out, "  {name} = alloca i8, i64 {size}, align 64");
+            emit_memcpy(e, name, src, u64::from(size));
+        }
+        LirTy::Slice { .. } => {
+            let _ = writeln!(e.out, "  {name} = load {{ ptr, i64 }}, ptr {src}, align 8");
+        }
+        _ => {
+            let _ = writeln!(
+                e.out,
+                "  {name} = load {}, ptr {src}, align {}",
+                ir_ty(ty),
+                ty.align().unwrap_or(1).max(1)
+            );
+        }
+    }
+}
+
 fn emit_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
+    if f.is_poll {
+        // Segmented functions are emitted as poll ticks (D-104 native poll
+        // protocol): one uniform signature the scheduler drives segment by
+        // segment. There is no plain-symbol definition to call.
+        emit_poll_fn(e, f, opts);
+        return;
+    }
     let name = e.symbol(&f.name);
     e.types.clear();
     e.spills.clear();
@@ -843,6 +1386,739 @@ fn emit_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
         }
     }
     let _ = writeln!(e.out, "}}");
+}
+
+/// Emit one poll function as a tick (D-104 native poll protocol):
+/// `i32 @latpoll_<fn>(ptr %lat.state, ptr %lat.args, ptr %lat.out,
+/// ptr %lat.yielded)`. The dispatch block loads the function parameters and
+/// every resume slot, then switches on the state word: 0 unpacks into the
+/// entry region, `region + 1` resumes there with slot values as the block
+/// parameters (a phi predecessor beside the ordinary edges). Each tick
+/// returns 0 (ready: results packed in `%lat.out`), 1 (pending cut) or 2
+/// (stream yield: values packed after a length prefix in `%lat.yielded`).
+fn emit_poll_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
+    let tick = format!("latpoll_{}", mangle(&f.name));
+    let exported = e.export_symbols.contains_key(&f.name);
+    if let Some(entry) = f.region(f.entry) {
+        if !entry.params.is_empty() {
+            e.fail(format!(
+                "poll function `{}` has parameters on its entry region, which the native dispatch cannot bind (D-104)",
+                f.name
+            ));
+            return;
+        }
+    }
+    let slots = poll_slots(f);
+    let resume_regions: std::collections::BTreeSet<u32> =
+        poll_resume_regions(f).into_iter().collect();
+    e.types.clear();
+    e.spills.clear();
+    e.spill_mark = None;
+    let mut max_defined = f.params.iter().map(|(v, _)| *v).max();
+    for r in &f.regions {
+        for (v, _) in &r.params {
+            max_defined = max_defined.max(Some(*v));
+        }
+        for v in r.results.iter().flatten() {
+            max_defined = max_defined.max(Some(*v));
+        }
+    }
+    e.next_value = max_defined.and_then(|v| v.checked_add(1));
+    e.next_temp = 0;
+    for (v, t) in &f.params {
+        e.types.insert(*v, t.clone());
+    }
+    let param_tys: Vec<LirTy> = f.params.iter().map(|(_, t)| t.clone()).collect();
+    let Some((_args_size, arg_slots)) = multi_return_layout(&param_tys) else {
+        e.fail(format!(
+            "poll function `{}` has a parameter with no computable layout",
+            f.name
+        ));
+        return;
+    };
+    // Incoming values per region parameter over ordinary edges, and the
+    // predecessor blocks. Computed before the dispatch block because the
+    // zero values for parameters some predecessor does not supply (sew
+    // threading around cuts leaves such edges; the VM traps on reading the
+    // unbound slot, the native leg materialises a zero instead — a
+    // documented trap-path divergence) must be defined there: the dispatch
+    // block dominates every region a resume can enter.
+    let slice_regions = poll_slice_regions(f);
+    // Predecessors are keyed by (region, block label): a slice-guarded
+    // conditional edge reaches its target through a guard block, and that
+    // guard block — not the branching region — is the phi predecessor
+    // LLVM sees. Unconditional jumps keep the region block as predecessor
+    // (the guard is inline there).
+    let mut incoming: PollIncoming = std::collections::BTreeMap::new();
+    let mut preds_of: std::collections::BTreeMap<u32, Vec<(u32, String)>> =
+        std::collections::BTreeMap::new();
+    for p in &f.regions {
+        let es: Vec<(u32, Vec<u32>, String)> = match &p.term {
+            LirTerm::Jmp { target, args } => {
+                vec![(*target, args.clone(), format!("R{}", p.id))]
+            }
+            LirTerm::Br {
+                then_region,
+                then_args,
+                else_region,
+                else_args,
+                ..
+            } => {
+                let then_label = if slice_regions.contains(then_region) {
+                    format!("lat.bt{}", p.id)
+                } else {
+                    format!("R{}", p.id)
+                };
+                let else_label = if slice_regions.contains(else_region) {
+                    format!("lat.be{}", p.id)
+                } else {
+                    format!("R{}", p.id)
+                };
+                vec![
+                    (*then_region, then_args.clone(), then_label),
+                    (*else_region, else_args.clone(), else_label),
+                ]
+            }
+            _ => Vec::new(),
+        };
+        for (target, args, label) in es {
+            let preds = preds_of.entry(target).or_default();
+            if !preds.iter().any(|(_, l)| *l == label) {
+                preds.push((p.id, label.clone()));
+            }
+            let slot = incoming.entry(target).or_default();
+            for (k, arg) in args.iter().enumerate() {
+                while slot.len() <= k {
+                    slot.push(Vec::new());
+                }
+                slot[k].push((*arg, p.id, label.clone()));
+            }
+        }
+    }
+    let mut missing_zero: Vec<(u32, LirTy)> = Vec::new();
+    for r in &f.regions {
+        let no_preds: Vec<(u32, String)> = Vec::new();
+        let preds = preds_of.get(&r.id).unwrap_or(&no_preds);
+        for (k, (v, t)) in r.params.iter().enumerate() {
+            let list = incoming.get(&r.id).and_then(|l| l.get(k));
+            let lacks = preds.iter().any(|(pred, label)| {
+                list.is_none_or(|l| !l.iter().any(|(_, p, lb)| p == pred && lb == label))
+            });
+            if lacks {
+                missing_zero.push((*v, t.clone()));
+            }
+        }
+    }
+    let _ = writeln!(e.out, "; {} (poll tick, lir {})", f.name, f.hash.hex);
+    let _ = writeln!(
+        e.out,
+        "define i32 @{tick}(ptr %lat.state, ptr %lat.args, ptr %lat.out, ptr %lat.yielded){} {{",
+        if opts.strict_fp { "" } else { " #0" }
+    );
+    let _ = writeln!(e.out, "Rlat.dispatch:");
+    // Stack slots go in the dispatch block: it dominates every region a
+    // resume can enter, which the entry block no longer does.
+    e.spill_mark = Some(e.out.len());
+    let _ = writeln!(e.out, "  %lat.word = load i64, ptr %lat.state, align 8");
+    for (v, ty) in &missing_zero {
+        let name = format!("%lat.zero{v}");
+        match ty {
+            LirTy::Slice { .. } => {
+                let _ = writeln!(
+                    e.out,
+                    "  %lat.zsrc{v} = insertvalue {{ ptr, i64 }} undef, ptr null, 0"
+                );
+                let _ = writeln!(
+                    e.out,
+                    "  {name} = insertvalue {{ ptr, i64 }} %lat.zsrc{v}, i64 0, 1"
+                );
+            }
+            LirTy::Float { .. } => {
+                let bits = ty.size().unwrap_or(8) * 8;
+                let _ = writeln!(e.out, "  {name} = bitcast i{bits} 0 to {}", ir_ty(ty));
+            }
+            LirTy::Ptr { .. } | LirTy::Struct { .. } | LirTy::Arr { .. } | LirTy::Fn { .. } => {
+                let _ = writeln!(
+                    e.out,
+                    "  {name} = getelementptr inbounds i8, ptr null, i64 0"
+                );
+            }
+            _ => {
+                let _ = writeln!(e.out, "  {name} = add {} 0, 0", ir_ty(ty));
+            }
+        }
+    }
+    for ((v, ty), (offset, _)) in f.params.iter().zip(arg_slots.iter()) {
+        let addr = gep_temp(e, "%lat.args", *offset);
+        unpack_from(e, &format!("%v{v}"), &addr, ty);
+    }
+    for (region, value, offset, ty) in &slots {
+        let addr = gep_temp(e, "%lat.state", *offset);
+        let name = format!("%lat.slot{region}_{value}");
+        unpack_from(e, &name, &addr, ty);
+    }
+    let _ = writeln!(e.out, "  switch i64 %lat.word, label %Rlat.fresh [");
+    for region in &resume_regions {
+        let _ = writeln!(e.out, "    i64 {}, label %R{region}", region + 1);
+    }
+    let _ = writeln!(e.out, "  ]");
+    let _ = writeln!(e.out, "Rlat.fresh:");
+    let _ = writeln!(e.out, "  br label %R{}", f.entry);
+    let _ = writeln!(e.out, "Rlat.bad:");
+    let _ = writeln!(e.out, "  unreachable");
+
+    let mut regions = f.regions.clone();
+    regions.sort_by_key(|r| r.id);
+    for r in &regions {
+        let _ = writeln!(e.out, "R{}:", r.id);
+        let empty: Vec<Vec<(u32, u32, String)>> = Vec::new();
+        let ins_for = incoming.get(&r.id).unwrap_or(&empty);
+        let no_preds: Vec<(u32, String)> = Vec::new();
+        let preds = preds_of.get(&r.id).unwrap_or(&no_preds);
+        for (k, (v, t)) in r.params.iter().enumerate() {
+            e.types.insert(*v, t.clone());
+            let it = ir_ty(t);
+            let mut parts: Vec<String> = Vec::new();
+            if resume_regions.contains(&r.id) {
+                parts.push(format!("[ %lat.slot{}_{v}, %Rlat.dispatch ]", r.id));
+            }
+            for (pred, label) in preds {
+                let supplied = ins_for
+                    .get(k)
+                    .and_then(|list| list.iter().find(|(_, p, lb)| p == pred && lb == label))
+                    .map(|(arg, _, _)| format!("%v{arg}"))
+                    .unwrap_or_else(|| format!("%lat.zero{v}"));
+                parts.push(format!("[ {supplied}, %{label} ]"));
+            }
+            if parts.is_empty() {
+                let _ = writeln!(e.out, "  %v{v} = add {} 0, 0", it);
+            } else {
+                let _ = writeln!(e.out, "  %v{v} = phi {} {}", it, parts.join(", "));
+            }
+        }
+        for (i, ins) in r.instrs.iter().enumerate() {
+            let dst = r.result_of(i);
+            emit_instr(e, ins, dst);
+        }
+        emit_term_poll(e, &r.term, r.id, f, &slots, &slice_regions);
+    }
+    let spills = std::mem::take(&mut e.spills);
+    if !spills.is_empty() {
+        match e.spill_mark {
+            Some(mark) => e.out.insert_str(mark, &spills),
+            None => e.fail(format!(
+                "`{}` needs a stack slot but has no dispatch block",
+                f.name
+            )),
+        }
+    }
+    let _ = writeln!(e.out, "}}");
+    // The plain symbol always exists: a run-to-completion wrapper around
+    // the tick, so C callers (the `lat test` batch driver, c-lib consumers)
+    // and any holder of the function's address invoke the segmented
+    // function exactly like a plain one while the scheduler drives its
+    // segments. Internal call sites still route through the tick.
+    emit_poll_wrapper(e, f, opts, &tick, exported);
+}
+
+/// The plain-symbol wrapper of an exported poll function: pack the C
+/// arguments into the tick's argument image, run the tick to completion,
+/// and unpack the result under the ordinary export ABI (aggregate by value,
+/// multi-results through the trailing caller-owned pointer).
+fn emit_poll_wrapper(e: &mut Emitter, f: &LirFn, opts: &EmitOptions, tick: &str, exported: bool) {
+    let sym = e.symbol(&f.name);
+    let export_struct = if exported {
+        match f.rets.as_slice() {
+            [LirTy::Struct { name, .. }] => e.export_structs.get(name).cloned(),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    // Internal multi/aggregate results travel through a leading caller-owned
+    // pointer (the ordinary internal ABI); exported multi-results append it.
+    let internal_sret =
+        !exported && (f.rets.len() > 1 || matches!(f.rets.as_slice(), [LirTy::Struct { .. }]));
+    let sret_needed = internal_sret || (exported && f.rets.len() > 1);
+    e.types.clear();
+    e.spills.clear();
+    e.spill_mark = None;
+    let mut max_defined = f.params.iter().map(|(v, _)| *v).max();
+    for r in &f.regions {
+        for v in r.results.iter().flatten() {
+            max_defined = max_defined.max(Some(*v));
+        }
+    }
+    e.next_value = max_defined.and_then(|v| v.checked_add(1));
+    e.next_temp = 0;
+    for (v, t) in &f.params {
+        e.types.insert(*v, t.clone());
+    }
+    let param_tys: Vec<LirTy> = f.params.iter().map(|(_, t)| t.clone()).collect();
+    let Some((args_size, arg_slots)) = multi_return_layout(&param_tys) else {
+        e.fail(format!(
+            "exported poll function `{}` parameters have no layout",
+            f.name
+        ));
+        return;
+    };
+    let ret_ty = match f.rets.len() {
+        0 => "void".to_string(),
+        _ if sret_needed => "void".to_string(),
+        _ if export_struct.is_some() => {
+            let LirTy::Struct { name, .. } = &f.rets[0] else {
+                unreachable!()
+            };
+            llvm_struct_name(name)
+        }
+        _ => ir_ty(&f.rets[0]),
+    };
+    let mut params: Vec<String> = Vec::new();
+    if internal_sret {
+        params.push("ptr %lat.ret".to_string());
+    }
+    for (v, t) in &f.params {
+        if exported {
+            if let LirTy::Struct { name, .. } = t {
+                params.push(format!("{} %lat.arg{v}", llvm_struct_name(name)));
+                continue;
+            }
+        }
+        params.push(format!("{} %v{v}", ir_ty(t)));
+    }
+    if exported && sret_needed {
+        params.push("ptr %lat.ret".to_string());
+    }
+    let _ = writeln!(e.out, "; {} (poll wrapper, lir {})", f.name, f.hash.hex);
+    let _ = writeln!(
+        e.out,
+        "define {} @{sym}({}){} {{",
+        ret_ty,
+        params.join(", "),
+        if opts.strict_fp { "" } else { " #0" }
+    );
+    e.spill_mark = Some(e.out.len());
+    let Some(buf) = e.fresh_value() else {
+        e.fail("no fresh SSA id for wrapper arguments");
+        return;
+    };
+    e.spill(format!(
+        "%v{buf} = alloca i8, i64 {}, align 64 ; wrapper args",
+        args_size.max(1)
+    ));
+    for ((v, ty), (offset, _)) in f.params.iter().zip(arg_slots.iter()) {
+        let addr = gep_temp(e, &format!("%v{buf}"), *offset);
+        if exported {
+            if let LirTy::Struct { name, .. } = ty {
+                let Some(c) = e.export_structs.get(name).cloned() else {
+                    e.fail(format!(
+                        "export `{}` has no C layout for aggregate `{name}`",
+                        f.name
+                    ));
+                    return;
+                };
+                let Some(tmp) = e.fresh_value() else {
+                    e.fail("no fresh SSA id for a wrapper parameter");
+                    return;
+                };
+                e.spill(format!(
+                    "%v{tmp} = alloca i8, i64 {}, align 64 ; wrapper param",
+                    c.size
+                ));
+                let _ = writeln!(
+                    e.out,
+                    "  store {} %lat.arg{v}, ptr %v{tmp}, align {}",
+                    llvm_struct_name(name),
+                    c.align
+                );
+                let m = e.need_intrinsic(
+                    "llvm.memcpy.p0.p0.i64",
+                    "void",
+                    &["ptr", "ptr", "i64", "i1"],
+                );
+                let _ = writeln!(
+                    e.out,
+                    "  call void @{m}(ptr {addr}, ptr %v{tmp}, i64 {}, i1 false)",
+                    c.size
+                );
+                continue;
+            }
+        }
+        pack_into(e, &addr, *v, ty);
+    }
+    let out_size = multi_return_layout(&f.rets)
+        .map_or(8, |(size, _)| size)
+        .max(1);
+    let out_name: String = if sret_needed {
+        "%lat.ret".to_string()
+    } else {
+        match e.fresh_value() {
+            Some(slot) => {
+                e.spill(format!(
+                    "%v{slot} = alloca i8, i64 {out_size}, align 64 ; wrapper out"
+                ));
+                format!("%v{slot}")
+            }
+            None => {
+                e.fail("no fresh SSA id for wrapper results");
+                return;
+            }
+        }
+    };
+    let Some(state) = e.fresh_value() else {
+        e.fail("no fresh SSA id for wrapper state");
+        return;
+    };
+    let state_size = poll_state_size(f).max(8);
+    e.spill(format!(
+        "%v{state} = alloca i8, i64 {state_size}, align 8 ; wrapper state"
+    ));
+    let Some(yielded) = e.fresh_value() else {
+        e.fail("no fresh SSA id for wrapper yields");
+        return;
+    };
+    let yielded_size = poll_yielded_size(f).unwrap_or(8).max(8);
+    e.spill(format!(
+        "%v{yielded} = alloca i8, i64 {yielded_size}, align 8 ; wrapper yielded"
+    ));
+    let m = e.need_intrinsic("llvm.memset.p0.i64", "void", &["ptr", "i8", "i64", "i1"]);
+    let _ = writeln!(
+        e.out,
+        "  call void @{m}(ptr %v{state}, i8 0, i64 {state_size}, i1 false)"
+    );
+    let run = e.need_intrinsic("lat_run_poll", "void", &["ptr", "ptr", "ptr", "ptr", "ptr"]);
+    let _ = writeln!(
+        e.out,
+        "  call void @{run}(ptr @{tick}, ptr %v{state}, ptr %v{buf}, ptr {out_name}, ptr %v{yielded})"
+    );
+    match f.rets.len() {
+        0 => {
+            let _ = writeln!(e.out, "  ret void");
+        }
+        _ if sret_needed => {
+            let _ = writeln!(e.out, "  ret void");
+        }
+        // Internal single aggregate: the tick already wrote the caller-owned
+        // block through `%lat.ret` (the internal-aggregate ABI).
+        1 if export_struct.is_some() => {
+            let c = export_struct.expect("checked above");
+            let ty = llvm_struct_name(&c.name);
+            let Some(tmp) = e.fresh_value() else {
+                e.fail("no fresh SSA id for a wrapper result");
+                return;
+            };
+            let _ = writeln!(
+                e.out,
+                "  %v{tmp} = load {ty}, ptr {out_name}, align {}",
+                c.align
+            );
+            let _ = writeln!(e.out, "  ret {ty} %v{tmp}");
+        }
+        1 => {
+            let ty = &f.rets[0];
+            let Some(tmp) = e.fresh_value() else {
+                e.fail("no fresh SSA id for a wrapper result");
+                return;
+            };
+            if matches!(ty, LirTy::Slice { .. }) {
+                let _ = writeln!(
+                    e.out,
+                    "  %v{tmp} = load {{ ptr, i64 }}, ptr {out_name}, align 8"
+                );
+            } else {
+                let _ = writeln!(
+                    e.out,
+                    "  %v{tmp} = load {}, ptr {out_name}, align {}",
+                    ir_ty(ty),
+                    ty.align().unwrap_or(1).max(1)
+                );
+            }
+            let _ = writeln!(e.out, "  ret {} %v{tmp}", ir_ty(ty));
+        }
+        _ => {
+            let _ = writeln!(e.out, "  ret void");
+        }
+    }
+    let spills = std::mem::take(&mut e.spills);
+    if !spills.is_empty() {
+        if let Some(mark) = e.spill_mark {
+            e.out.insert_str(mark, &spills);
+        }
+    }
+    let _ = writeln!(e.out, "}}");
+}
+
+/// Pack `args` (the resume inputs of a cut) into the target region's state
+/// slots, and stamp the state word with the resume region.
+fn store_cut_args(
+    e: &mut Emitter,
+    f: &LirFn,
+    slots: &[(u32, u32, u32, LirTy)],
+    target: u32,
+    args: &[u32],
+) {
+    let Some(region) = f.region(target) else {
+        e.fail(format!(
+            "cut in `{}` targets unknown region R{target}",
+            f.name
+        ));
+        return;
+    };
+    if args.len() > region.params.len() {
+        e.fail(format!(
+            "cut in `{}` passes {} argument(s) to R{target}, which takes {}",
+            f.name,
+            args.len(),
+            region.params.len()
+        ));
+        return;
+    }
+    for (index, (value, ty)) in region.params.iter().enumerate() {
+        let Some((_, _, offset, _)) = slots.iter().find(|(r, v, _, _)| *r == target && v == value)
+        else {
+            e.fail(format!(
+                "cut in `{}` has no state slot for R{target} parameter %{value}",
+                f.name
+            ));
+            return;
+        };
+        let addr = gep_temp(e, "%lat.state", *offset);
+        if let Some(arg) = args.get(index) {
+            pack_into(e, &addr, *arg, ty);
+        } else {
+            // Sew threading around a cut can supply fewer arguments than
+            // the region has parameters; the rest are unbound on the
+            // resumed path until an edge supplies them (the VM traps if
+            // read first). Zero the slot: same documented divergence as
+            // the phi zero-fill.
+            let m = e.need_intrinsic("llvm.memset.p0.i64", "void", &["ptr", "i8", "i64", "i1"]);
+            let _ = writeln!(
+                e.out,
+                "  call void @{m}(ptr {addr}, i8 0, i64 {}, i1 false)",
+                ty.size().unwrap_or(8).max(1)
+            );
+        }
+    }
+    let _ = writeln!(
+        e.out,
+        "  store i64 {}, ptr %lat.state, align 8",
+        u64::from(target) + 1
+    );
+}
+
+/// Terminators inside a poll tick. `Ret` packs the results image and returns
+/// ready; `Suspend`/`Yield` store the resume image and return pending /
+/// yielded; writebacks are dropped exactly as the plain emitter drops them
+/// (mutations through `&mut` pointers still land, scalar writebacks are a
+/// pre-existing leg-parity gap outside D-104).
+fn emit_term_poll(
+    e: &mut Emitter,
+    t: &LirTerm,
+    region: u32,
+    f: &LirFn,
+    slots: &[(u32, u32, u32, LirTy)],
+    slice_regions: &std::collections::BTreeSet<u32>,
+) {
+    match t {
+        LirTerm::Ret(vs, _) => {
+            let rets = &f.rets;
+            match (vs.len(), rets.first()) {
+                (0, _) => {}
+                (1, Some(LirTy::Struct { size, .. })) => {
+                    emit_memcpy(e, "%lat.out", &format!("%v{}", vs[0]), u64::from(*size));
+                }
+                (1, Some(ty)) => {
+                    let _ = writeln!(
+                        e.out,
+                        "  store {} %v{}, ptr %lat.out, align {}",
+                        ir_ty(ty),
+                        vs[0],
+                        ty.align().unwrap_or(1).max(1)
+                    );
+                }
+                (len, _) if len == rets.len() => {
+                    let Some((_, layout)) = multi_return_layout(rets) else {
+                        e.fail(format!("poll function `{}` results have no layout", f.name));
+                        let _ = writeln!(e.out, "  ret i32 0");
+                        return;
+                    };
+                    for (index, (value, (offset, ty))) in vs.iter().zip(layout.iter()).enumerate() {
+                        let addr = gep_temp(e, "%lat.out", *offset);
+                        if is_inline_aggregate(ty) {
+                            emit_memcpy(
+                                e,
+                                &addr,
+                                &format!("%v{value}"),
+                                u64::from(ty.size().unwrap_or(8)),
+                            );
+                        } else if matches!(ty, LirTy::Slice { .. }) {
+                            let _ = writeln!(
+                                e.out,
+                                "  store {{ ptr, i64 }} %v{value}, ptr {addr}, align 8"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                e.out,
+                                "  store {} %v{value}, ptr {addr}, align {}",
+                                ir_ty(ty),
+                                ty.align().unwrap_or(1).max(1)
+                            );
+                        }
+                        let _ = index;
+                    }
+                }
+                _ => {
+                    e.fail(format!(
+                        "return values in `{}` R{region} do not match the result layout",
+                        f.name
+                    ));
+                }
+            }
+            let _ = writeln!(e.out, "  ret i32 0");
+        }
+        LirTerm::Suspend { target, args } => {
+            store_cut_args(e, f, slots, *target, args);
+            let _ = writeln!(e.out, "  ret i32 1");
+        }
+        LirTerm::Yield {
+            values,
+            target,
+            args,
+        } => {
+            let mut tys: Vec<LirTy> = Vec::with_capacity(values.len());
+            let mut missing = false;
+            for v in values {
+                match e.types.get(v) {
+                    Some(ty) => tys.push(ty.clone()),
+                    None => {
+                        missing = true;
+                        break;
+                    }
+                }
+            }
+            if missing {
+                e.fail(format!(
+                    "yield in `{}` R{region} carries a value with no recovered type; the native pump cannot size it (D-104)",
+                    f.name
+                ));
+            } else if let Some((size, layout)) = multi_return_layout(&tys) {
+                let base = gep_temp(e, "%lat.yielded", 8);
+                for (value, (offset, ty)) in values.iter().zip(layout.iter()) {
+                    let addr = if *offset == 0 {
+                        base.clone()
+                    } else {
+                        gep_temp(e, &base, *offset)
+                    };
+                    pack_into(e, &addr, *value, ty);
+                }
+                let _ = writeln!(e.out, "  store i64 {size}, ptr %lat.yielded, align 8");
+            } else {
+                e.fail(format!(
+                    "yield in `{}` R{region} has no computable layout",
+                    f.name
+                ));
+            }
+            store_cut_args(e, f, slots, *target, args);
+            let _ = writeln!(e.out, "  ret i32 2");
+        }
+        LirTerm::PollPending(_) => {
+            // Legacy §11.1 terminators are no longer produced by erasure;
+            // refuse rather than guess a resume discipline for them.
+            e.fail(
+                "legacy PollPending terminators have no native leg (D-104): refuse instead of inventing a resume protocol"
+                    .to_string(),
+            );
+            let _ = writeln!(e.out, "  ret i32 1");
+        }
+        LirTerm::Jmp { target, args } => {
+            if slice_regions.contains(target) {
+                // Loop back-edge: when the LAT_SLICE budget runs out, pack
+                // the landing pad's parameters and return the slice code
+                // so the scheduler offers the turn (REACTOR.md §5).
+                let cut = e.need_intrinsic("lat_slice_cut", "i32", &[]);
+                let _ = writeln!(e.out, "  %lat.sc{region} = call i32 @{cut}()");
+                let _ = writeln!(e.out, "  %lat.scx{region} = icmp ne i32 %lat.sc{region}, 0");
+                let _ = writeln!(
+                    e.out,
+                    "  br i1 %lat.scx{region}, label %lat.cut{region}, label %R{target}"
+                );
+                let _ = writeln!(e.out, "lat.cut{region}:");
+                store_cut_args(e, f, slots, *target, args);
+                let _ = writeln!(e.out, "  ret i32 3");
+            } else {
+                let _ = writeln!(e.out, "  br label %R{target}");
+            }
+        }
+        LirTerm::Br {
+            cond,
+            then_region,
+            then_args,
+            else_region,
+            else_args,
+        } => {
+            let then_slice = slice_regions.contains(then_region);
+            let else_slice = slice_regions.contains(else_region);
+            if !then_slice && !else_slice {
+                let _ = writeln!(
+                    e.out,
+                    "  br i1 %v{cond}, label %R{then_region}, label %R{else_region}"
+                );
+            } else {
+                // A taken slice arm detours through a guard block that
+                // asks the runtime whether the budget is spent; the guard
+                // block is the phi predecessor `emit_poll_fn` records.
+                let then_dst = if then_slice {
+                    format!("%lat.bt{region}")
+                } else {
+                    format!("%R{then_region}")
+                };
+                let else_dst = if else_slice {
+                    format!("%lat.be{region}")
+                } else {
+                    format!("%R{else_region}")
+                };
+                let _ = writeln!(
+                    e.out,
+                    "  br i1 %v{cond}, label {then_dst}, label {else_dst}"
+                );
+                if then_slice {
+                    let cut = e.need_intrinsic("lat_slice_cut", "i32", &[]);
+                    let _ = writeln!(e.out, "lat.bt{region}:");
+                    let _ = writeln!(e.out, "  %lat.sc{region}t = call i32 @{cut}()");
+                    let _ = writeln!(
+                        e.out,
+                        "  %lat.scx{region}t = icmp ne i32 %lat.sc{region}t, 0"
+                    );
+                    let _ = writeln!(
+                        e.out,
+                        "  br i1 %lat.scx{region}t, label %lat.cut{region}t, label %R{then_region}"
+                    );
+                    let _ = writeln!(e.out, "lat.cut{region}t:");
+                    store_cut_args(e, f, slots, *then_region, then_args);
+                    let _ = writeln!(e.out, "  ret i32 3");
+                }
+                if else_slice {
+                    let cut = e.need_intrinsic("lat_slice_cut", "i32", &[]);
+                    let _ = writeln!(e.out, "lat.be{region}:");
+                    let _ = writeln!(e.out, "  %lat.sc{region}e = call i32 @{cut}()");
+                    let _ = writeln!(
+                        e.out,
+                        "  %lat.scx{region}e = icmp ne i32 %lat.sc{region}e, 0"
+                    );
+                    let _ = writeln!(
+                        e.out,
+                        "  br i1 %lat.scx{region}e, label %lat.cut{region}e, label %R{else_region}"
+                    );
+                    let _ = writeln!(e.out, "lat.cut{region}e:");
+                    store_cut_args(e, f, slots, *else_region, else_args);
+                    let _ = writeln!(e.out, "  ret i32 3");
+                }
+            }
+        }
+        LirTerm::Unreachable => {
+            let _ = writeln!(e.out, "  unreachable");
+        }
+    }
 }
 
 /// Emit a call into the hosted owned-vector runtime (§12.2 `Vec[T]`).
@@ -1254,8 +2530,8 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
     // the wider ones): the runtime's declaration says which, and the number
     // being printed decides the digits.
     let float = |index: usize| -> Option<String> {
-        args.get(index).map(|(value, ty)| match ty {
-            LirTy::Float { bits: 32 } => format!("float %v{value}"),
+        args.get(index).map(|(value, ty)| match ty.float_kind() {
+            Some(FloatTy::F32) => format!("float %v{value}"),
             _ => format!("double %v{value}"),
         })
     };
@@ -1319,9 +2595,49 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
                 return;
             }
         },
-        "as_str" => match arg(0) {
+        "char_count" => match args.first() {
+            Some((value, ty)) => {
+                let Some((p, n)) = text_parts(e, *value, ty) else {
+                    return;
+                };
+                (
+                    e.need_intrinsic("lat_str_char_count", "i64", &["ptr", "i64"]),
+                    "i64",
+                    vec![p, n],
+                )
+            }
+            None => {
+                e.fail("a text iterate bound needs a `&str` operand");
+                return;
+            }
+        },
+        "decode_at" => match (args.first(), num(1)) {
+            (Some((value, ty)), Some(off)) => {
+                let Some((p, n)) = text_parts(e, *value, ty) else {
+                    return;
+                };
+                (
+                    e.need_intrinsic("lat_str_decode_at", "i64", &["ptr", "i64", "i64"]),
+                    "i64",
+                    vec![p, n, off],
+                )
+            }
+            _ => {
+                e.fail("a text iterate item needs a `&str` view and a byte offset");
+                return;
+            }
+        },
+        "as_str" | "as_bytes" => match arg(0) {
             Some(a) => (
-                e.need_intrinsic("lat_str_as_str", "{ ptr, i64 }", &["ptr"]),
+                e.need_intrinsic(
+                    if operation == "as_bytes" {
+                        "lat_str_as_bytes"
+                    } else {
+                        "lat_str_as_str"
+                    },
+                    "{ ptr, i64 }",
+                    &["ptr"],
+                ),
                 "{ ptr, i64 }",
                 vec![a],
             ),
@@ -1530,6 +2846,36 @@ fn emit_io_write(e: &mut Emitter, args: &[(u32, LirTy)], dst: Option<u32>) {
     }
 }
 
+/// Whether `ty` is stored inline inside its parent aggregate. A struct
+/// field — and an array field too — lives in the parent's storage: a
+/// read of such a field yields the subobject's address (GEP, no load)
+/// and a write copies the bytes (memcpy), because loading or storing
+/// the first word instead dereferences the subobject's first element
+/// as an address (D-31). Standalone aggregates differ: a standalone
+/// array value is the address of word slots whose elements are stored
+/// as words (a pointer for an aggregate element), which is what
+/// `Load`/`Store`/`Update` and element borrows already assume — an
+/// aggregate element therefore reaches `Field` as an image pointer
+/// already, and inline addressing applies from there. The C-export
+/// prologue spells the same thing from the other side: a by-value
+/// aggregate parameter is stored into an alloca whose address is the
+/// value.
+fn is_inline_aggregate(ty: &LirTy) -> bool {
+    matches!(ty, LirTy::Struct { .. } | LirTy::Arr { .. })
+}
+
+fn emit_memcpy(e: &mut Emitter, dst: &str, src: &str, size: u64) {
+    let f = e.need_intrinsic(
+        "llvm.memcpy.p0.p0.i64",
+        "void",
+        &["ptr", "ptr", "i64", "i1"],
+    );
+    let _ = writeln!(
+        e.out,
+        "  call void @{f}(ptr {dst}, ptr {src}, i64 {size}, i1 false)"
+    );
+}
+
 /// The address an operand denotes. A slice is a `{ ptr, i64 }` value whose
 /// first field is the address, so every consumer of the address extracts it —
 /// the length rides in the value instead of beside it (DEVIATIONS D-01.4).
@@ -1567,6 +2913,868 @@ fn text_parts(e: &mut Emitter, value: u32, ty: &LirTy) -> Option<(String, String
     Some((format!("ptr %txt_ptr{tag}"), format!("i64 %txt_len{tag}")))
 }
 
+/// A tick adapter for a plain function spawned as a task (D-104): unpacks
+/// the packed arguments, calls the function under its ordinary internal ABI,
+/// packs the results, and reports ready. One segment, by construction.
+fn emit_adapter_tick(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
+    let tick = format!("latpoll_{}", mangle(&f.name));
+    if e.export_symbols.contains_key(&f.name) {
+        e.fail(format!(
+            "exported function `{}` cannot be a nursery task on the native leg yet (D-104)",
+            f.name
+        ));
+        return;
+    }
+    e.types.clear();
+    e.spills.clear();
+    e.spill_mark = None;
+    let mut max_defined = f.params.iter().map(|(v, _)| *v).max();
+    for r in &f.regions {
+        for v in r.results.iter().flatten() {
+            max_defined = max_defined.max(Some(*v));
+        }
+    }
+    e.next_value = max_defined.and_then(|v| v.checked_add(1));
+    e.next_temp = 0;
+    for (v, t) in &f.params {
+        e.types.insert(*v, t.clone());
+    }
+    let param_tys: Vec<LirTy> = f.params.iter().map(|(_, t)| t.clone()).collect();
+    let Some((_args_size, arg_slots)) = multi_return_layout(&param_tys) else {
+        e.fail(format!(
+            "task `{}` parameters have no computable layout",
+            f.name
+        ));
+        return;
+    };
+    let sym = e.symbol(&f.name);
+    let _ = writeln!(
+        e.out,
+        "; {} (task tick adapter, lir {})",
+        f.name, f.hash.hex
+    );
+    let _ = writeln!(
+        e.out,
+        "define i32 @{tick}(ptr %lat.state, ptr %lat.args, ptr %lat.out, ptr %lat.yielded){} {{",
+        if opts.strict_fp { "" } else { " #0" }
+    );
+    e.spill_mark = Some(e.out.len());
+    for ((v, ty), (offset, _)) in f.params.iter().zip(arg_slots.iter()) {
+        let addr = gep_temp(e, "%lat.args", *offset);
+        unpack_from(e, &format!("%v{v}"), &addr, ty);
+    }
+    let mut call_args: Vec<String> = Vec::new();
+    let internal_aggregate = matches!(f.rets.as_slice(), [LirTy::Struct { .. }]);
+    if internal_aggregate || f.rets.len() > 1 {
+        call_args.push("ptr %lat.out".to_string());
+    }
+    for (v, ty) in &f.params {
+        call_args.push(format!("{} %v{v}", ir_ty(ty)));
+    }
+    let joined = call_args.join(", ");
+    match f.rets.as_slice() {
+        [] => {
+            let _ = writeln!(e.out, "  call void @{sym}({joined})");
+        }
+        [only] if internal_aggregate || f.rets.len() > 1 => {
+            let _ = writeln!(e.out, "  call void @{sym}({joined})");
+            let _ = only;
+        }
+        [only] => {
+            let Some(tmp) = e.fresh_value() else {
+                e.fail("no fresh SSA id for a task tick result");
+                return;
+            };
+            let _ = writeln!(e.out, "  %v{tmp} = call {} @{sym}({joined})", ir_ty(only));
+            if matches!(only, LirTy::Slice { .. }) {
+                let _ = writeln!(
+                    e.out,
+                    "  store {{ ptr, i64 }} %v{tmp}, ptr %lat.out, align 8"
+                );
+            } else {
+                let _ = writeln!(
+                    e.out,
+                    "  store {} %v{tmp}, ptr %lat.out, align {}",
+                    ir_ty(only),
+                    only.align().unwrap_or(1).max(1)
+                );
+            }
+        }
+        _ => {
+            let _ = writeln!(e.out, "  call void @{sym}({joined})");
+        }
+    }
+    let _ = writeln!(e.out, "  ret i32 0");
+    let spills = std::mem::take(&mut e.spills);
+    if !spills.is_empty() {
+        if let Some(mark) = e.spill_mark {
+            e.out.insert_str(mark, &spills);
+        }
+    }
+    let _ = writeln!(e.out, "}}");
+}
+
+/// The bare SSA address of a value's bytes, for the channel runtime:
+/// aggregates already are their address; a slice is spilled as its pair;
+/// scalars are spilled (the `element_address` rule, plus slices).
+fn value_address(e: &mut Emitter, value: u32, ty: &LirTy) -> Option<String> {
+    let size = ty.size().unwrap_or(8).max(1);
+    match ty {
+        LirTy::Struct { .. } | LirTy::Arr { .. } => Some(format!("%v{value}")),
+        _ => {
+            let slot = e.fresh_value()?;
+            e.spill(format!(
+                "%v{slot} = alloca i8, i64 {size}, align 8 ; chan value"
+            ));
+            if matches!(ty, LirTy::Slice { .. }) {
+                let _ = writeln!(
+                    e.out,
+                    "  store {{ ptr, i64 }} %v{value}, ptr %v{slot}, align 8"
+                );
+            } else {
+                let _ = writeln!(
+                    e.out,
+                    "  store {} %v{value}, ptr %v{slot}, align {}",
+                    ir_ty(ty),
+                    ty.align().unwrap_or(1).max(1)
+                );
+            }
+            Some(format!("%v{slot}"))
+        }
+    }
+}
+
+/// Allocate the result block of a `chan.*`/`nursery.join` call and return its
+/// bare SSA name. The block is a stack slot hoisted by `e.spill`, so it
+/// dominates every use the way a constructor block does.
+fn enum_result_block(e: &mut Emitter, rets: &[LirTy], dst: Option<u32>) -> Option<String> {
+    let Some(ty) = rets.first() else {
+        e.fail("channel operation has no result type");
+        return None;
+    };
+    let size = ty.size().unwrap_or(16).max(8);
+    if let Some(d) = dst {
+        e.types.insert(d, ty.clone());
+        e.spill(format!(
+            "%v{d} = alloca i8, i64 {size}, align 64 ; chan result"
+        ));
+        Some(format!("%v{d}"))
+    } else {
+        let slot = e.fresh_value()?;
+        e.spill(format!(
+            "%v{slot} = alloca i8, i64 {size}, align 64 ; chan result"
+        ));
+        Some(format!("%v{slot}"))
+    }
+}
+
+/// Store the enum tag pointer selected from a runtime status word: `status`
+/// compared against each `(code, tag)` in turn. Tag 0 of the block is where
+/// every enum representation keeps its variant pointer (the `Field` reads at
+/// offset 0 in lowered matches agree).
+fn store_status_tag(e: &mut Emitter, block: &str, status_name: &str, arms: &[(i32, &str)]) {
+    let mut current: Option<String> = None;
+    for (code, tag) in arms.iter().rev() {
+        let t = e.fresh_temp().unwrap_or(0);
+        let sym = e.symbol_pointer(tag);
+        let cmp = format!("%lat.cmp{t}");
+        let _ = writeln!(e.out, "  {cmp} = icmp eq i32 {status_name}, {code}");
+        let sel = format!("%lat.tag{t}");
+        match &current {
+            None => {
+                let _ = writeln!(e.out, "  {sel} = select i1 {cmp}, ptr {sym}, ptr null");
+            }
+            Some(prev) => {
+                let _ = writeln!(e.out, "  {sel} = select i1 {cmp}, ptr {sym}, ptr {prev}");
+            }
+        }
+        current = Some(sel);
+    }
+    let addr = gep_temp(e, block, 0);
+    if let Some(tag_name) = current {
+        let _ = writeln!(e.out, "  store ptr {tag_name}, ptr {addr}, align 8");
+    }
+}
+
+/// `task.sleep(ns)`: register the wake on the virtual clock. The following
+/// segment cut ends the tick; the scheduler reads the pend globals.
+fn emit_sleep_call(e: &mut Emitter, args: &[(u32, LirTy)]) {
+    let Some((ns, ty)) = args.first() else {
+        e.fail("`task.sleep` needs one duration argument");
+        return;
+    };
+    let f = e.need_intrinsic("lat_sleep_ns", "void", &["i64"]);
+    let operand = match ty {
+        LirTy::Int { bits: 64, .. } => format!("%v{ns}"),
+        _ => {
+            let Some(tmp) = e.fresh_value() else {
+                e.fail("no fresh SSA id for a sleep duration");
+                return;
+            };
+            let conv = match ty {
+                LirTy::Int { signed: true, .. } => "sext",
+                _ => "zext",
+            };
+            let _ = writeln!(e.out, "  %v{tmp} = {conv} {} %v{ns} to i64", ir_ty(ty));
+            format!("%v{tmp}")
+        }
+    };
+    let _ = writeln!(e.out, "  call void @{f}(i64 {operand})");
+}
+
+/// `chan.bounded(cap) -> (Sender, Receiver)`: one runtime id, stored twice.
+fn emit_chan_call(
+    e: &mut Emitter,
+    op: &str,
+    args: &[(u32, LirTy)],
+    rets: &[LirTy],
+    dst: Option<u32>,
+) {
+    let arg0 = |i: usize| -> Option<(u32, LirTy)> { args.get(i).cloned() };
+    match op {
+        "bounded" => {
+            let Some((cap, _)) = arg0(0) else {
+                e.fail("`chan.bounded` needs a capacity");
+                return;
+            };
+            let Some(block) = enum_result_block(e, rets, dst) else {
+                return;
+            };
+            let f = e.need_intrinsic("lat_chan_bounded", "i64", &["i64"]);
+            let Some(id) = e.fresh_value() else {
+                e.fail("no fresh SSA id for a channel id");
+                return;
+            };
+            let _ = writeln!(e.out, "  %v{id} = call i64 @{f}(i64 %v{cap})");
+            for offset in [0u32, 8] {
+                let addr = gep_temp(e, &block, offset);
+                let _ = writeln!(e.out, "  store i64 %v{id}, ptr {addr}, align 8");
+            }
+        }
+        "send" | "try_send" => {
+            let blocking = op == "send";
+            let (Some((tx, _)), Some((value, ty))) = (arg0(0), arg0(1)) else {
+                e.fail("`chan.send` needs a sender and a value");
+                return;
+            };
+            let Some(block) = enum_result_block(e, rets, dst) else {
+                return;
+            };
+            let len = ty.size().unwrap_or(8).max(1);
+            let Some(src) = value_address(e, value, &ty) else {
+                e.fail("no address for a channel value");
+                return;
+            };
+            let f = e.need_intrinsic("lat_chan_send", "i32", &["i64", "ptr", "i64", "i1"]);
+            let Some(status) = e.fresh_value() else {
+                e.fail("no fresh SSA id for a send status");
+                return;
+            };
+            let _ = writeln!(
+                e.out,
+                "  %v{status} = call i32 @{f}(i64 %v{tx}, ptr {src}, i64 {len}, i1 {})",
+                blocking as i32
+            );
+            // Tag: 0 Ok, 1 Pending (the lowering branches on it), else Err.
+            store_status_tag(
+                e,
+                &block,
+                &format!("%v{status}"),
+                &[(0, "Ok"), (1, "Pending"), (2, "Err")],
+            );
+            // The Err payload is `(value, ChanErr)`: value bytes at +8, the
+            // `ChanErr` tag pointer after the value (aligned to 8, the tuple
+            // rule the lowered `Field` offsets follow). Written
+            // unconditionally; only the Err arm reads them.
+            let vaddr = gep_temp(e, &block, 8);
+            emit_memcpy(e, &vaddr, &src, u64::from(len));
+            let kaddr = gep_temp(e, &block, 8 + align_up_u32(len, 8));
+            let t = e.fresh_temp().unwrap_or(0);
+            let closed = e.symbol_pointer("Closed");
+            let full = e.symbol_pointer("Full");
+            let _ = writeln!(e.out, "  %lat.err{t} = icmp eq i32 %v{status}, 2");
+            let _ = writeln!(
+                e.out,
+                "  %lat.kind{t} = select i1 %lat.err{t}, ptr {closed}, ptr {full}"
+            );
+            let _ = writeln!(e.out, "  store ptr %lat.kind{t}, ptr {kaddr}, align 8");
+        }
+        "recv" | "try_recv" => {
+            let blocking = op == "recv";
+            let Some((rx, _)) = arg0(0) else {
+                e.fail("`chan.recv` needs a receiver");
+                return;
+            };
+            let Some(block) = enum_result_block(e, rets, dst) else {
+                return;
+            };
+            let cap = rets
+                .first()
+                .and_then(|t| t.size())
+                .unwrap_or(16)
+                .saturating_sub(8);
+            let paddr = gep_temp(e, &block, 8);
+            let f = e.need_intrinsic("lat_chan_recv", "i32", &["i64", "ptr", "i64", "i1"]);
+            let Some(status) = e.fresh_value() else {
+                e.fail("no fresh SSA id for a recv status");
+                return;
+            };
+            let _ = writeln!(
+                e.out,
+                "  %v{status} = call i32 @{f}(i64 %v{rx}, ptr {paddr}, i64 {cap}, i1 {})",
+                blocking as i32
+            );
+            // Tag: 0 Some(payload already written at +8), 1 Pending, else None.
+            store_status_tag(
+                e,
+                &block,
+                &format!("%v{status}"),
+                &[(0, "Some"), (1, "Pending"), (2, "None")],
+            );
+        }
+        "clone_tx" => {
+            let Some((tx, _)) = arg0(0) else {
+                e.fail("`chan.clone_tx` needs a sender");
+                return;
+            };
+            let f = e.need_intrinsic("lat_chan_clone_tx", "void", &["i64"]);
+            let _ = writeln!(e.out, "  call void @{f}(i64 %v{tx})");
+            if let Some(d) = dst {
+                if let Some(ty) = rets.first() {
+                    e.types.insert(d, ty.clone());
+                }
+                let _ = writeln!(e.out, "  %v{d} = add i64 %v{tx}, 0");
+            }
+        }
+        "close_tx" | "close_rx" => {
+            let Some((h, _)) = arg0(0) else {
+                e.fail("channel close needs a handle");
+                return;
+            };
+            let f = e.need_intrinsic(
+                if op == "close_tx" {
+                    "lat_chan_close_tx"
+                } else {
+                    "lat_chan_close_rx"
+                },
+                "void",
+                &["i64"],
+            );
+            let _ = writeln!(e.out, "  call void @{f}(i64 %v{h})");
+        }
+        _ => {
+            e.fail(format!("unknown channel primitive `chan.{op}`"));
+        }
+    }
+}
+
+/// Render reactor call argument `i` as an `i64` SSA operand,
+/// widening narrow integers (the listen port is u16 — i16 in SSA,
+/// i64 in the C ABI).
+fn net_i64_arg(e: &mut Emitter, args: &[(u32, LirTy)], i: usize) -> Option<String> {
+    let (v, ty) = args.get(i)?;
+    match ty {
+        LirTy::Int { bits, signed } if *bits < 64 => {
+            let w = e.fresh_value()?;
+            let op = if *signed { "sext" } else { "zext" };
+            let _ = writeln!(e.out, "  %v{w} = {op} i{bits} %v{v} to i64");
+            Some(format!("i64 %v{w}"))
+        }
+        _ => Some(format!("i64 %v{v}")),
+    }
+}
+
+/// Reactor primitives (REACTOR.md §2/§3/§6): the R1 VM fake's native
+/// twin is the R2 epoll backend in the hosted runtime. The C ABI
+/// mirrors `lat_chan_*`: status 0 = Some (payload written at
+/// block+8), 1 = Pending (the primitive set the LAT_PEND_NET
+/// globals), 2 = None. `script_*`/`set_slow` script the fake only
+/// and are refused here — the native leg talks to real sockets.
+fn emit_net_call(
+    e: &mut Emitter,
+    op: &str,
+    args: &[(u32, LirTy)],
+    rets: &[LirTy],
+    dst: Option<u32>,
+) {
+    let arg0 = |i: usize| -> Option<u32> { args.get(i).map(|(v, _)| *v) };
+    match op {
+        "setup" => {
+            let rendered: Vec<String> = (0..5).filter_map(|i| net_i64_arg(e, args, i)).collect();
+            if rendered.len() != 5 {
+                e.fail("`net.setup` needs five sizes");
+                return;
+            }
+            let f = e.need_intrinsic(
+                "lat_net_setup",
+                "void",
+                &["i64", "i64", "i64", "i64", "i64"],
+            );
+            let joined = rendered.join(", ");
+            let _ = writeln!(e.out, "  call void @{f}({joined})");
+        }
+        "listen" => {
+            let Some(port) = net_i64_arg(e, args, 0) else {
+                e.fail("`net.listen` needs a port");
+                return;
+            };
+            let f = e.need_intrinsic("lat_net_listen", "i64", &["i64"]);
+            let Some(d) = dst else { return };
+            if let Some(ty) = rets.first() {
+                e.types.insert(d, ty.clone());
+            }
+            let _ = writeln!(e.out, "  %v{d} = call i64 @{f}({port})");
+        }
+        "accept" | "try_accept" | "recv" | "try_recv" => {
+            let blocking = !op.starts_with("try_");
+            let Some(h) = arg0(0) else {
+                e.fail("`net.accept`/`net.recv` need a handle");
+                return;
+            };
+            let Some(block) = enum_result_block(e, rets, dst) else {
+                return;
+            };
+            let paddr = gep_temp(e, &block, 8);
+            let fname = if op.contains("accept") {
+                "lat_net_accept"
+            } else {
+                "lat_net_recv"
+            };
+            let f = e.need_intrinsic(fname, "i32", &["i64", "ptr", "i1"]);
+            let Some(status) = e.fresh_value() else {
+                e.fail("no fresh SSA id for a reactor status");
+                return;
+            };
+            let _ = writeln!(
+                e.out,
+                "  %v{status} = call i32 @{f}(i64 %v{h}, ptr {paddr}, i1 {})",
+                blocking as i32
+            );
+            store_status_tag(
+                e,
+                &block,
+                &format!("%v{status}"),
+                &[(0, "Some"), (1, "Pending"), (2, "None")],
+            );
+        }
+        "send" | "try_send" => {
+            let blocking = op == "send";
+            let (Some(h), Some((data, ty))) = (arg0(0), args.get(1).cloned()) else {
+                e.fail("`net.send` needs a connection and bytes");
+                return;
+            };
+            let Some(block) = enum_result_block(e, rets, dst) else {
+                return;
+            };
+            let Some((ptr_arg, len_arg)) = text_parts(e, data, &ty) else {
+                return;
+            };
+            let paddr = gep_temp(e, &block, 8);
+            let f = e.need_intrinsic("lat_net_send", "i32", &["i64", "ptr", "i64", "i1", "ptr"]);
+            let Some(status) = e.fresh_value() else {
+                e.fail("no fresh SSA id for a reactor status");
+                return;
+            };
+            let _ = writeln!(
+                e.out,
+                "  %v{status} = call i32 @{f}(i64 %v{h}, {ptr_arg}, {len_arg}, i1 {}, ptr {paddr})",
+                blocking as i32
+            );
+            store_status_tag(
+                e,
+                &block,
+                &format!("%v{status}"),
+                &[(0, "Some"), (1, "Pending"), (2, "None")],
+            );
+        }
+        "slot_len" | "acc_len" | "acc_free" | "send_acc_len" | "pool_free" | "conn_generation" => {
+            let fname = format!("lat_net_{op}");
+            let arity = if op == "pool_free" { 0 } else { 1 };
+            let params: &[&str] = if arity == 0 { &[] } else { &["i64"] };
+            let f = e.need_intrinsic(&fname, "i64", params);
+            let rendered: Vec<String> =
+                (0..arity).filter_map(|i| net_i64_arg(e, args, i)).collect();
+            if rendered.len() != arity {
+                e.fail("reactor query is missing its argument");
+                return;
+            }
+            let joined = rendered.join(", ");
+            match dst {
+                Some(d) => {
+                    if let Some(ty) = rets.first() {
+                        e.types.insert(d, ty.clone());
+                    }
+                    let _ = writeln!(e.out, "  %v{d} = call i64 @{f}({joined})");
+                }
+                None => {
+                    let _ = writeln!(e.out, "  call i64 @{f}({joined})");
+                }
+            }
+        }
+        "evict" => {
+            let (Some(h), Some(slot), Some(from), Some(to)) = (arg0(0), arg0(1), arg0(2), arg0(3))
+            else {
+                e.fail("`net.evict` needs (conn, slot, from, to)");
+                return;
+            };
+            let f = e.need_intrinsic("lat_net_evict", "i64", &["i64", "i64", "i64", "i64"]);
+            match dst {
+                Some(d) => {
+                    if let Some(ty) = rets.first() {
+                        e.types.insert(d, ty.clone());
+                    }
+                    let _ = writeln!(
+                        e.out,
+                        "  %v{d} = call i64 @{f}(i64 %v{h}, i64 %v{slot}, i64 %v{from}, i64 %v{to})"
+                    );
+                }
+                None => {
+                    let _ = writeln!(
+                        e.out,
+                        "  call i64 @{f}(i64 %v{h}, i64 %v{slot}, i64 %v{from}, i64 %v{to})"
+                    );
+                }
+            }
+        }
+        "slot_at" | "acc_at" => {
+            let (Some(h), Some(off), Some(len)) = (arg0(0), arg0(1), arg0(2)) else {
+                e.fail("`net.slot_at`/`net.acc_at` need (handle, off, len)");
+                return;
+            };
+            let fname = if op == "slot_at" {
+                "lat_net_slot_ptr"
+            } else {
+                "lat_net_acc_ptr"
+            };
+            let f = e.need_intrinsic(fname, "ptr", &["i64", "i64", "i64"]);
+            let Some(pv) = e.fresh_value() else {
+                e.fail("no fresh SSA id for a reactor slice pointer");
+                return;
+            };
+            let _ = writeln!(
+                e.out,
+                "  %v{pv} = call ptr @{f}(i64 %v{h}, i64 %v{off}, i64 %v{len})"
+            );
+            let Some(d) = dst else { return };
+            if let Some(ty) = rets.first() {
+                e.types.insert(d, ty.clone());
+            }
+            let Some(tag) = e.fresh_temp() else {
+                e.fail("no fresh temp for a reactor slice");
+                return;
+            };
+            let _ = writeln!(
+                e.out,
+                "  %lat.np{tag} = insertvalue {{ ptr, i64 }} undef, ptr %v{pv}, 0"
+            );
+            let _ = writeln!(
+                e.out,
+                "  %v{d} = insertvalue {{ ptr, i64 }} %lat.np{tag}, i64 %v{len}, 1"
+            );
+        }
+        "release" | "close" => {
+            let Some(h) = arg0(0) else {
+                e.fail("reactor release/close needs a handle");
+                return;
+            };
+            let fname = if op == "release" {
+                "lat_net_release"
+            } else {
+                "lat_net_close"
+            };
+            let f = e.need_intrinsic(fname, "void", &["i64"]);
+            let _ = writeln!(e.out, "  call void @{f}(i64 %v{h})");
+        }
+        "acc_drop" => {
+            let (Some(h), Some(n)) = (arg0(0), arg0(1)) else {
+                e.fail("`net.acc_drop` needs (conn, n)");
+                return;
+            };
+            let f = e.need_intrinsic("lat_net_acc_drop", "void", &["i64", "i64"]);
+            let _ = writeln!(e.out, "  call void @{f}(i64 %v{h}, i64 %v{n})");
+        }
+        "script_accept" | "script_arrive" | "script_close" | "script_send_done" | "set_slow" => {
+            e.fail(format!(
+                "`net::{op}` scripts the R1 VM fake reactor; the native leg (R2) uses real sockets — remove the call or run under `lat run`"
+            ));
+        }
+        _ => {
+            e.fail(format!("unknown reactor primitive `net.{op}`"));
+        }
+    }
+}
+
+/// `nursery.enter`/`exit`/`join` and the spawn/pump registrations.
+fn emit_nursery_call(
+    e: &mut Emitter,
+    target: &str,
+    args: &[(u32, LirTy)],
+    rets: &[LirTy],
+    dst: Option<u32>,
+) {
+    match target {
+        "nursery.enter" => {
+            let f = e.need_intrinsic("lat_nursery_enter", "i64", &[]);
+            if let Some(d) = dst {
+                if let Some(ty) = rets.first() {
+                    e.types.insert(d, ty.clone());
+                }
+                let _ = writeln!(e.out, "  %v{d} = call i64 @{f}()");
+            } else {
+                let _ = writeln!(e.out, "  call i64 @{f}()");
+            }
+        }
+        "nursery.exit" => {
+            let f = e.need_intrinsic("lat_nursery_exit", "void", &[]);
+            let _ = writeln!(e.out, "  call void @{f}()");
+        }
+        "nursery.join" => {
+            let Some((task, _)) = args.first().cloned() else {
+                e.fail("`nursery.join` needs a task handle");
+                return;
+            };
+            let Some(block) = enum_result_block(e, rets, dst) else {
+                return;
+            };
+            let cap = rets
+                .first()
+                .and_then(|t| t.size())
+                .unwrap_or(16)
+                .saturating_sub(8);
+            let paddr = gep_temp(e, &block, 8);
+            let f = e.need_intrinsic("lat_nursery_join", "i32", &["i64", "ptr", "i64"]);
+            let Some(status) = e.fresh_value() else {
+                e.fail("no fresh SSA id for a join status");
+                return;
+            };
+            let _ = writeln!(
+                e.out,
+                "  %v{status} = call i32 @{f}(i64 %v{task}, ptr {paddr}, i64 {cap})"
+            );
+            // Tag: 0 Ready(payload copied at +8), else Pending.
+            store_status_tag(
+                e,
+                &block,
+                &format!("%v{status}"),
+                &[(0, "Ready"), (1, "Pending")],
+            );
+        }
+        _ => {
+            let (name, payload) = if let Some(n) = target.strip_prefix("nursery.spawn:") {
+                (n, &args[1.min(args.len())..])
+            } else if let Some(n) = target.strip_prefix("nursery.pump:") {
+                (n, &args[2.min(args.len())..])
+            } else {
+                e.fail(format!("unknown nursery primitive `{target}`"));
+                return;
+            };
+            let is_pump = target.starts_with("nursery.pump:");
+            let Some(sig) = e.poll_sigs.get(name).cloned() else {
+                e.fail(format!("nursery target `{name}` is not a known function"));
+                return;
+            };
+            let arg_tys: Vec<LirTy> = payload.iter().map(|(_, t)| t.clone()).collect();
+            let Some((args_size, layout)) = multi_return_layout(&arg_tys) else {
+                e.fail(format!("nursery target `{name}` arguments have no layout"));
+                return;
+            };
+            let Some(buf) = e.fresh_value() else {
+                e.fail("no fresh SSA id for nursery arguments");
+                return;
+            };
+            e.spill(format!(
+                "%v{buf} = alloca i8, i64 {}, align 64 ; nursery args",
+                args_size.max(1)
+            ));
+            for ((value, ty), (offset, _)) in payload.iter().zip(layout.iter()) {
+                let addr = gep_temp(e, &format!("%v{buf}"), *offset);
+                pack_into(e, &addr, *value, ty);
+            }
+            let f = e.need_intrinsic(
+                "lat_nursery_spawn",
+                "i64",
+                &["ptr", "ptr", "i64", "i64", "i64", "i64", "i64"],
+            );
+            let pump_tx = if is_pump {
+                match args.get(1) {
+                    Some((tx, _)) => format!("%v{tx}"),
+                    None => "-1".to_string(),
+                }
+            } else {
+                "-1".to_string()
+            };
+            let id_name = match dst {
+                Some(d) => {
+                    if let Some(ty) = rets.first() {
+                        e.types.insert(d, ty.clone());
+                    }
+                    format!("%v{d}")
+                }
+                None => match e.fresh_value() {
+                    Some(v) => format!("%v{v}"),
+                    None => {
+                        e.fail("no fresh SSA id for a nursery handle");
+                        return;
+                    }
+                },
+            };
+            let _ = writeln!(
+                e.out,
+                "  {id_name} = call i64 @{f}(ptr @{}, ptr %v{buf}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {})",
+                sig.tick, args_size, sig.out_size, sig.yielded_size, sig.state_size,
+                pump_tx
+            );
+        }
+    }
+}
+
+/// A plain call to a poll function: pack the argument image, allocate a
+/// fresh (zeroed) state, and run the function to completion through the
+/// scheduler — `Machine::call` on an `is_poll` target, mirrored. The result
+/// image is then read back under the ordinary call-result rules.
+fn emit_poll_call(
+    e: &mut Emitter,
+    sig: &PollSig,
+    args: &[(u32, LirTy)],
+    rets: &[LirTy],
+    dst: Option<u32>,
+) {
+    let arg_tys: Vec<LirTy> = args.iter().map(|(_, t)| t.clone()).collect();
+    let Some((args_size, layout)) = multi_return_layout(&arg_tys) else {
+        e.fail("poll call arguments have no computable layout");
+        return;
+    };
+    let memzero = |e: &mut Emitter, slot: u32, size: u32| {
+        let m = e.need_intrinsic("llvm.memset.p0.i64", "void", &["ptr", "i8", "i64", "i1"]);
+        let _ = writeln!(
+            e.out,
+            "  call void @{m}(ptr %v{slot}, i8 0, i64 {size}, i1 false)"
+        );
+    };
+    let Some(buf) = e.fresh_value() else {
+        e.fail("no fresh SSA id for poll arguments");
+        return;
+    };
+    e.spill(format!(
+        "%v{buf} = alloca i8, i64 {}, align 64 ; poll args",
+        args_size.max(1)
+    ));
+    for ((value, ty), (offset, _)) in args.iter().zip(layout.iter()) {
+        let addr = gep_temp(e, &format!("%v{buf}"), *offset);
+        pack_into(e, &addr, *value, ty);
+    }
+    let Some(state) = e.fresh_value() else {
+        e.fail("no fresh SSA id for poll state");
+        return;
+    };
+    e.spill(format!(
+        "%v{state} = alloca i8, i64 {}, align 8 ; poll state",
+        sig.state_size.max(8)
+    ));
+    memzero(e, state, sig.state_size.max(8));
+    // The results image: a single aggregate result *is* its block (the
+    // internal-aggregate rule); multi-results likewise hand the caller the
+    // image pointer; a single scalar is loaded back out below.
+    let single_struct = matches!(rets, [LirTy::Struct { .. }]);
+    let out_name: String = if single_struct {
+        match dst {
+            Some(d) => {
+                e.types.insert(d, rets[0].clone());
+                e.spill(format!(
+                    "%v{d} = alloca i8, i64 {}, align 64 ; poll out",
+                    sig.out_size.max(1)
+                ));
+                format!("%v{d}")
+            }
+            None => match e.fresh_value() {
+                Some(slot) => {
+                    e.spill(format!(
+                        "%v{slot} = alloca i8, i64 {}, align 64 ; poll out",
+                        sig.out_size.max(1)
+                    ));
+                    format!("%v{slot}")
+                }
+                None => {
+                    e.fail("no fresh SSA id for poll results");
+                    return;
+                }
+            },
+        }
+    } else {
+        match e.fresh_value() {
+            Some(slot) => {
+                e.spill(format!(
+                    "%v{slot} = alloca i8, i64 {}, align 64 ; poll out",
+                    sig.out_size.max(1)
+                ));
+                if rets.len() > 1 {
+                    if let Some(d) = dst {
+                        e.types.insert(
+                            d,
+                            LirTy::Ptr {
+                                to: Box::new(LirTy::int(8, false)),
+                                mutable: false,
+                            },
+                        );
+                    }
+                }
+                format!("%v{slot}")
+            }
+            None => {
+                e.fail("no fresh SSA id for poll results");
+                return;
+            }
+        }
+    };
+    let Some(yielded) = e.fresh_value() else {
+        e.fail("no fresh SSA id for poll yields");
+        return;
+    };
+    e.spill(format!(
+        "%v{yielded} = alloca i8, i64 {}, align 8 ; poll yielded",
+        sig.yielded_size.max(8)
+    ));
+    let run = e.need_intrinsic("lat_run_poll", "void", &["ptr", "ptr", "ptr", "ptr", "ptr"]);
+    let _ = writeln!(
+        e.out,
+        "  call void @{run}(ptr @{}, ptr %v{state}, ptr %v{buf}, ptr {out_name}, ptr %v{yielded})",
+        sig.tick
+    );
+    if !single_struct && rets.len() == 1 {
+        let ty = &rets[0];
+        if let Some(d) = dst {
+            e.types.insert(d, ty.clone());
+            if matches!(ty, LirTy::Slice { .. }) {
+                let _ = writeln!(
+                    e.out,
+                    "  %v{d} = load {{ ptr, i64 }}, ptr {out_name}, align 8"
+                );
+            } else {
+                let _ = writeln!(
+                    e.out,
+                    "  %v{d} = load {}, ptr {out_name}, align {}",
+                    ir_ty(ty),
+                    ty.align().unwrap_or(1).max(1)
+                );
+            }
+        }
+    } else if rets.len() > 1 {
+        if let Some(d) = dst {
+            // The caller reads the image through the pointer the ordinary
+            // multi-return path would have produced: name the slot by `dst`
+            // via a copy of the pointer value.
+            let _ = writeln!(e.out, "  %v{d} = add ptr {out_name}, 0");
+            e.types.insert(
+                d,
+                LirTy::Ptr {
+                    to: Box::new(LirTy::int(8, false)),
+                    mutable: false,
+                },
+            );
+        }
+    }
+}
+
 fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
     // A void instruction still needs distinct temporary names. In particular,
     // `par_map` emits one store per element and all of those stores have no LIR
@@ -1590,6 +3798,41 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
         None => format!("%{n}_tmp{temporary}"),
     };
     match ins {
+        // D-93 option (b), native leg. A `FnPtr` word is the function's address
+        // (`ptrtoint`), and a call through it is an LLVM indirect call whose
+        // type is the call site's own argument and result types. That type is
+        // only sound because `check_fn_values` proved, for the whole program,
+        // that every function whose address is taken has exactly this
+        // signature; a mismatching program is refused before emission.
+        LirInstr::FnAddr { symbol, ty } => {
+            let v = d("fn_addr");
+            let sym = e.symbol(symbol);
+            let _ = writeln!(e.out, "  {v} = ptrtoint ptr @{sym} to {}", ir_ty(ty));
+            if let Some(dst) = dst {
+                e.types.insert(dst, ty.clone());
+            }
+        }
+        LirInstr::CallValue { callee, args, rets } => {
+            let fp = format!("%fp{tag}");
+            let _ = writeln!(e.out, "  {fp} = inttoptr i64 %v{callee} to ptr");
+            let a: Vec<String> = args
+                .iter()
+                .map(|(x, ty)| format!("{} %v{x}", ir_ty(ty)))
+                .collect();
+            match rets.as_slice() {
+                [] => {
+                    let _ = writeln!(e.out, "  call void {fp}({})", a.join(", "));
+                }
+                [ret] => {
+                    let v = d("call_value");
+                    if let Some(dst) = dst {
+                        e.types.insert(dst, ret.clone());
+                    }
+                    let _ = writeln!(e.out, "  {v} = call {} {fp}({})", ir_ty(ret), a.join(", "));
+                }
+                _ => e.fail("an indirect call with several results has no native form yet"),
+            }
+        }
         LirInstr::Const(lit, ty) => {
             let v = d("const");
             if let Some(dst) = dst {
@@ -1658,7 +3901,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             // A bitcast preserves signed zero and NaN payloads; `fadd … 0.0`
             // would turn -0 into +0 and could quiet a signalling NaN.
             match (lit, ty) {
-                (lattice_ast::core::LitVal::Float(f), LirTy::Float { bits: 16 }) => {
+                (lattice_ast::core::LitVal::Float(f), LirTy::Float { kind: FloatTy::F16 }) => {
                     let _ = writeln!(
                         e.out,
                         "  {v}_wide = bitcast i64 {} to double",
@@ -1666,7 +3909,20 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     );
                     let _ = writeln!(e.out, "  {v} = fptrunc double {v}_wide to half");
                 }
-                (lattice_ast::core::LitVal::Float(f), LirTy::Float { bits: 32 }) => {
+                (
+                    lattice_ast::core::LitVal::Float(f),
+                    LirTy::Float {
+                        kind: FloatTy::BF16,
+                    },
+                ) => {
+                    let _ = writeln!(
+                        e.out,
+                        "  {v}_wide = bitcast i64 {} to double",
+                        f.to_bits() as i64
+                    );
+                    let _ = writeln!(e.out, "  {v} = fptrunc double {v}_wide to bfloat");
+                }
+                (lattice_ast::core::LitVal::Float(f), LirTy::Float { kind: FloatTy::F32 }) => {
                     let _ = writeln!(
                         e.out,
                         "  {v} = bitcast i32 {} to float",
@@ -1691,9 +3947,12 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 e.types.insert(dst, t.clone());
             }
             let body = match &t {
-                // `add double %v, 0` is not IR: the integer literal is not a
-                // floating-point constant. A float copy needs a float zero.
-                LirTy::Float { .. } => format!("fadd {} %v{v}, 0.0", ir_ty(&t)),
+                // A copy must not compute: `fadd %v, 0.0` turns -0 into +0 and
+                // can quiet a signalling NaN, which the VM's plain value copy
+                // preserves (VM != LLVM on both). An identity bitcast moves
+                // the bits and nothing else — the same reason the constant
+                // arm above materialises floats by bitcast.
+                LirTy::Float { .. } => format!("bitcast {0} %v{v} to {0}", ir_ty(&t)),
                 _ if ir_ty(&t) == "ptr" => {
                     format!("getelementptr inbounds i8, ptr %v{v}, i64 0")
                 }
@@ -1903,7 +4162,19 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 if matches!(ty, LirTy::Int { signed: false, .. }) {
                     "udiv"
                 } else {
-                    "sdiv"
+                    // Signed division: `MIN / -1` overflows, and a plain
+                    // `sdiv` is poison there while the VM traps (checked
+                    // arithmetic, §11.2). There is no DivOverflow
+                    // obligation to discharge — divisor-zero is
+                    // contractual and fully static (D-58 audit) — so the
+                    // check is operational and always on, in the trap
+                    // helper the `*Trap` ops already use.
+                    let helper = e.trap_helper(TrapHelperOp::Div, ty);
+                    let _ = writeln!(
+                        e.out,
+                        "  {v} = call {it} @{helper}({it} %v{lhs}, {it} %v{rhs})"
+                    );
+                    return;
                 }
             } else if op == "mod" {
                 if matches!(ty, LirTy::Int { signed: false, .. }) {
@@ -2140,7 +4411,75 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             if let Some(dst) = dst {
                 e.types.insert(dst, to.clone());
             }
+            // The emitted SSA type of the source is authoritative: erasure
+            // occasionally declares a wider `from` than the value was emitted
+            // with (a `chan.send` Err payload field read at its layout width,
+            // then cast), and LLVM must convert from the type the value
+            // actually has or the module does not assemble.
+            let from_recorded = e.types.get(value).cloned();
+            let from_holder;
+            let from = match &from_recorded {
+                // Only a same-family width correction: a recorded type from
+                // another family (a synthetic fixture's parameter, say) must
+                // not turn a float->int saturating cast into a trunc.
+                Some(recorded)
+                    if ir_ty(recorded) != ir_ty(from)
+                        && matches!(
+                            (recorded, from),
+                            (LirTy::Int { .. }, LirTy::Int { .. })
+                                | (LirTy::Float { .. }, LirTy::Float { .. })
+                        ) =>
+                {
+                    from_holder = recorded.clone();
+                    &from_holder
+                }
+                _ => from,
+            };
             let (fi, ti) = (ir_ty(from), ir_ty(to));
+            // `f16` and `bf16` are incomparable formats (D-13): neither holds
+            // the other's values, and LLVM has no direct conversion between
+            // them. Route through `f32`, which represents both exactly, so
+            // the only rounding is the final narrowing.
+            if let (
+                LirTy::Float {
+                    kind: from_kind @ (FloatTy::F16 | FloatTy::BF16),
+                },
+                LirTy::Float {
+                    kind: to_kind @ (FloatTy::F16 | FloatTy::BF16),
+                },
+            ) = (from, to)
+            {
+                if from_kind != to_kind {
+                    let Some(temp) = e.fresh_temp() else {
+                        e.fail("no fresh temporary name for a float cast");
+                        return;
+                    };
+                    let wide = format!("%cast_wide{temp}");
+                    e.emit_translated(
+                        format!("{wide} = fpext {fi} %v{value} to float"),
+                        crate::translate::float_cast(
+                            *from_kind,
+                            FloatTy::F32,
+                            crate::translate::Cast {
+                                from: &fi,
+                                to: "float",
+                            },
+                        ),
+                    );
+                    e.emit_translated(
+                        format!("{v} = fptrunc float {wide} to {ti}"),
+                        crate::translate::float_cast(
+                            FloatTy::F32,
+                            *to_kind,
+                            crate::translate::Cast {
+                                from: "float",
+                                to: &ti,
+                            },
+                        ),
+                    );
+                    return;
+                }
+            }
             let body = match (from, to) {
                 // Widening vs narrowing is decided by width and signedness: every
                 // cast used to be emitted as `trunc`, so `u32 -> u64` produced
@@ -2156,13 +4495,13 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                         format!("add {ti} %v{value}, 0")
                     }
                 }
-                (LirTy::Float { bits: fb }, LirTy::Float { bits: tb }) => {
-                    if tb < fb {
-                        format!("fptrunc {fi} %v{value} to {ti}")
-                    } else if tb > fb {
+                (LirTy::Float { kind: from_kind }, LirTy::Float { kind: to_kind }) => {
+                    if from_kind == to_kind {
+                        format!("bitcast {fi} %v{value} to {ti}")
+                    } else if crate::translate::float_widens(*from_kind, *to_kind) {
                         format!("fpext {fi} %v{value} to {ti}")
                     } else {
-                        format!("bitcast {fi} %v{value} to {ti}")
+                        format!("fptrunc {fi} %v{value} to {ti}")
                     }
                 }
                 (LirTy::Float { .. }, LirTy::Int { signed, .. }) => {
@@ -2212,9 +4551,9 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     let ir = crate::translate::Cast { from: &fi, to: &ti };
                     crate::translate::integer_cast(*fb, *signed, *tb, ir)
                 }
-                (LirTy::Float { bits: fb }, LirTy::Float { bits: tb }) => {
+                (LirTy::Float { kind: from_kind }, LirTy::Float { kind: to_kind }) => {
                     let ir = crate::translate::Cast { from: &fi, to: &ti };
-                    crate::translate::float_cast(*fb, *tb, ir)
+                    crate::translate::float_cast(*from_kind, *to_kind, ir)
                 }
                 (LirTy::Int { signed, .. }, LirTy::Float { .. }) => Some(
                     crate::translate::Expected::new(if *signed { "sitofp" } else { "uitofp" })
@@ -2275,6 +4614,19 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             let size = ty.size().unwrap_or(1).max(1) * (*count).max(1);
             let f = e.need_intrinsic("lat_alloc", "ptr", &["i64"]);
             let _ = writeln!(e.out, "  {v} = call ptr @{f}(i64 {size})");
+        }
+        LirInstr::CopyArr { src, ty } => {
+            // A deep array copy (D-132): the length is closed in the type, so the
+            // byte count is a constant here and the VM copies the same number.
+            let v = d("copy_arr");
+            if let Some(dst) = dst {
+                e.types.insert(dst, ty.clone());
+            }
+            let size = u64::from(ty.size().unwrap_or(1).max(1));
+            let f = e.need_intrinsic("lat_alloc", "ptr", &["i64"]);
+            let _ = writeln!(e.out, "  {v} = call ptr @{f}(i64 {size})");
+            let source = operand_ptr(e, *src, &tag);
+            emit_memcpy(e, &v, &source, size);
         }
         LirInstr::Free(v0) => {
             // A view borrows the bytes it points into; releasing it would free
@@ -2384,12 +4736,21 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     "  %aggfield{tag}_{field_index} = getelementptr inbounds i8, ptr {v}, i64 {}",
                     field.offset
                 );
-                let _ = writeln!(
-                    e.out,
-                    "  store {} %v{value}, ptr %aggfield{tag}_{field_index}, align {}",
-                    ir_ty(field_ty),
-                    field_ty.align().unwrap_or(1).max(1)
-                );
+                if is_inline_aggregate(field_ty) {
+                    emit_memcpy(
+                        e,
+                        &format!("%aggfield{tag}_{field_index}"),
+                        &format!("%v{value}"),
+                        u64::from(field_ty.size().unwrap_or(8)),
+                    );
+                } else {
+                    let _ = writeln!(
+                        e.out,
+                        "  store {} %v{value}, ptr %aggfield{tag}_{field_index}, align {}",
+                        ir_ty(field_ty),
+                        field_ty.align().unwrap_or(1).max(1)
+                    );
+                }
             }
         }
         LirInstr::MakeSlice {
@@ -2466,24 +4827,37 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             index,
             ty,
             offset,
+            address,
         } => {
             let v = d("field");
             if let Some(dst) = dst {
                 e.types.insert(dst, ty.clone());
             }
-            let _ = writeln!(
-                e.out,
-                "  %foff{tag} = getelementptr inbounds i8, ptr %v{base}, i64 {off}",
-                tag = tag,
-                off = offset
-            );
-            let _ = writeln!(
-                e.out,
-                "  {v} = load {}, ptr %foff{tag}, align {}",
-                ir_ty(ty),
-                ty.align().unwrap_or(1).max(1),
-                tag = tag
-            );
+            if *address || is_inline_aggregate(ty) {
+                // The subobject stays where it was constructed; a chained
+                // field reads through this address. `address` is a borrow
+                // of the field (`&h.inner`): the result is the field's
+                // storage itself, never the word stored in it (D-31).
+                let _ = writeln!(
+                    e.out,
+                    "  {v} = getelementptr inbounds i8, ptr %v{base}, i64 {off}",
+                    off = offset
+                );
+            } else {
+                let _ = writeln!(
+                    e.out,
+                    "  %foff{tag} = getelementptr inbounds i8, ptr %v{base}, i64 {off}",
+                    tag = tag,
+                    off = offset
+                );
+                let _ = writeln!(
+                    e.out,
+                    "  {v} = load {}, ptr %foff{tag}, align {}",
+                    ir_ty(ty),
+                    ty.align().unwrap_or(1).max(1),
+                    tag = tag
+                );
+            }
             let _ = index; // the source index is retained for the VM's Agg view
         }
         LirInstr::FieldStore {
@@ -2507,12 +4881,21 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 e.out,
                 "  %fsoff{tag} = getelementptr inbounds i8, ptr %v{base}, i64 {offset}"
             );
-            let _ = writeln!(
-                e.out,
-                "  store {} %v{value}, ptr %fsoff{tag}, align {}",
-                ir_ty(ty),
-                ty.align().unwrap_or(1).max(1)
-            );
+            if is_inline_aggregate(ty) {
+                emit_memcpy(
+                    e,
+                    &format!("%fsoff{tag}"),
+                    &format!("%v{value}"),
+                    u64::from(ty.size().unwrap_or(8)),
+                );
+            } else {
+                let _ = writeln!(
+                    e.out,
+                    "  store {} %v{value}, ptr %fsoff{tag}, align {}",
+                    ir_ty(ty),
+                    ty.align().unwrap_or(1).max(1)
+                );
+            }
             let _ = index; // the source index is retained for the VM's Agg view
             let _ = writeln!(
                 e.out,
@@ -2563,6 +4946,292 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 let _ = writeln!(e.out, "  {v} = add {} %v{ptr}, 0", ir_ty(result));
             }
         }
+        LirInstr::FfiCall {
+            symbol,
+            args,
+            params,
+            modes,
+            rets,
+            outs,
+            passes,
+            ..
+        } => {
+            // A certified bind call (§7.2, D-105): AOT emits a direct
+            // `declare` + call to the C symbol, and the driver links
+            // `-l<lib>` (`driver::build`). Marshalling mirrors the VM
+            // (`ffi_mode` in erasure decides per parameter), so the
+            // executors cannot drift apart on shapes.
+            let ret0 = rets.first().cloned().unwrap_or(LirTy::Unit);
+            // Lowering refuses these shapes; this is the backstop that
+            // keeps a hand-built program from emitting nonsense IR.
+            let unshaped = |t: &LirTy| {
+                matches!(
+                    t,
+                    LirTy::Struct { .. }
+                        | LirTy::Slice { .. }
+                        | LirTy::Arr { .. }
+                        | LirTy::Fn { .. }
+                ) || matches!(t, LirTy::Float { kind } if matches!(kind, FloatTy::F16 | FloatTy::BF16))
+            };
+            if unshaped(&ret0) {
+                e.fail(format!(
+                    "ffi {symbol}: return shape {ret0:?} is not dispatched"
+                ));
+                return;
+            }
+            for (i, t) in params.iter().enumerate() {
+                if unshaped(t) {
+                    e.fail(format!(
+                        "ffi {symbol}: parameter {i} shape {t:?} is not dispatched"
+                    ));
+                    return;
+                }
+            }
+            let ir_ret = match &ret0 {
+                LirTy::Unit => "void".to_string(),
+                // C `_Bool` returns in a byte; the LIR value is `i1`.
+                LirTy::Bool => "i8".to_string(),
+                t => ir_ty(t),
+            };
+            let param_tys: Vec<String> = params
+                .iter()
+                .map(|t| {
+                    if matches!(t, LirTy::Bool) {
+                        "i1".to_string()
+                    } else {
+                        ir_ty(t)
+                    }
+                })
+                .collect();
+            e.declare(
+                symbol,
+                &ir_ret,
+                &param_tys.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
+            // Caller-argument mapping (`#[out]` parameters have none),
+            // exactly as the VM computes it.
+            let mut arg_of_param: Vec<Option<usize>> = Vec::with_capacity(params.len());
+            let mut next = 0usize;
+            for i in 0..params.len() {
+                if outs.contains(&(i as u32)) {
+                    arg_of_param.push(None);
+                } else {
+                    arg_of_param.push(Some(next));
+                    next += 1;
+                }
+            }
+            // Out buffers: entry-block allocas, zeroed before the call.
+            let mut out_bufs: BTreeMap<u32, String> = BTreeMap::new();
+            if !outs.is_empty() {
+                let memset =
+                    e.need_intrinsic("llvm.memset.p0.i64", "void", &["ptr", "i8", "i64", "i1"]);
+                for &oi in outs {
+                    let pointee = match &params[oi as usize] {
+                        LirTy::Ptr { to, .. } => (**to).clone(),
+                        _ => {
+                            e.fail(format!("ffi {symbol}: out parameter {oi} is not a pointer"));
+                            return;
+                        }
+                    };
+                    let size = pointee.size().unwrap_or(8).max(1);
+                    let align = pointee.align().unwrap_or(8).max(1);
+                    let buf = format!("%ffi.out{tag}.{oi}");
+                    e.spill(format!("{buf} = alloca i8, i64 {size}, align {align}"));
+                    let _ = writeln!(
+                        e.out,
+                        "  call void @{memset}(ptr {buf}, i8 0, i64 {size}, i1 false)"
+                    );
+                    out_bufs.insert(oi, buf);
+                }
+            }
+            let mut call_args: Vec<String> = Vec::with_capacity(params.len());
+            for i in 0..params.len() {
+                if outs.contains(&(i as u32)) {
+                    call_args.push(format!("ptr {}", out_bufs[&(i as u32)]));
+                    continue;
+                }
+                let ai = arg_of_param[i].expect("caller argument");
+                let operand = args[ai];
+                match modes.get(i).copied().unwrap_or(FfiParamMode::Value) {
+                    FfiParamMode::Value => {
+                        call_args.push(format!("{} %v{operand}", param_tys[i]));
+                    }
+                    FfiParamMode::PtrDirect => {
+                        call_args.push(format!("ptr %v{operand}"));
+                    }
+                    FfiParamMode::HandleDeref => {
+                        // The operand addresses the handle's cell; C
+                        // wants the handle itself.
+                        let t = format!("%ffi.handle{tag}.{i}");
+                        let _ = writeln!(e.out, "  {t} = load i64, ptr %v{operand}, align 8");
+                        call_args.push(format!("i64 {t}"));
+                    }
+                    FfiParamMode::RefCell => {
+                        let pointee = match &params[i] {
+                            LirTy::Ptr { to, .. } => (**to).clone(),
+                            _ => {
+                                e.fail(format!(
+                                    "ffi {symbol}: parameter {i} is not a pointer cell"
+                                ));
+                                return;
+                            }
+                        };
+                        let ity = ir_ty(&pointee);
+                        let align = pointee.align().unwrap_or(8).max(1);
+                        let cell = format!("%ffi.cell{tag}.{i}");
+                        e.spill(format!("{cell} = alloca {ity}, align {align}"));
+                        let _ = writeln!(
+                            e.out,
+                            "  store {ity} %v{operand}, ptr {cell}, align {align}"
+                        );
+                        call_args.push(format!("ptr {cell}"));
+                    }
+                }
+            }
+            // A `_Bool` return arrives as a byte, and a multi-slot
+            // result is boxed into an aggregate named after the
+            // destination; both name the raw call result apart from
+            // `%v{dst}` so neither collides with it.
+            let ret_ssa = if ir_ret == "void" {
+                let _ = writeln!(e.out, "  call void @{symbol}({})", call_args.join(", "));
+                None
+            } else {
+                let v = if matches!(ret0, LirTy::Bool) || rets.len() > 1 {
+                    format!("%ffi.ret{tag}")
+                } else {
+                    d("ffi")
+                };
+                let _ = writeln!(
+                    e.out,
+                    "  {v} = call {ir_ret} @{symbol}({})",
+                    call_args.join(", ")
+                );
+                Some(v)
+            };
+            if rets.len() == 1 {
+                if let Some(dst) = dst {
+                    match &ret0 {
+                        // A unit value has no IR representation of its own.
+                        LirTy::Unit => {
+                            e.types.insert(dst, LirTy::u64());
+                            let _ = writeln!(e.out, "  %v{dst} = add i64 0, 0 ; unit");
+                        }
+                        LirTy::Bool => {
+                            e.types.insert(dst, LirTy::Bool);
+                            let src = ret_ssa.as_deref().unwrap_or("0");
+                            let _ = writeln!(e.out, "  %v{dst} = trunc i8 {src} to i1");
+                        }
+                        _ => {
+                            e.types.insert(dst, ret0.clone());
+                        }
+                    }
+                }
+            } else {
+                let Some((size, slots)) = multi_return_layout(rets) else {
+                    e.fail(format!("ffi {symbol}: result layout is not computable"));
+                    return;
+                };
+                let slot = match dst {
+                    Some(value) => value,
+                    None => match e.fresh_value() {
+                        Some(value) => value,
+                        None => {
+                            e.fail("no fresh SSA id for ffi result");
+                            return;
+                        }
+                    },
+                };
+                let ptr = format!("%v{slot}");
+                e.spill(format!(
+                    "{ptr} = alloca i8, i64 {size}, align 64 ; ffi slots"
+                ));
+                if let Some(dst) = dst {
+                    e.types.insert(
+                        dst,
+                        LirTy::Ptr {
+                            to: Box::new(LirTy::int(8, false)),
+                            mutable: false,
+                        },
+                    );
+                }
+                // Slot 0: the C return value.
+                if !matches!(ret0, LirTy::Unit) {
+                    let (off0, ty0) = slots[0].clone();
+                    let (val, ity) = if matches!(ret0, LirTy::Bool) {
+                        let t = format!("%ffi.retb{tag}");
+                        let _ = writeln!(
+                            e.out,
+                            "  {t} = trunc i8 {} to i1",
+                            ret_ssa.as_deref().unwrap_or("0")
+                        );
+                        (t, "i1".to_string())
+                    } else {
+                        (ret_ssa.expect("return value"), ir_ty(&ty0))
+                    };
+                    let _ = writeln!(
+                        e.out,
+                        "  %ffi.slot{tag}.0 = getelementptr inbounds i8, ptr {ptr}, i64 {off0}"
+                    );
+                    let _ = writeln!(
+                        e.out,
+                        "  store {ity} {val}, ptr %ffi.slot{tag}.0, align {}",
+                        ty0.align().unwrap_or(1).max(1)
+                    );
+                }
+                // Out slots: load the scalar, copy the aggregate image.
+                for (j, &oi) in outs.iter().enumerate() {
+                    let idx = 1 + j;
+                    let (off, ty) = slots[idx].clone();
+                    let buf = out_bufs[&oi].clone();
+                    let _ = writeln!(
+                        e.out,
+                        "  %ffi.slot{tag}.{idx} = getelementptr inbounds i8, ptr {ptr}, i64 {off}"
+                    );
+                    match &ty {
+                        LirTy::Struct { size, .. } => {
+                            emit_memcpy(
+                                e,
+                                &format!("%ffi.slot{tag}.{idx}"),
+                                &buf,
+                                u64::from(*size),
+                            );
+                        }
+                        _ => {
+                            let t = format!("%ffi.out{tag}.{idx}");
+                            let _ = writeln!(
+                                e.out,
+                                "  {t} = load {}, ptr {buf}, align {}",
+                                ir_ty(&ty),
+                                ty.align().unwrap_or(8).max(1)
+                            );
+                            let _ = writeln!(
+                                e.out,
+                                "  store {} {t}, ptr %ffi.slot{tag}.{idx}, align {}",
+                                ir_ty(&ty),
+                                ty.align().unwrap_or(1).max(1)
+                            );
+                        }
+                    }
+                }
+                // Pass-through slots: the argument SSA itself.
+                for (j, &pi) in passes.iter().enumerate() {
+                    let idx = 1 + outs.len() + j;
+                    let (off, ty) = slots[idx].clone();
+                    let ai = arg_of_param[pi as usize].expect("pass argument");
+                    let operand = args[ai];
+                    let _ = writeln!(
+                        e.out,
+                        "  %ffi.slot{tag}.{idx} = getelementptr inbounds i8, ptr {ptr}, i64 {off}"
+                    );
+                    let _ = writeln!(
+                        e.out,
+                        "  store {} %v{operand}, ptr %ffi.slot{tag}.{idx}, align {}",
+                        ir_ty(&ty),
+                        ty.align().unwrap_or(1).max(1)
+                    );
+                }
+            }
+        }
         LirInstr::Call {
             target,
             args,
@@ -2580,6 +5249,31 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             if target == "__lat_io_write" {
                 emit_io_write(e, args, dst);
                 return;
+            }
+            if target == "task.sleep" {
+                emit_sleep_call(e, args);
+                return;
+            }
+            if let Some(operation) = target.strip_prefix("chan.") {
+                emit_chan_call(e, operation, args, rets, dst);
+                return;
+            }
+            if target.starts_with("nursery.") {
+                emit_nursery_call(e, target, args, rets, dst);
+                return;
+            }
+            if let Some(operation) = target.strip_prefix("net.") {
+                emit_net_call(e, operation, args, rets, dst);
+                return;
+            }
+            if let Some(sig) = e.poll_sigs.get(target).cloned() {
+                if sig.is_poll {
+                    // A plain call to a segmented function runs it to
+                    // completion through the native scheduler (D-104 poll
+                    // protocol), mirroring `Machine::call` on `is_poll`.
+                    emit_poll_call(e, &sig, args, rets, dst);
+                    return;
+                }
             }
             if let Some(operation) = target.strip_prefix("__lat_derive_") {
                 let operation = operation
@@ -2869,9 +5563,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
 fn suffix(t: &LirTy) -> String {
     match t {
         LirTy::Int { bits, .. } => format!("i{bits}"),
-        LirTy::Float { bits: 16 } => "f16".into(),
-        LirTy::Float { bits: 32 } => "f32".into(),
-        LirTy::Float { .. } => "f64".into(),
+        LirTy::Float { kind } => kind.name().into(),
         _ => "i64".into(),
     }
 }
@@ -2971,6 +5663,34 @@ fn emit_term(
         LirTerm::PollPending(state) => {
             let _ = writeln!(e.out, "  ret i32 {state} ; poll pending");
         }
+        LirTerm::Yield { .. } => {
+            // Stream yields are pump-driver cuts (D-104): a poll function
+            // emits them through `emit_term_poll`; reaching the plain
+            // emitter means erasure left a non-poll function with a cut.
+            e.error = Some(
+                Diagnostic::new(
+                    ErrorCode::Backend,
+                    Span::dummy(),
+                    "stream yield reached the plain emitter (D-104): poll functions take the tick path, so this is an internal inconsistency, not a user program",
+                )
+                .with_subcode("SEGMENT_NATIVE"),
+            );
+            let _ = writeln!(e.out, "  unreachable");
+        }
+        LirTerm::Suspend { .. } => {
+            // Segment cuts emit through `emit_term_poll` (D-104 native
+            // poll protocol); reaching the plain emitter means erasure
+            // left a non-poll function with a cut.
+            e.error = Some(
+                Diagnostic::new(
+                    ErrorCode::Backend,
+                    Span::dummy(),
+                    "segment cut reached the plain emitter (D-104): poll functions take the tick path, so this is an internal inconsistency, not a user program",
+                )
+                .with_subcode("SEGMENT_NATIVE"),
+            );
+            let _ = writeln!(e.out, "  unreachable");
+        }
         LirTerm::Unreachable => {
             let _ = writeln!(e.out, "  unreachable");
         }
@@ -2994,6 +5714,7 @@ fn main_shim(
     symbol: &str,
     native_results: &BTreeMap<String, NativeResult>,
     result_tags: &Option<String>,
+    declared: &std::collections::BTreeSet<String>,
 ) -> Result<Option<String>, Diagnostic> {
     let (f, entry_symbol) = if let Some(f) = program.functions.iter().find(|f| f.name == "main") {
         let symbol = program
@@ -3021,7 +5742,7 @@ fn main_shim(
         match ty {
             LirTy::Int { bits: 8 | 16 | 32 | 64, .. } => {}
             LirTy::Bool => {}
-            LirTy::Float { bits: 32 | 64 } => {}
+            LirTy::Float { .. } => {}
             _ => {
                 return Err(entry_error(format!(
                     "native entry `{}` has unsupported parameter type {ty:?}; use c-lib/c-shared for this signature",
@@ -3071,6 +5792,17 @@ fn main_shim(
         let _ = writeln!(out, "declare double @strtod(ptr, ptr)");
         let _ = writeln!(out);
     }
+    if f.is_poll {
+        // The emitter may already have declared these for poll call sites in
+        // the body; a second declaration is a clang error, so consult the set.
+        if !declared.contains("lat_run_poll") {
+            let _ = writeln!(out, "declare void @lat_run_poll(ptr, ptr, ptr, ptr, ptr)");
+        }
+        if !declared.contains("llvm.memset.p0.i64") {
+            let _ = writeln!(out, "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)");
+        }
+        let _ = writeln!(out);
+    }
     let _ = writeln!(out, "define i32 @{symbol}(i32 %lat.argc, ptr %lat.argv) {{");
     let _ = writeln!(out, "entry:");
     let _ = writeln!(
@@ -3085,6 +5817,7 @@ fn main_shim(
     let _ = writeln!(out, "lat.invoke:");
 
     let mut call_args = Vec::new();
+    let mut arg_values: Vec<(String, LirTy)> = Vec::new();
     for (index, (_, ty)) in f.params.iter().enumerate() {
         let function = match ty {
             LirTy::Int { signed: true, .. } => "strtoll",
@@ -3224,17 +5957,65 @@ fn main_shim(
                 let _ = writeln!(out, "  %lat.arg{index} = icmp ne i64 %lat.raw{index}, 0");
                 format!("%lat.arg{index}")
             }
-            LirTy::Float { bits: 32 } => {
+            LirTy::Float { kind: FloatTy::F32 } => {
                 let _ = writeln!(
                     out,
                     "  %lat.arg{index} = fptrunc double %lat.raw{index} to float"
                 );
                 format!("%lat.arg{index}")
             }
-            LirTy::Float { bits: 64 } => format!("%lat.raw{index}"),
+            LirTy::Float { kind: FloatTy::F64 } => format!("%lat.raw{index}"),
+            LirTy::Float { .. } => {
+                let _ = writeln!(
+                    out,
+                    "  %lat.arg{index} = fptrunc double %lat.raw{index} to {}",
+                    ir_ty(ty)
+                );
+                format!("%lat.arg{index}")
+            }
             _ => unreachable!("parameter types were checked above"),
         };
         call_args.push(format!("{} {argument}", ir_ty(ty)));
+        arg_values.push((argument, ty.clone()));
+    }
+
+    // A segmented entry runs through the native scheduler (D-104 poll
+    // protocol) instead of a direct call: pack the converted scalars into
+    // the argument image, zero a fresh state, and let the result branches
+    // below read the outcome image exactly as they read a direct call's.
+    let poll_tick = if f.is_poll {
+        Some(format!("latpoll_{entry_symbol}"))
+    } else {
+        None
+    };
+    if let Some(tick) = &poll_tick {
+        let param_tys: Vec<LirTy> = f.params.iter().map(|(_, t)| t.clone()).collect();
+        let (args_size, arg_layout) = multi_return_layout(&param_tys).unwrap_or((8, Vec::new()));
+        let state_size = poll_state_size(f).max(8);
+        let yielded_size = poll_yielded_size(f).unwrap_or(8).max(8);
+        let _ = tick;
+        let _ = writeln!(
+            out,
+            "  %lat.poll.args = alloca i8, i64 {}, align 64",
+            args_size.max(1)
+        );
+        for ((name, ty), (offset, _)) in arg_values.iter().zip(arg_layout.iter()) {
+            let _ = writeln!(out, "  %lat.poll.arg{offset} = getelementptr inbounds i8, ptr %lat.poll.args, i64 {offset}");
+            let _ = writeln!(
+                out,
+                "  store {}, ptr %lat.poll.arg{offset}, align {}",
+                format_args!("{} {name}", ir_ty(ty)),
+                ty.align().unwrap_or(1).max(1)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "  %lat.poll.state = alloca i8, i64 {state_size}, align 8"
+        );
+        let _ = writeln!(
+            out,
+            "  %lat.poll.yielded = alloca i8, i64 {yielded_size}, align 8"
+        );
     }
 
     if let Some(native) = native_result {
@@ -3258,11 +6039,23 @@ fn main_shim(
         );
         let mut result_args = vec!["ptr %lat.result".to_string()];
         result_args.extend(call_args.iter().cloned());
-        let _ = writeln!(
-            out,
-            "  call void @{entry_symbol}({}), !lat.entry !0",
-            result_args.join(", ")
-        );
+        if let Some(tick) = &poll_tick {
+            let _ = writeln!(
+                out,
+                "  call void @llvm.memset.p0.i64(ptr %lat.poll.state, i8 0, i64 {}, i1 false)",
+                poll_state_size(f).max(8)
+            );
+            let _ = writeln!(
+                out,
+                "  call void @lat_run_poll(ptr @{tick}, ptr %lat.poll.state, ptr %lat.poll.args, ptr %lat.result, ptr %lat.poll.yielded), !lat.entry !0"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  call void @{entry_symbol}({}), !lat.entry !0",
+                result_args.join(", ")
+            );
+        }
         let _ = writeln!(
             out,
             "  %lat.result.tag.addr = getelementptr inbounds i8, ptr %lat.result, i64 0"
@@ -3315,6 +6108,49 @@ fn main_shim(
             }
         } else {
             let _ = writeln!(out, "  ret i32 1");
+        }
+    } else if let Some(tick) = &poll_tick {
+        let out_size = multi_return_layout(&f.rets)
+            .map_or(8, |(size, _)| size)
+            .max(8);
+        let _ = writeln!(out, "  %lat.poll.out = alloca i8, i64 {out_size}, align 64");
+        let _ = writeln!(
+            out,
+            "  call void @llvm.memset.p0.i64(ptr %lat.poll.state, i8 0, i64 {}, i1 false)",
+            poll_state_size(f).max(8)
+        );
+        let _ = writeln!(
+            out,
+            "  call void @lat_run_poll(ptr @{tick}, ptr %lat.poll.state, ptr %lat.poll.args, ptr %lat.poll.out, ptr %lat.poll.yielded), !lat.entry !0"
+        );
+        if f.rets.is_empty() {
+            let _ = writeln!(out, "  ret i32 0");
+        } else {
+            let _ = writeln!(
+                out,
+                "  %lat.ret = load {}, ptr %lat.poll.out, align {}",
+                ir_ty(&f.rets[0]),
+                f.rets[0].align().unwrap_or(1).max(1)
+            );
+            let conversion = match &f.rets[0] {
+                LirTy::Int { bits: 32, .. } => None,
+                LirTy::Int { bits, .. } if *bits > 32 => {
+                    Some(format!("trunc {} %lat.ret to i32", ir_ty(&f.rets[0])))
+                }
+                LirTy::Int { bits, signed } => Some(format!(
+                    "{} i{} %lat.ret to i32",
+                    if *signed { "sext" } else { "zext" },
+                    bits
+                )),
+                LirTy::Bool => Some("zext i1 %lat.ret to i32".to_string()),
+                _ => unreachable!("result types were checked above"),
+            };
+            if let Some(conversion) = conversion {
+                let _ = writeln!(out, "  %lat.exit = {conversion}");
+                let _ = writeln!(out, "  ret i32 %lat.exit");
+            } else {
+                let _ = writeln!(out, "  ret i32 %lat.ret");
+            }
         }
     } else {
         let args = call_args.join(", ");
@@ -3626,7 +6462,7 @@ mod tests {
 
     #[test]
     fn float_ops_use_intrinsics_with_nan_propagation() {
-        let ft = LirTy::Float { bits: 64 };
+        let ft = LirTy::float(FloatTy::F64);
         let p = program(
             vec![
                 LirInstr::Bin {
@@ -3655,7 +6491,7 @@ mod tests {
 
     #[test]
     fn fma_and_rounding_ops_preserve_their_operand_arity() {
-        let ft = LirTy::Float { bits: 64 };
+        let ft = LirTy::float(FloatTy::F64);
         let mut p = program(
             vec![
                 LirInstr::Tern {
@@ -3705,7 +6541,7 @@ mod tests {
             op: "ffloor".into(),
             lhs: 0,
             rhs: 1,
-            ty: LirTy::Float { bits: 64 },
+            ty: LirTy::float(FloatTy::F64),
         }];
         invalid.functions[0].regions[0].results = vec![Some(3)];
         invalid.functions[0].regions[0].term = LirTerm::Ret(vec![3], Vec::new());
@@ -3719,7 +6555,7 @@ mod tests {
 
     #[test]
     fn intrinsic_declarations_are_global_and_deduplicated() {
-        let ft = LirTy::Float { bits: 64 };
+        let ft = LirTy::float(FloatTy::F64);
         let mut p = program(
             vec![LirInstr::Un {
                 op: "fsqrt".into(),
@@ -3746,7 +6582,7 @@ mod tests {
     #[test]
     fn unsigned_casts_and_division_use_unsigned_llvm_operations() {
         let unsigned = LirTy::int(64, false);
-        let ft = LirTy::Float { bits: 64 };
+        let ft = LirTy::float(FloatTy::F64);
         let p = program(
             vec![
                 LirInstr::Cast {
@@ -3806,7 +6642,7 @@ mod tests {
 
     #[test]
     fn literal_bits_preserve_signed_zero_and_integer_width() {
-        let ft = LirTy::Float { bits: 64 };
+        let ft = LirTy::float(FloatTy::F64);
         let p = program(
             vec![
                 LirInstr::Const(lattice_ast::core::LitVal::Float(-0.0), ft.clone()),
@@ -3827,7 +6663,7 @@ mod tests {
     fn float_to_int_casts_saturate() {
         let p = program(
             vec![LirInstr::Cast {
-                from: LirTy::Float { bits: 64 },
+                from: LirTy::float(FloatTy::F64),
                 to: LirTy::int(32, true),
                 value: 0,
             }],

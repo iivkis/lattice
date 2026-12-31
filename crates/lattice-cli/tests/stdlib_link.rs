@@ -272,19 +272,63 @@ pub fn main(cap: &Cap[stdio]) -> i64
 
 #[test]
 fn every_example_in_the_library_runs() {
-    // Each `#[example]` is a program with a documented answer: `main` returns 0
-    // when the claim holds. Running them is what makes §12.4's "example" mean
-    // something stronger than "it type checks" — the library is executable and
-    // its examples are true.
+    // Each example is a file under `examples/` whose header states the answer
+    // `main` returns (`//! expect: exit N`). `lat run` prints that answer, so the
+    // assertion is on the printed value, not on the exit status: a run always
+    // exits 0, so an exit-status check alone let a false example pass (D-131).
+    let examples_root = workspace().join("examples");
+    let examples_dir: &std::path::Path = &examples_root;
     let index =
         lattice_tool::stdlib_index::build(&workspace().join("stdlib")).expect("stdlib index");
-    let mut ran = 0usize;
-    for entry in index.entries.iter().filter(|e| e.example.is_some()) {
-        let src = entry.example.clone().unwrap_or_default();
-        let name = entry.path().replace("::", "_");
-        let (code, stdout) = vm(&format!("example_{name}"), &src);
-        assert_eq!(code, 0, "`{}` example does not run: {stdout}", entry.path());
-        ran += 1;
+    let entries: Vec<_> = index
+        .entries
+        .iter()
+        .filter(|e| e.example.is_some())
+        .collect();
+    // D-138 item 4: measured 2026-12-31, this one test was 11.2 s — not because
+    // of the four native links in the other tests (4 × 0.11 s), but because
+    // ~100 independent `lat run` processes ran one after another. Each example
+    // writes its own uniquely named file in the shared scratch dir, so running
+    // the processes in a bounded pool preserves every assertion and cuts the
+    // wait by the number of cores.
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 8);
+    let chunk_size = entries.len().div_ceil(workers).max(1);
+    let results = std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for chunk in entries.chunks(chunk_size) {
+            let tx = tx.clone();
+            scope.spawn(move || {
+                for entry in chunk {
+                    let src = entry.example.clone().unwrap_or_default();
+                    let name = entry.path().replace("::", "_");
+                    let file = lattice_tool::examples::file_for(examples_dir, &entry.path());
+                    let text = std::fs::read_to_string(&file).expect("example file");
+                    let expected = lattice_tool::examples::expectation(&text).expect("header");
+                    let (code, stdout) = vm(&format!("example_{name}"), &src);
+                    tx.send((entry.path().to_string(), code, stdout, expected))
+                        .unwrap();
+                }
+            });
+        }
+        drop(tx);
+        rx.into_iter().collect::<Vec<_>>()
+    });
+    assert_eq!(
+        results.len(),
+        entries.len(),
+        "every example must be reported"
+    );
+    for (path, code, stdout, expected) in &results {
+        assert_eq!(*code, 0, "`{path}` example does not run: {stdout}");
+        assert_eq!(
+            stdout,
+            &expected.to_string(),
+            "`{path}` answers `{stdout}`, its header says `expect: exit {expected}`"
+        );
     }
+    let ran = results.len();
     assert!(ran >= 15, "expected the library's examples, ran {ran}");
 }

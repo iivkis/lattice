@@ -1,0 +1,20 @@
+//! example: std::sim::fs::file_with
+//! expect: exit 0
+use std::sim::fs::file_with;
+pub fn main() -> i64 eff() cost(time <= 64, work <= 64, mem <= 32) {
+    let mut v: own Vec[u8] = Vec::new();
+    v.push(80u8);
+    v.push(75u8);
+    v.push(3u8);
+    let e = file_with("f.bin", v);
+    let b2 = match e.bytes.get(2) {
+        Option::Some(b) => b,
+        Option::None => 0u8,
+    };
+    e.free();
+    if b2 == 3u8 {
+        0
+    } else {
+        1
+    }
+}

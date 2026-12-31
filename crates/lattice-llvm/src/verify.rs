@@ -7,10 +7,11 @@
 //! that names a block which does not define the value it claims — without
 //! needing LLVM installed.
 //!
-//! The check is dominance-aware in the only place it has to be: a `phi` operand
-//! is *defined in the block it names*, so it is legitimately a forward reference
-//! when that block comes later in the text (a loop's back edge). Everything else
-//! must already be defined.
+//! The check is dominance-aware where it has to be: a `phi` operand must be
+//! defined in a block dominating the predecessor it names (or be a parameter),
+//! so it is legitimately a forward reference when that block comes later in
+//! the text (a loop's back edge, a slice-guard block). Everything else must
+//! already be defined.
 
 /// A structural problem in an IR module.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +107,10 @@ struct FunctionFacts {
     blocks: Vec<String>,
     /// Values defined in each block, in order of appearance.
     defs: std::collections::BTreeMap<String, Vec<String>>,
+    /// Successor blocks per block, from `label %…` references on terminators.
+    succs: std::collections::BTreeMap<String, Vec<String>>,
+    /// Dominator sets for blocks reachable from the entry block.
+    dominators: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
 }
 
 /// Collect every function's blocks and definitions: a `phi` may name a block
@@ -141,6 +146,8 @@ fn collect(ir: &str) -> std::collections::BTreeMap<String, FunctionFacts> {
                     params,
                     blocks: Vec::new(),
                     defs: Default::default(),
+                    succs: Default::default(),
+                    dominators: Default::default(),
                 },
             );
             current = Some(name);
@@ -169,8 +176,106 @@ fn collect(ir: &str) -> std::collections::BTreeMap<String, FunctionFacts> {
                 f.defs.entry(key).or_default().push(v);
             }
         }
+        if let Some(from) = &block {
+            let mut targets = Vec::new();
+            for pos in label_positions(line) {
+                let rest = &line[pos + 1..];
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+                    .unwrap_or(rest.len());
+                if end > 0 {
+                    targets.push(rest[..end].to_string());
+                }
+            }
+            if !targets.is_empty() {
+                if let Some(f) = out.get_mut(&fname) {
+                    f.succs.entry(from.clone()).or_default().extend(targets);
+                }
+            }
+        }
+    }
+    for f in out.values_mut() {
+        f.dominators = dominator_sets(f);
     }
     out
+}
+
+/// Standard iterative dominators over a function's block graph, entry =
+/// first block. Blocks unreachable from the entry are absent from the
+/// result; their `phi` operands fall back to the older textual rule.
+fn dominator_sets(
+    f: &FunctionFacts,
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+    let mut dom = std::collections::BTreeMap::new();
+    let Some(entry) = f.blocks.first() else {
+        return dom;
+    };
+    let known: std::collections::BTreeSet<&str> = f.blocks.iter().map(|b| b.as_str()).collect();
+    let mut reachable: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut work = vec![entry.clone()];
+    while let Some(n) = work.pop() {
+        if reachable.insert(n.clone()) {
+            if let Some(ss) = f.succs.get(&n) {
+                for s in ss {
+                    if known.contains(s.as_str()) {
+                        work.push(s.clone());
+                    }
+                }
+            }
+        }
+    }
+    let mut preds: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (from, ss) in &f.succs {
+        if !reachable.contains(from) {
+            continue;
+        }
+        for s in ss {
+            if reachable.contains(s) {
+                preds.entry(s.clone()).or_default().push(from.clone());
+            }
+        }
+    }
+    for id in &reachable {
+        dom.insert(
+            id.clone(),
+            if id == entry {
+                std::collections::BTreeSet::from([entry.clone()])
+            } else {
+                reachable.clone()
+            },
+        );
+    }
+    loop {
+        let mut changed = false;
+        for id in &reachable {
+            if id == entry {
+                continue;
+            }
+            let mut meet: Option<std::collections::BTreeSet<String>> = None;
+            if let Some(ps) = preds.get(id) {
+                for p in ps {
+                    match &meet {
+                        None => meet = Some(dom[p].clone()),
+                        Some(m) => {
+                            meet = Some(m.intersection(&dom[p]).cloned().collect());
+                        }
+                    }
+                }
+            }
+            if let Some(mut m) = meet {
+                m.insert(id.clone());
+                if dom[id] != m {
+                    dom.insert(id.clone(), m);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    dom
 }
 
 /// Check a whole module.
@@ -229,6 +334,8 @@ pub fn verify_ir(ir: &str) -> Result<(), Vec<IrError>> {
                 params: f.params.clone(),
                 blocks: f.blocks.clone(),
                 defs: f.defs.clone(),
+                succs: f.succs.clone(),
+                dominators: f.dominators.clone(),
             });
             in_function = true;
             depth = 1;
@@ -305,22 +412,30 @@ pub fn verify_ir(ir: &str) -> Result<(), Vec<IrError>> {
                     ));
                     continue;
                 }
-                // A definition in the *entry* block is also a definition the
-                // predecessor can hand over: the entry block dominates every
-                // other block, which is exactly why the emitter puts its stack
-                // slots and scalar spills there (DEVIATIONS D-91) instead of
-                // inside the region that addresses them.
-                let known = f
-                    .defs
-                    .get(&label)
-                    .map(|d| d.contains(&value))
-                    .unwrap_or(false)
-                    || f.blocks
-                        .first()
-                        .and_then(|entry| f.defs.get(entry))
+                // A definition in any block dominating the named predecessor
+                // is a definition the predecessor can hand over (this subsumes
+                // the entry block, whose stack slots and scalar spills the
+                // emitter puts there precisely because it dominates every
+                // other block — DEVIATIONS D-91). Predecessors unreachable
+                // from the entry keep the older textual rule: defined in the
+                // predecessor itself or in the entry block.
+                let defined_in = |block: &str| -> bool {
+                    f.defs
+                        .get(block)
                         .map(|d| d.contains(&value))
                         .unwrap_or(false)
-                    || f.params.contains(&value);
+                };
+                let known = f.params.contains(&value)
+                    || match f.dominators.get(&label) {
+                        Some(doms) => doms.iter().any(|d| defined_in(d)),
+                        None => {
+                            defined_in(&label)
+                                || f.blocks
+                                    .first()
+                                    .map(|entry| defined_in(entry))
+                                    .unwrap_or(false)
+                        }
+                    };
                 if !known {
                     errors.push(IrError::new(
                         i + 1,

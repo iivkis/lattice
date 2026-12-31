@@ -7,7 +7,7 @@ use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
     Attr, AttrArg, BinOp, Clauses, Expr, ExprKind, GenericParam, Generics, Ident, ImplItem, Item,
     ItemKind, Lit, Param, ParamKind, Path, RetTy, TraitItem, Type, TypeArg, TypeKind, UnOp,
-    UseDecl,
+    UseDecl, Vis,
 };
 use lattice_core::{check_predicate, derive_predicate, PredicateCert, Shape, TypeDefEnv};
 use std::collections::{BTreeMap, BTreeSet};
@@ -136,13 +136,92 @@ pub struct FnSignature {
     /// lets a caller prove a callee's preconditions and instantiate its
     /// postconditions instead of silently dropping the contract at a call.
     pub clauses: Clauses,
-    /// `stream fn`: the callee is a state machine whose body runs only to its
-    /// first `yield`, and nothing in this build drives the second poll.  The
-    /// flag is part of the signature so a *call* can be refused where the name
-    /// is (D-104); the declaration itself stays legal, because that is what the
-    /// capability and effect measurements of §14.9 and `cap_in_stream_state`
-    /// read.
+    /// `stream fn`: the callee is a state machine. A direct *call* is
+    /// refused where the name is (D-104) — its body runs only to the
+    /// first `yield` — but the nursery pump (`stream::pump`, phase 3
+    /// stream driver) drives it poll by poll, so the flag is part of
+    /// the signature for both the refusal and the pump check. The
+    /// declaration itself stays legal, because that is what the
+    /// capability and effect measurements of §14.9 and
+    /// `cap_in_stream_state` read.
     pub suspends: bool,
+}
+
+/// Collect the implicit const-generic names of one signature type (D-30):
+/// a bare lowercase name in a const argument position — `TypeArg::Const` of
+/// any nominal head, or the parser's `Type(Path(name))` spelling of an
+/// `Arr` length — that no `[...]` declared. `Fin`/`Nat` are excluded: their
+/// argument is a value occurrence (§11.1), so `Fin[n]` over a parameter `n`
+/// must not turn `n` into a type parameter. Compound const expressions
+/// (`Arr[u32, n + 1]`) are not collected and stay unclosed, as before.
+fn collect_implicit_const_generics(
+    ty: &Type,
+    declared: &BTreeSet<String>,
+    out: &mut Vec<(String, lattice_ast::Span)>,
+) {
+    match &ty.kind {
+        TypeKind::Path { path, args } => {
+            let head = path
+                .segments
+                .last()
+                .map(|segment| segment.name.as_str())
+                .unwrap_or_default();
+            let value_dependent = matches!(head, "Fin" | "Nat");
+            for (index, arg) in args.iter().enumerate() {
+                let bare = match arg {
+                    TypeArg::Const(expr) => bare_const_name(expr),
+                    // The surface parser spells a const generic in type
+                    // position as `Type(Path(n))` (see `infer_types`); for
+                    // `Arr` every argument after the element is a length.
+                    TypeArg::Type(inner) if head == "Arr" && index > 0 => match &inner.kind {
+                        TypeKind::Path {
+                            path,
+                            args: inner_args,
+                        } if inner_args.is_empty() && path.segments.len() == 1 => {
+                            let segment = &path.segments[0];
+                            Some((segment.name.clone(), segment.span))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((name, span)) = bare {
+                    if !value_dependent
+                        && name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                        && !declared.contains(&name)
+                        && !out.iter().any(|(known, _)| known == &name)
+                    {
+                        out.push((name, span));
+                    }
+                }
+                if let TypeArg::Type(inner) = arg {
+                    collect_implicit_const_generics(inner, declared, out);
+                }
+            }
+        }
+        TypeKind::Own(inner) | TypeKind::Slice(inner) => {
+            collect_implicit_const_generics(inner, declared, out)
+        }
+        TypeKind::Borrow { inner, .. } => collect_implicit_const_generics(inner, declared, out),
+        TypeKind::Tuple(types) => {
+            for inner in types {
+                collect_implicit_const_generics(inner, declared, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The name of a const argument that is a bare single-segment path, with
+/// its span — the only implicit-const-generic shape collected (D-30).
+fn bare_const_name(expr: &Expr) -> Option<(String, lattice_ast::Span)> {
+    match &expr.kind {
+        ExprKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
+            let segment = &path.segments[0];
+            Some((segment.name.clone(), segment.span))
+        }
+        _ => None,
+    }
 }
 
 impl FnSignature {
@@ -169,10 +248,38 @@ impl FnSignature {
                     .collect()
             })
             .unwrap_or_default();
+        let ret_ty = ret_type_of(ret);
+        // D-30: a bare lowercase name in a const argument position that no
+        // `[...]` declares (`Arr[u32, n]`, the standard library's own
+        // spelling) is an implicit const generic. Declaring it here, in the
+        // one constructor every signature funnels through, lets call-site
+        // inference (`infer_types`) bind it from the actual argument and
+        // monomorphisation close it — instead of comparing `Arr[u32, 4]`
+        // against the raw `Arr[u32, n]` and refusing the call. `Fin`/`Nat`
+        // lengths are value-dependent occurrences (§11.1), not parameters,
+        // and an uppercase name is a module constant's spelling, never
+        // collected.
+        let mut generic_params = generics.params.clone();
+        {
+            let declared: BTreeSet<String> = generic_params.iter().map(|g| g.name()).collect();
+            let mut implicit: Vec<(String, lattice_ast::Span)> = Vec::new();
+            for param in params {
+                if let Some(ty) = param.ty() {
+                    collect_implicit_const_generics(ty, &declared, &mut implicit);
+                }
+            }
+            collect_implicit_const_generics(&ret_ty, &declared, &mut implicit);
+            for (name, span) in implicit {
+                generic_params.push(GenericParam::Const(
+                    Ident::new(name, span),
+                    Type::path(Path::single(Ident::new("usize", span))),
+                ));
+            }
+        }
         Self {
-            generics: generics.params.clone(),
+            generics: generic_params,
             params: params.to_vec(),
-            ret: ret_type_of(ret),
+            ret: ret_ty,
             return_names,
             owner,
             symbol,
@@ -230,6 +337,16 @@ pub struct TypeTable {
     /// declaration order.
     pub const_exprs: BTreeMap<String, Expr>,
     pub generics: BTreeSet<String>,
+    /// Bounds of program-unique hidden `some` parameters (`__someN`,
+    /// D-118): name → bounds, collected from every signature that
+    /// declares one. A value of a `some` type resolves its methods
+    /// through these bounds in any function, including ones that
+    /// never mention the parameter in their own generics.
+    pub some_bounds: BTreeMap<String, Vec<lattice_ast::surface::Bound>>,
+    /// Closed-existential lowering (D-118 §3A): each distinct `any T`
+    /// bound in a signature maps to its synthetic enum name and the
+    /// ordered set of concrete types implementing `T` in this program.
+    pub any_sets: BTreeMap<String, Vec<String>>,
     /// Method names declared with `&self`/`&mut self` (a borrow of the
     /// receiver), and those declared with `self` (a move of it). A call of a
     /// name in `ref_methods` but not in `own_methods` does not consume its
@@ -269,7 +386,7 @@ pub struct TypeTable {
     /// enter this table as ordinary impl items, which lets the derive validator
     /// check field bounds without maintaining a second generator-specific list.
     pub trait_impls: std::collections::BTreeSet<(String, String)>,
-    /// `#[provider(k)]` traits, by capability kind (`docs/TESTABILITY.md` §2a).
+    /// `#[provider(k)]` traits, by capability kind (`docs/design/TESTABILITY.md` §2a).
     ///
     /// The trait of a kind is *declared*, not inferred from the kind's spelling:
     /// the library already names them apart (`rand` is served by `Draw`), and a
@@ -470,6 +587,139 @@ impl TypeTable {
         t.collect_functions(items, &[]);
         t.collect_diff_laws(items, &[]);
         t.collect_declared_types(items, &[]);
+        // Hidden `some` parameters (D-118): record their bounds by
+        // their program-unique names so method resolution through a
+        // `some`-typed receiver works in any function.
+        for sig in t.functions.values() {
+            for g in &sig.generics {
+                if let lattice_ast::surface::GenericParam::Type(n, bounds) = g {
+                    if n.name.starts_with("__some") {
+                        t.some_bounds
+                            .entry(n.name.clone())
+                            .or_insert_with(|| bounds.clone());
+                    }
+                }
+            }
+        }
+        // Closed existentials (D-118 step 4): every `any T` in a
+        // signature names the program's whole implementation set of
+        // `T`. The existential is lowered to a synthetic enum whose
+        // variants are the concrete types, tagged by their names.
+        {
+            // `someany::desugar` rewrites a whole-parameter `any T` to
+            // the synthetic enum head `__AnyT` before the table is
+            // built; collect those heads (and any residual `Any` in
+            // refused positions) over the recorded signatures.
+            fn collect_any_heads(
+                ty: &lattice_ast::Type,
+                out: &mut BTreeMap<String, lattice_ast::Span>,
+            ) {
+                match &ty.kind {
+                    lattice_ast::surface::TypeKind::Any(b) => {
+                        let name = b
+                            .path
+                            .segments
+                            .last()
+                            .map(|seg| seg.name.clone())
+                            .unwrap_or_default();
+                        out.entry(name).or_insert(ty.span);
+                    }
+                    lattice_ast::surface::TypeKind::Path { path, args } => {
+                        let head = path
+                            .segments
+                            .last()
+                            .map(|seg| seg.name.clone())
+                            .unwrap_or_default();
+                        if let Some(trait_name) = head.strip_prefix("__Any") {
+                            if !trait_name.is_empty() {
+                                out.entry(trait_name.to_string()).or_insert(ty.span);
+                            }
+                        }
+                        for a in args {
+                            if let TypeArg::Type(t) = a {
+                                collect_any_heads(t, out);
+                            }
+                        }
+                    }
+                    lattice_ast::surface::TypeKind::Borrow { inner, .. }
+                    | lattice_ast::surface::TypeKind::Own(inner)
+                    | lattice_ast::surface::TypeKind::Slice(inner) => {
+                        collect_any_heads(inner, out);
+                    }
+                    lattice_ast::surface::TypeKind::Some(b) => {
+                        for a in &b.args {
+                            if let TypeArg::Type(t) = a {
+                                collect_any_heads(t, out);
+                            }
+                        }
+                        if let Some(fs) = &b.fn_sugar {
+                            for t in &fs.0 {
+                                collect_any_heads(t, out);
+                            }
+                            if let Some(r) = &fs.1 {
+                                collect_any_heads(r, out);
+                            }
+                        }
+                    }
+                    lattice_ast::surface::TypeKind::Tuple(ts) => {
+                        for t in ts {
+                            collect_any_heads(t, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut traits: BTreeMap<String, lattice_ast::Span> = BTreeMap::new();
+            for sig in t.functions.values() {
+                let mut tys: Vec<lattice_ast::Type> = sig
+                    .params
+                    .iter()
+                    .filter_map(|p| match &p.kind {
+                        ParamKind::Named { ty, .. } => Some(ty.clone()),
+                        ParamKind::SelfRef { .. }
+                        | ParamKind::SelfValue
+                        | ParamKind::AttrOnly(_) => None,
+                    })
+                    .collect();
+                tys.push(sig.ret.clone());
+                for ty in &tys {
+                    collect_any_heads(ty, &mut traits);
+                }
+            }
+            for (trait_name, span) in &traits {
+                let mut members: Vec<String> = t
+                    .trait_impls
+                    .iter()
+                    .filter(|(tr, _)| tr == trait_name)
+                    .map(|(_, owner)| owner.clone())
+                    .collect();
+                members.sort();
+                members.dedup();
+                let enum_name = any_enum_name(trait_name);
+                t.any_sets.insert(trait_name.clone(), members.clone());
+                if !t.enums.contains_key(&enum_name) {
+                    let info = EnumInfo {
+                        name: enum_name.clone(),
+                        variants: members
+                            .iter()
+                            .map(|m| {
+                                (
+                                    m.clone(),
+                                    vec![Type::path(Path::single(Ident::new(m, *span)))],
+                                )
+                            })
+                            .collect(),
+                        repr_c: false,
+                        generics: vec![],
+                        variant_fields: BTreeMap::new(),
+                    };
+                    t.qualified_enums
+                        .entry(enum_name.clone())
+                        .or_insert_with(|| info.clone());
+                    t.enums.insert(enum_name, info);
+                }
+            }
+        }
         for item in items {
             if matches!(item.kind, ItemKind::Struct(_) | ItemKind::Enum(_)) {
                 let name = match &item.kind {
@@ -653,6 +903,21 @@ impl TypeTable {
                 "Ordering",
                 vec![],
                 vec![("Less", vec![]), ("Equal", vec![]), ("Greater", vec![])],
+            ),
+            // §4.6.4 channel failure kinds (D-104 phase 2): the value a
+            // failed `send` hands back travels with this tag.
+            (
+                "ChanErr",
+                vec![],
+                vec![("Closed", vec![]), ("Full", vec![])],
+            ),
+            // §5 nursery join outcome (D-104 phase 3): the suspending
+            // `scope.join` polls with this tag pair, exactly like a
+            // blocking receive polls `Option` with `Pending` added.
+            (
+                "JoinOutcome",
+                vec!["T"],
+                vec![("Pending", vec![]), ("Ready", vec!["T"])],
             ),
         ] {
             if t.enums.contains_key(name) {
@@ -902,17 +1167,18 @@ impl TypeTable {
                                 }
                             }
                             let symbol = qualified(module, &format!("{name}::{}", f.name.name));
-                            self.trait_methods.entry(name.clone()).or_default().insert(
-                                f.name.name.clone(),
-                                FnSignature::new_with_clauses(
-                                    &generics,
-                                    &f.params,
-                                    &f.ret,
-                                    &f.clauses,
-                                    Some(name.clone()),
-                                    symbol,
-                                ),
+                            let trait_sig = FnSignature::new_with_clauses(
+                                &generics,
+                                &f.params,
+                                &f.ret,
+                                &f.clauses,
+                                Some(name.clone()),
+                                symbol,
                             );
+                            self.trait_methods
+                                .entry(name.clone())
+                                .or_default()
+                                .insert(f.name.name.clone(), trait_sig);
                         }
                     }
                 }
@@ -958,43 +1224,23 @@ impl TypeTable {
                                 None => format!("{owner}::{}", f.name.name),
                             };
                             let symbol = qualified(module, &name);
-                            self.functions.insert(
+                            let impl_sig = FnSignature::new_with_clauses(
+                                &generics,
+                                &f.params,
+                                &f.ret,
+                                &f.clauses,
+                                Some(owner.clone()),
                                 symbol.clone(),
-                                FnSignature::new_with_clauses(
-                                    &generics,
-                                    &f.params,
-                                    &f.ret,
-                                    &f.clauses,
-                                    Some(owner.clone()),
-                                    symbol.clone(),
-                                ),
                             );
+                            self.functions.insert(symbol.clone(), impl_sig.clone());
                             self.impl_methods
                                 .entry(format!("{owner}::{}", f.name.name))
-                                .or_insert_with(|| {
-                                    FnSignature::new_with_clauses(
-                                        &generics,
-                                        &f.params,
-                                        &f.ret,
-                                        &f.clauses,
-                                        Some(owner.clone()),
-                                        symbol.clone(),
-                                    )
-                                });
+                                .or_insert(impl_sig.clone());
                             if arg.is_some() {
                                 // The unspecialised key is useful for receiver/type
                                 // resolution; runtime selection still uses the full key.
                                 let key = qualified(module, &format!("{owner}::{}", f.name.name));
-                                self.functions.entry(key).or_insert_with(|| {
-                                    FnSignature::new_with_clauses(
-                                        &generics,
-                                        &f.params,
-                                        &f.ret,
-                                        &f.clauses,
-                                        Some(owner.clone()),
-                                        symbol.clone(),
-                                    )
-                                });
+                                self.functions.entry(key).or_insert(impl_sig);
                             }
                         }
                     }
@@ -1165,11 +1411,17 @@ impl TypeTable {
     /// simply stops resolving (`None`), which is the same answer as "not an
     /// integer constant" and keeps the contract opaque rather than wrong.
     pub fn const_value(&self, module: &[String], path: &Path) -> Option<i128> {
-        let expr = self
+        if let Some(expr) = self
             .const_exprs
             .get(&qualified(module, &path.text()))
-            .or_else(|| self.const_exprs.get(&path.text()))?;
-        self.eval_const(expr, module, 32)
+            .or_else(|| self.const_exprs.get(&path.text()))
+        {
+            return self.eval_const(expr, module, 32);
+        }
+        // A `pub const` of the standard library, named by import or full
+        // path, is its value exactly like a program's own constant (D-115).
+        self.standard_constant_in(module, path)
+            .and_then(|c| c.int_value)
     }
 
     fn eval_const(&self, expr: &Expr, module: &[String], depth: usize) -> Option<i128> {
@@ -1217,6 +1469,71 @@ impl TypeTable {
         self.constants
             .get(&qualified(module, &path.text()))
             .or_else(|| self.constants.get(&path.text()))
+            .or_else(|| self.standard_constant_in(module, path).map(|c| &c.ty))
+    }
+
+    /// Resolve a standard-library constant the way `standard_in` resolves
+    /// a standard function: by its full path, or through a `use` of this
+    /// module (bare name, group member, or alias), with the `core::*`
+    /// bare-name alias for `pub` constants. A private constant resolves
+    /// only in its defining module's own context (a spliced body naming a
+    /// sibling); from a program it stays `E1004` (D-115).
+    fn standard_constant_in(
+        &self,
+        module: &[String],
+        path: &Path,
+    ) -> Option<&'static StandardConst> {
+        let table = standard_constants();
+        if path.segments.len() == 1 {
+            let name = &path.segments[0].name;
+            // The defining module's own context (a spliced standard body
+            // lowers under its module): a sibling constant resolves here
+            // whatever its visibility.
+            if let Some(c) = table.get(&qualified(module, name)) {
+                return Some(c);
+            }
+            // The bare `core::*` alias, inserted for `pub` constants only.
+            if let Some(c) = table.get(name) {
+                return Some(c);
+            }
+        } else if let Some(c) = table.get(&path.text()).filter(|c| c.public) {
+            return Some(c);
+        }
+        let segs: Vec<String> = path.segments.iter().map(|i| i.name.clone()).collect();
+        let first = segs.first()?;
+        for u in self
+            .uses
+            .get(module)
+            .into_iter()
+            .flatten()
+            .chain(self.uses.get(&Vec::new()).into_iter().flatten())
+        {
+            let Some(p) = &u.path else {
+                continue;
+            };
+            let last = p.segments.last().map(|i| i.name.as_str()).unwrap_or("");
+            let alias = u.alias.as_ref().map(|i| i.name.as_str()).unwrap_or(last);
+            if segs.len() == 1 && u.group.iter().any(|i| &i.name == first) {
+                if let Some(c) = table
+                    .get(&format!("{}::{first}", p.text()))
+                    .filter(|c| c.public)
+                {
+                    return Some(c);
+                }
+            }
+            if alias == first && u.hash.is_none() {
+                let mut parts = p
+                    .segments
+                    .iter()
+                    .map(|i| i.name.clone())
+                    .collect::<Vec<_>>();
+                parts.extend(segs.iter().skip(1).cloned());
+                if let Some(c) = table.get(&parts.join("::")).filter(|c| c.public) {
+                    return Some(c);
+                }
+            }
+        }
+        None
     }
 
     /// Resolve core/std signatures from the actual library files, rather than
@@ -1234,6 +1551,26 @@ impl TypeTable {
     /// body; the symbol always names the whole path.
     fn standard_key(&self, key: String) -> Option<&'static FnSignature> {
         let sig = standard_signatures().get(&key)?;
+        self.resolved_standard
+            .borrow_mut()
+            .insert(sig.symbol.clone());
+        Some(sig)
+    }
+
+    /// A standard signature by tail segment (`serve_http` for
+    /// `std::net::serve_http`), for the positions that name a task by
+    /// its last segment only: `scope.spawn` / `pump_stream` targets.
+    /// A spawn argument is a *transfer*, not an ordinary call, so the
+    /// checker never resolves it through `standard()` and the body
+    /// would never be linked — without this, no library worker could
+    /// be spawned at all (R4). Records the symbol exactly like
+    /// `standard_key`, so the link loop splices the body before the
+    /// lowering that needs it runs again. Map order (sorted keys)
+    /// decides between two modules exporting the same tail.
+    pub fn standard_by_tail(&self, tail: &str) -> Option<&'static FnSignature> {
+        let sig = standard_signatures()
+            .values()
+            .find(|sig| sig.symbol.rsplit("::").next() == Some(tail))?;
         self.resolved_standard
             .borrow_mut()
             .insert(sig.symbol.clone());
@@ -1280,7 +1617,27 @@ impl TypeTable {
 
     pub fn standard_trait(&self, owner: &str, name: &str) -> Option<&'static FnSignature> {
         // A trait method is a declaration the impl supplies, not a linked body.
+        // Pure lookup. Recording the trait's key here would land the
+        // declaration for every *probe* (bound discharges, derived-impl
+        // closing), and a landed declaration activates bound checking
+        // for impls the compiler synthesizes without items — `i64:
+        // Default` has no `impl` item to show, so the check would answer
+        // `TRAIT_IMPL_MISSING` for a satisfied bound. The key is recorded
+        // where a call on a compiler-owned receiver actually resolves
+        // through the trait (`record_trait_key`, from the call sites in
+        // `method_signature`): that call needs the impl body linked.
         standard_signatures().get(&format!("{owner}::{name}"))
+    }
+
+    /// Record the declaration key behind a trait-method symbol
+    /// (`core::hash::Hash` for `core::hash::Hash::hash`) so the linking
+    /// round lands the trait and the impls beside it. Called only where
+    /// a call on a compiler-owned receiver resolved through the trait
+    /// declaration — see `standard_trait` for why probes must not.
+    pub fn record_trait_key(&self, symbol: &str) {
+        if let Some((head, _)) = symbol.rsplit_once("::") {
+            self.resolved_standard.borrow_mut().insert(head.to_string());
+        }
     }
 
     /// The keys of every standard declaration available to a program, in key
@@ -1489,6 +1846,43 @@ impl TypeTable {
         self.enum_for_segments(&segs, module)
     }
 
+    /// The synthetic enum head for a closed existential (`any T` surface
+    /// type or its desugared `__AnyT` path), when the trait's
+    /// implementation set was collected. Two spellings of one existential
+    /// share a head, which is what type equality compares.
+    pub fn any_enum_name_of(&self, ty: &Type) -> Option<String> {
+        match &ty.strip_mode().kind {
+            TypeKind::Any(bound) => {
+                let trait_name = bound
+                    .path
+                    .segments
+                    .last()
+                    .map(|seg| seg.name.clone())
+                    .unwrap_or_default();
+                Some(any_enum_name(&trait_name))
+            }
+            TypeKind::Path { .. } => {
+                let head = head_name(ty);
+                if let Some(trait_name) = head.strip_prefix("__Any") {
+                    return if self.any_sets.contains_key(trait_name) {
+                        Some(head)
+                    } else {
+                        None
+                    };
+                }
+                // An alias *to* an existential (`type AnyReader = any
+                // Reader;`) denotes the same closed set. Alias
+                // expansion rewrites signatures, but a `let`
+                // annotation keeps the alias name.
+                match self.aliases.get(&head) {
+                    Some(target) => self.any_enum_name_of(target),
+                    None => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// The qualified declaration key a nominal type resolves to as seen
     /// from `module` — its identity for type equality (D-119). Two
     /// spellings of one declaration share a key; two declarations that
@@ -1593,45 +1987,196 @@ fn qualified(module: &[String], name: &str) -> String {
     }
 }
 
+/// The library files the standard tables are built from: `module::path`
+/// keys over the same sources for signatures and constants alike.
+fn standard_sources() -> [(&'static str, &'static str); 14] {
+    [
+        (
+            "core::numeric",
+            include_str!("../../../stdlib/core/numeric.lat"),
+        ),
+        (
+            "core::option",
+            include_str!("../../../stdlib/core/option.lat"),
+        ),
+        (
+            "core::traits",
+            include_str!("../../../stdlib/core/traits.lat"),
+        ),
+        ("core::fmt", include_str!("../../../stdlib/core/fmt.lat")),
+        ("core::hash", include_str!("../../../stdlib/core/hash.lat")),
+        ("core::ser", include_str!("../../../stdlib/core/ser.lat")),
+        ("std::fmt", include_str!("../../../stdlib/std/fmt.lat")),
+        ("std::http", include_str!("../../../stdlib/std/http.lat")),
+        ("std::net", include_str!("../../../stdlib/std/net.lat")),
+        ("std::ser", include_str!("../../../stdlib/std/ser.lat")),
+        (
+            "std::numeric",
+            include_str!("../../../stdlib/std/numeric.lat"),
+        ),
+        (
+            "std::search",
+            include_str!("../../../stdlib/std/search.lat"),
+        ),
+        ("std::sim", include_str!("../../../stdlib/std/sim.lat")),
+        ("std::sort", include_str!("../../../stdlib/std/sort.lat")),
+    ]
+}
+
 fn standard_signatures() -> &'static BTreeMap<String, FnSignature> {
     static STANDARD: std::sync::OnceLock<BTreeMap<String, FnSignature>> =
         std::sync::OnceLock::new();
     STANDARD.get_or_init(|| {
         let mut out = BTreeMap::new();
-        for (module, src) in [
-            (
-                "core::numeric",
-                include_str!("../../../stdlib/core/numeric.lat"),
-            ),
-            (
-                "core::option",
-                include_str!("../../../stdlib/core/option.lat"),
-            ),
-            (
-                "core::traits",
-                include_str!("../../../stdlib/core/traits.lat"),
-            ),
-            ("core::fmt", include_str!("../../../stdlib/core/fmt.lat")),
-            ("core::hash", include_str!("../../../stdlib/core/hash.lat")),
-            ("core::ser", include_str!("../../../stdlib/core/ser.lat")),
-            ("std::fmt", include_str!("../../../stdlib/std/fmt.lat")),
-            ("std::ser", include_str!("../../../stdlib/std/ser.lat")),
-            (
-                "std::numeric",
-                include_str!("../../../stdlib/std/numeric.lat"),
-            ),
-            (
-                "std::search",
-                include_str!("../../../stdlib/std/search.lat"),
-            ),
-            ("std::sim", include_str!("../../../stdlib/std/sim.lat")),
-            ("std::sort", include_str!("../../../stdlib/std/sort.lat")),
-        ] {
-            let parsed = lattice_parser::parse_program(0, src);
+        // Declarations again: signatures and constants are items, and the
+        // statements inside the functions that carry them are not read here.
+        for (module, src) in standard_sources() {
+            let parsed = lattice_parser::parse_program_declarations(0, src);
             collect_standard_items(module, &parsed.program.items, &mut out);
         }
         out
     })
+}
+
+/// A `pub const` of the standard library, under its full `module::NAME`
+/// key: its type everywhere, and its integer value where it has one
+/// (computed at collection, in the defining module's own context, so a
+/// constant defined from a sibling resolves without the program's table).
+#[derive(Clone)]
+pub struct StandardConst {
+    pub ty: Type,
+    pub int_value: Option<i128>,
+    /// A `pub` constant is the interface: it resolves by import, by full
+    /// path, and (for `core::*`) by bare name. A private one is in the
+    /// table only so a spliced body can name its own module's constants —
+    /// from a program it stays `E1004`.
+    pub public: bool,
+}
+
+fn standard_constants() -> &'static BTreeMap<String, StandardConst> {
+    static STANDARD: std::sync::OnceLock<BTreeMap<String, StandardConst>> =
+        std::sync::OnceLock::new();
+    STANDARD.get_or_init(|| {
+        let mut out = BTreeMap::new();
+        // A `const` initialiser is an expression in the item, not a statement in
+        // a body, so the declaration-only parse carries it (`docs/perf/BENCH.md`
+        // §2.31: this table is read on every process, and its bodies are not).
+        for (module, src) in standard_sources() {
+            let parsed = lattice_parser::parse_program_declarations(0, src);
+            let mut file_consts: BTreeMap<String, Expr> = BTreeMap::new();
+            collect_file_const_exprs(module, &parsed.program.items, &mut file_consts);
+            collect_standard_consts(module, &parsed.program.items, &file_consts, &mut out);
+        }
+        out
+    })
+}
+
+/// Every `const` of one library file (any visibility), by qualified and by
+/// bare name — the map a sibling reference inside the file evaluates over.
+fn collect_file_const_exprs(module: &str, items: &[Item], out: &mut BTreeMap<String, Expr>) {
+    for item in items {
+        match &item.kind {
+            ItemKind::Const(c) => {
+                let name = c.name.name.clone();
+                out.entry(format!("{module}::{name}"))
+                    .or_insert_with(|| c.value.clone());
+                out.entry(name).or_insert_with(|| c.value.clone());
+            }
+            ItemKind::Mod(m) => {
+                if let Some(inner) = &m.items {
+                    collect_file_const_exprs(&format!("{module}::{}", m.name.name), inner, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_standard_consts(
+    module: &str,
+    items: &[Item],
+    file_consts: &BTreeMap<String, Expr>,
+    out: &mut BTreeMap<String, StandardConst>,
+) {
+    for item in items {
+        match &item.kind {
+            ItemKind::Const(c) => {
+                let name = c.name.name.clone();
+                let int_value = eval_standard_const(&c.value, module, file_consts, 32);
+                let entry = StandardConst {
+                    ty: c.ty.clone(),
+                    int_value,
+                    public: item.vis == Vis::Pub,
+                };
+                if entry.public && module.starts_with("core::") && module.matches("::").count() == 1
+                {
+                    // The bare-name reach `core::*` functions have
+                    // (`collect_standard_items`): spliced bodies name their
+                    // own module's constants bare, and a program may too.
+                    out.entry(name.clone()).or_insert_with(|| entry.clone());
+                }
+                out.insert(format!("{module}::{name}"), entry);
+            }
+            ItemKind::Mod(m) => {
+                if let Some(inner) = &m.items {
+                    collect_standard_consts(
+                        &format!("{module}::{}", m.name.name),
+                        inner,
+                        file_consts,
+                        out,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `eval_const` over one library file's own constants: the same fragment,
+/// the same depth limit, sibling names resolved inside the file.
+fn eval_standard_const(
+    expr: &Expr,
+    module: &str,
+    consts: &BTreeMap<String, Expr>,
+    depth: usize,
+) -> Option<i128> {
+    if depth == 0 {
+        return None;
+    }
+    match &expr.kind {
+        ExprKind::Lit(Lit::Int { value, .. }) => Some(*value),
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => eval_standard_const(expr, module, consts, depth - 1)?.checked_neg(),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let a = eval_standard_const(lhs, module, consts, depth - 1)?;
+            let b = eval_standard_const(rhs, module, consts, depth - 1)?;
+            match op {
+                BinOp::Add => a.checked_add(b),
+                BinOp::Sub => a.checked_sub(b),
+                BinOp::Mul => a.checked_mul(b),
+                BinOp::Div => a.checked_div(b),
+                BinOp::Rem => a.checked_rem(b),
+                _ => None,
+            }
+        }
+        ExprKind::Cast { expr, .. } => eval_standard_const(expr, module, consts, depth - 1),
+        ExprKind::Path { path, args } => {
+            if let Some((_, value)) = crate::lower::primitive_bound(path, args) {
+                return Some(value);
+            }
+            if !args.is_empty() {
+                return None;
+            }
+            let text = path.text();
+            let sibling = consts
+                .get(&text)
+                .or_else(|| consts.get(&format!("{module}::{text}")))?;
+            eval_standard_const(sibling, module, consts, depth - 1)
+        }
+        _ => None,
+    }
 }
 
 /// Parse the standard declarations needed by layout and trait signatures.
@@ -1664,7 +2209,11 @@ fn standard_type_items() -> Vec<(Vec<String>, Item)> {
             include_str!("../../../stdlib/std/sim.lat"),
         ),
     ] {
-        let parsed = lattice_parser::parse_program(0, src);
+        // Declarations only: this runs on every `lat` invocation, and the
+        // statements in these files are not its business — 16 ms of the 28 ms a
+        // `lat check` cost went into parsing bodies nobody here reads
+        // (`lattice_parser::parse_program_declarations`, measured 2026-12-31).
+        let parsed = lattice_parser::parse_program_declarations(0, src);
         collect_standard_type_items(&parsed.program.items, &module, &mut out);
     }
     out
@@ -1731,6 +2280,46 @@ fn collect_standard_items(module: &str, items: &[Item], out: &mut BTreeMap<Strin
                     }
                 }
             }
+            ItemKind::Impl(im) => {
+                // An inherent method (`Fnv1a64::new`, `HashMap::insert`) is a
+                // callable library symbol like any free function: without a
+                // signature here, `Type::method()` in a program is
+                // `E1004/UNKNOWN_NAME` even though the body sits in the
+                // library file. Trait impls register nothing — their methods
+                // are already keyed by the trait declaration above, and the
+                // implementing type supplies the body once linked.
+                if im.trait_ref.is_none() {
+                    // The impl's generics belong to every method signature:
+                    // `impl[K, V] PairMap` makes `new` generic in K and V.
+                    let owner = match &im.self_ty.kind {
+                        TypeKind::Own(inner) => head_name(inner),
+                        TypeKind::Borrow { inner, .. } => head_name(inner),
+                        _ => head_name(&im.self_ty),
+                    };
+                    for item in &im.items {
+                        if let ImplItem::Fn(f) = item {
+                            let name = f.name.name.clone();
+                            let symbol = format!("{module}::{owner}::{name}");
+                            let mut generics = im.generics.params.clone();
+                            generics.extend(f.generics.params.iter().cloned());
+                            let generics = Generics {
+                                params: generics,
+                                span: f.generics.span,
+                            };
+                            let sig = FnSignature::new_with_clauses(
+                                &generics,
+                                &f.params,
+                                &f.ret,
+                                &f.clauses,
+                                Some(owner.clone()),
+                                symbol.clone(),
+                            );
+                            out.entry(symbol).or_insert(sig.clone());
+                            out.entry(format!("{owner}::{name}")).or_insert(sig);
+                        }
+                    }
+                }
+            }
             ItemKind::Mod(m) => {
                 if let Some(inner) = &m.items {
                     collect_standard_items(&format!("{module}::{}", m.name.name), inner, out);
@@ -1793,6 +2382,31 @@ pub fn substitute_const_expr(
 
 /// Substitute function or type parameters recursively; const parameters can
 /// appear in type positions in the surface parser, so they are handled too.
+fn substitute_bound(
+    bound: &lattice_ast::surface::Bound,
+    map: &BTreeMap<String, TypeArg>,
+) -> lattice_ast::surface::Bound {
+    let args = bound
+        .args
+        .iter()
+        .map(|a| match a {
+            TypeArg::Type(t) => TypeArg::Type(substitute(t, map)),
+            other => other.clone(),
+        })
+        .collect();
+    let fn_sugar = bound.fn_sugar.as_ref().map(|(params, ret)| {
+        (
+            params.iter().map(|t| substitute(t, map)).collect(),
+            ret.as_ref().map(|t| Box::new(substitute(t, map))),
+        )
+    });
+    lattice_ast::surface::Bound {
+        path: bound.path.clone(),
+        args,
+        fn_sugar,
+    }
+}
+
 pub fn substitute(ty: &Type, map: &BTreeMap<String, TypeArg>) -> Type {
     // Associated paths are kept as ordinary surface paths until their
     // generic owner has been instantiated.  The map contains only explicit
@@ -1857,6 +2471,8 @@ pub fn substitute(ty: &Type, map: &BTreeMap<String, TypeArg>) -> Type {
             ty.span,
         ),
         TypeKind::Slice(t) => Type::new(TypeKind::Slice(Box::new(substitute(t, map))), ty.span),
+        TypeKind::Some(bound) => Type::new(TypeKind::Some(substitute_bound(bound, map)), ty.span),
+        TypeKind::Any(bound) => Type::new(TypeKind::Any(substitute_bound(bound, map)), ty.span),
         _ => ty.clone(),
     }
 }
@@ -2249,6 +2865,63 @@ pub fn const_int(e: &lattice_ast::surface::Expr) -> Option<i128> {
     }
 }
 
+/// The synthetic enum name for the closed existential over `trait_name`
+/// (D-118 step 4). One name per trait: the implementation set is computed
+/// over the whole program, so every `any T` occurrence agrees.
+pub fn any_enum_name(trait_name: &str) -> String {
+    format!("__Any{trait_name}")
+}
+
+/// The synthetic enum type for `any <bound>` (wrapped head `__Any...`).
+pub fn any_type_of(bound: &lattice_ast::surface::Bound, span: lattice_ast::Span) -> Type {
+    let trait_name = bound
+        .path
+        .segments
+        .last()
+        .map(|seg| seg.name.clone())
+        .unwrap_or_default();
+    Type::path(Path::single(Ident::new(any_enum_name(&trait_name), span)))
+}
+
+/// Canonical spelling of one bound (`Reader`, `Iterator[u64]`,
+/// `Fn(u64) -> bool`): the trait path, its arguments, its sugar.
+pub fn bound_key(bound: &lattice_ast::surface::Bound) -> String {
+    let mut out = bound.path.text();
+    if !bound.args.is_empty() {
+        let args = bound
+            .args
+            .iter()
+            .map(|a| match a {
+                TypeArg::Type(t) => type_key(t),
+                TypeArg::Const(e) => const_int(e)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| crate::lower::expr_text(e)),
+                TypeArg::Lifetime(l) => format!("'{l}"),
+                TypeArg::Range(a, b) => format!(
+                    "{}..{}",
+                    const_int(a)
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "?".into()),
+                    b.as_ref()
+                        .and_then(const_int)
+                        .map(|v| v.to_string())
+                        .unwrap_or_default()
+                ),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        out = format!("{out}[{args}]");
+    }
+    if let Some((args, ret)) = &bound.fn_sugar {
+        let params = args.iter().map(type_key).collect::<Vec<_>>().join(", ");
+        out = format!("{out}({params})");
+        if let Some(ret) = ret {
+            out = format!("{out} -> {}", type_key(ret));
+        }
+    }
+    out
+}
+
 /// Canonical textual key of a type, used for monomorphisation and diagnostics.
 pub fn type_key(ty: &Type) -> String {
     match &ty.kind {
@@ -2309,27 +2982,8 @@ pub fn type_key(ty: &Type) -> String {
         ),
         TypeKind::Unit => "()".into(),
         TypeKind::Never => "!".into(),
-        TypeKind::Impl(bounds) => format!(
-            "impl {}",
-            bounds
-                .iter()
-                .map(|b| b
-                    .path
-                    .segments
-                    .last()
-                    .map(|i| i.name.clone())
-                    .unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join(" + ")
-        ),
-        TypeKind::Exists { name, ty, body } => {
-            format!(
-                "exists {}: {} in {}",
-                name.name,
-                type_key(ty),
-                type_key(body)
-            )
-        }
+        TypeKind::Some(bound) => format!("some {}", bound_key(bound)),
+        TypeKind::Any(bound) => format!("any {}", bound_key(bound)),
     }
 }
 

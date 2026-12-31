@@ -1,0 +1,258 @@
+//! `std::http` — zero-copy parsing of a request head over connection
+//! views (REACTOR.md R4).
+//!
+//! The reactor hands a handler byte *views* — `conn.slot_at` while a
+//! slot is borrowed, `conn.acc_at` once bytes are evicted into the
+//! connection accumulator (§3) — and this module parses them in
+//! place: a `Head`'s fields are sub-views of the caller's buffer, no
+//! byte is copied, and nothing allocates. The handler loop that
+//! fills the accumulator until a head is complete lives in the
+//! segmented connection handler itself (§8: only entries and spawn
+//! targets segment, so the framing loop cannot hide inside a helper
+//! call); `find_head_end` is the completeness test it drives:
+//! `0` means "not yet — recv more", a positive answer is the head
+//! length including the terminating blank line.
+//!
+//! v1 limits, stated rather than hidden: heads end at CRLFCRLF or a
+//! bare LFLF; header names match case-insensitively, values are
+//! returned with surrounding whitespace trimmed; `content_length`
+//! saturates at 10^15 instead of overflowing, and an absent or
+//! malformed `content-length` reads as 0 with `has_content_length`
+//! false; chunked transfer coding is not decoded — a body is the
+//! `content_length` bytes after the head.
+
+/// A parsed request head: sub-views of the buffer that was parsed,
+/// plus the scalar facts a handler routes on. The views are valid
+/// exactly as long as the underlying buffer is — for `acc_at` views,
+/// until the next evict/drop on that connection.
+pub struct Head {
+    pub method: &[u8], pub target: &[u8], pub version: &[u8], pub head_len: u64, pub content_length: u64, pub has_content_length: bool, pub ok: bool,
+}
+pub fn at(v: &[u8], i: u64) -> u8 eff() cost(time <= 8, work <= 8, mem = 0) {
+    if i < v.len() {
+        v[i]
+    } else {
+        0u8
+    }
+}
+pub fn sub(v: &[u8], a: u64, b: u64) -> &[u8] eff() cost(time <= 8, work <= 8, mem = 0) {
+    if a <= b && b <= v.len() {
+        &v[a..b]
+    } else {
+        &v[0..0]
+    }
+}
+pub fn lower(b: u8) -> u8 eff() cost(time <= 8, work <= 8, mem = 0) {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+/// The head terminator's end: bytes through the blank line, or 0
+/// when the buffer does not hold a complete head yet.
+pub fn find_head_end(v: &[u8]) -> u64 eff() cost(time <= (#len(v) + 1) * 8, work <= (#len(v) + 1) * 8, mem = 0) {
+    let mut win: u64 = 0u64;
+    let mut idx: u64 = 0u64;
+    let mut end: u64 = 0u64;
+    for b in v {
+        win = ((win << 8) | (b as u64)) & 4294967295u64;
+        idx + = 1u64;
+        if end == 0u64 && idx >= 4u64 && win == 218762506u64 {
+            end = idx;
+        }
+        if end == 0u64 && idx >= 2u64 && (win & 65535u64) == 2570u64 {
+            end = idx;
+        }
+    }
+    end
+}
+
+/// Byte-wise equality of two views (exact case — routing compares
+/// methods and paths, which are case-sensitive; header *names* go
+/// through `header_value`, which folds case itself).
+pub fn eq_bytes(a: &[u8], b: &[u8]) -> bool eff() cost(time <= (#len(a) + #len(b) + 2) * 8, work <= (#len(a) + #len(b) + 2) * 8, mem = 0) {
+    if a.len() != b.len() {
+        false
+    } else {
+        let mut ok = true;
+        let mut j: u64 = 0u64;
+        for x in a {
+            if x != at(b, j) {
+                ok = false;
+            }
+            j + = 1u64;
+        }
+        ok
+    }
+}
+
+/// The value of the first header line named `name` (case-insensitive),
+/// with surrounding whitespace trimmed — an empty view when the head
+/// carries no such line.
+pub fn header_value(v: &[u8], name: &[u8]) -> &[u8] eff() cost(time <= (#len(v) + #len(name) + 2) * 16, work <= (#len(v) + #len(name) + 2) * 16, mem = 0) {
+    let m = name.len();
+    let mut line_lo: u64 = 0u64;
+    let mut idx: u64 = 0u64;
+    let mut found = false;
+    let mut vlo: u64 = 0u64;
+    let mut vhi: u64 = 0u64;
+    for b in v {
+        if b == 10u8 {
+            if !found {
+                let mut lend = idx;
+                if lend > line_lo && at(v, lend - 1u64) == 13u8 {
+                    lend - = 1u64;
+                }
+                if lend - line_lo > m && at(v, line_lo + m) == 58u8 {
+                    let mut j: u64 = 0u64;
+                    let mut match_ok = true;
+                    for nb in name {
+                        if lower(at(v, line_lo + j)) != lower(nb) {
+                            match_ok = false;
+                        }
+                        j + = 1u64;
+                    }
+                    if match_ok {
+                        let mut s = line_lo + m + 1u64;
+                        while s < lend && (at(v, s) == 32u8 || at(v, s) == 9u8) {
+                            s + = 1u64;
+                        }
+                        let mut e = lend;
+                        while e > s && (at(v, e - 1u64) == 32u8 || at(v, e - 1u64) == 9u8) {
+                            e - = 1u64;
+                        }
+                        vlo = s;
+                        vhi = e;
+                        found = true;
+                    }
+                }
+            }
+            line_lo = idx + 1u64;
+        }
+        idx + = 1u64;
+    }
+    if found {
+        sub(v, vlo, vhi)
+    } else {
+        sub(v, 0u64, 0u64)
+    }
+}
+pub fn content_length_of(v: &[u8]) -> u64 eff() cost(time <= (#len(v) + 34) * 24, work <= (#len(v) + 34) * 24, mem = 0) {
+    let raw = header_value(v, "content-length".as_bytes());
+    let mut acc: u64 = 0u64;
+    let mut seen = false;
+    let mut bad = false;
+    for b in raw {
+        if b >= 48u8 && b <= 57u8 {
+            seen = true;
+            if acc > 100000000000000u64 {
+                acc = 100000000000000u64;
+            } else {
+                acc = acc * 10u64 + (b - 48u8) as u64;
+                if acc > 1000000000000000u64 {
+                    acc = 1000000000000000u64;
+                }
+            }
+        } else {
+            bad = true;
+        }
+    }
+    if seen && !bad {
+        acc
+    } else {
+        0u64
+    }
+}
+
+/// Parse a complete request head. `ok` requires a three-word request
+/// line and a terminator (`head_len > 0`); on an incomplete buffer
+/// the view fields come back empty and `ok` is false.
+pub fn parse_head(v: &[u8]) -> Head eff() cost(time <= (#len(v) + 2) * 48, work <= (#len(v) + 2) * 48, mem = 0) {
+    let mut idx: u64 = 0u64;
+    let mut sp1: u64 = 0u64;
+    let mut sp2: u64 = 0u64;
+    let mut le: u64 = 0u64;
+    let mut f1 = false;
+    let mut f2 = false;
+    let mut fle = false;
+    for b in v {
+        if !f1 && b == 32u8 {
+            sp1 = idx;
+            f1 = true;
+        } else if f1 && !f2 && b == 32u8 {
+            sp2 = idx;
+            f2 = true;
+        } else if f1 && f2 && !fle && (b == 13u8 || b == 10u8) {
+            le = idx;
+            fle = true;
+        }
+        idx + = 1u64;
+    }
+    let cl = content_length_of(v);
+    let has_cl = header_value(v, "content-length".as_bytes()).len() > 0u64;
+    let hend = find_head_end(v);
+    let line_ok = f1 && f2 && fle && sp1 > 0u64 && sp2 > sp1 + 1u64 && le > sp2 + 1u64;
+    Head {
+        method: sub(v, 0u64, sp1), target: sub(v, sp1 + 1u64, sp2), version: sub(v, sp2 + 1u64, le), head_len: hend, content_length: cl, has_content_length: has_cl, ok: line_ok && hend > 0u64,
+    }
+}
+
+/// The canned empty-body 200 head.
+pub fn ok_head() -> &str eff() cost(time <= 4, work <= 4, mem = 0) {
+    r"HTTP/1.1 200 OK
+content-length: 0
+
+"
+}
+
+/// The canned empty-body 404 head.
+pub fn not_found_head() -> &str eff() cost(time <= 4, work <= 4, mem = 0) {
+    r"HTTP/1.1 404 Not Found
+content-length: 0
+
+"
+}
+
+/// The canned empty-body 400 head.
+pub fn bad_request_head() -> &str eff() cost(time <= 4, work <= 4, mem = 0) {
+    r"HTTP/1.1 400 Bad Request
+content-length: 0
+
+"
+}
+pub fn digit_str(d: u64) -> &str eff() cost(time <= 16, work <= 16, mem = 0) {
+    match d {
+        0u64 => "0",
+        1u64 => "1",
+        2u64 => "2",
+        3u64 => "3",
+        4u64 => "4",
+        5u64 => "5",
+        6u64 => "6",
+        7u64 => "7",
+        8u64 => "8",
+        _ => "9",
+    }
+}
+pub fn push_decimal(s: &mut String, n: u64) -> u64 eff() cost(time <= n * 64 + #len(s) * 8 + 1Ki, work <= n * 64 + #len(s) * 8 + 1Ki, mem <= 64) {
+    let mut count = 1u64;
+    if n >= 10u64 {
+        count + = push_decimal(s, n / 10u64);
+    }
+    s.push_str(digit_str(n % 10u64));
+    count
+}
+
+/// A 200 head for a body of `body_len` bytes, ready to `send`
+/// (followed by the body itself, typically a view of the request).
+pub fn head_for(body_len: u64) -> own String eff() cost(time <= 2Ki, work <= 2Ki, mem <= 512) {
+    let mut s = String::from_str(r"HTTP/1.1 200 OK
+content-length: ");
+    let _n = push_decimal(&mut s, body_len);
+    s.push_str(r"
+
+");
+    s
+}

@@ -206,3 +206,96 @@ fn a_parameter_shadows_a_constant_of_the_same_name() {
         "the parameter, not the constant, is what `K` means here: {text}"
     );
 }
+
+/// D-115: a `pub const` of a library module resolves in a program — by
+/// import, by full path, and (for `core::*`, as with functions) bare — as
+/// its value, exactly like a program's own constant. Before this,
+/// `core::numeric::U64_MAX` was `E1004/UNKNOWN_NAME` in every spelling,
+/// so the boundary was written as a literal at each use.
+fn run_main(name: &str, src: &str) -> Option<i32> {
+    let path = scratch(name, src);
+    lat(&["run", path.to_str().unwrap()]).status.code()
+}
+
+#[test]
+fn a_library_pub_const_resolves_by_import() {
+    let code = run_main(
+        "lib-const-import",
+        "use core::numeric::U64_MAX;\n\npub fn main() -> i64 eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  if U64_MAX % 7u64 == 1u64 { 0 } else { 1 }\n}\n",
+    );
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn a_library_pub_const_resolves_by_full_path() {
+    let code = run_main(
+        "lib-const-path",
+        "pub fn main() -> i64 eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  if core::numeric::U64_MAX % 7u64 == 1u64 { 0 } else { 1 }\n}\n",
+    );
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn a_library_pub_const_resolves_bare_like_a_core_function() {
+    let code = run_main(
+        "lib-const-bare",
+        "pub fn main() -> i64 eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  if U64_MAX % 7u64 == 1u64 { 0 } else { 1 }\n}\n",
+    );
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn a_group_import_resolves_a_library_const() {
+    let code = run_main(
+        "lib-const-group",
+        "use core::numeric::{U64_MAX};\n\npub fn main() -> i64 eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  if U64_MAX % 7u64 == 1u64 { 0 } else { 1 }\n}\n",
+    );
+    assert_eq!(code, Some(0));
+}
+
+/// The program's own constant shadows the imported library one: the
+/// program table is consulted before the standard table.
+#[test]
+fn a_program_constant_shadows_the_library_one() {
+    let code = run_main(
+        "lib-const-shadow",
+        "use core::numeric::U64_MAX;\n\npub const U64_MAX: u64 = 3u64;\n\npub fn main() -> i64 eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  if U64_MAX % 7u64 == 3u64 { 0 } else { 1 }\n}\n",
+    );
+    assert_eq!(code, Some(0));
+}
+
+/// The `u32` boundary is named the same way, in the same module.
+#[test]
+fn the_u32_boundary_resolves_like_the_u64_one() {
+    let code = run_main(
+        "lib-const-u32",
+        "pub fn main() -> i64 eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  if core::numeric::U32_MAX % 7u32 == 3u32 { 0 } else { 1 }\n}\n",
+    );
+    assert_eq!(code, Some(0));
+}
+
+/// A name that is not a constant of any standard module is still
+/// `E1004/UNKNOWN_NAME` — the standard table answers only for what the
+/// library actually declares. (`U16_MAX`/`U32_MAX`/`U64_MAX` all exist;
+/// there is no 24-bit width.)
+#[test]
+fn an_undeclared_library_const_stays_unknown() {
+    let (code, text) = check(
+        "lib-const-absent",
+        "pub fn main() -> i64 eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  if core::numeric::U24_MAX == 65535u16 { 0 } else { 1 }\n}\n",
+    );
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("E1004/UNKNOWN_NAME"), "{text}");
+}
+
+/// The imported constant reaches the solver as its value: `x == U64_MAX`
+/// proves `ret == u64::MAX` only if the name carries its number (the
+/// D-74 substitution, across the library boundary).
+#[test]
+fn a_library_const_reaches_the_solver_as_its_value() {
+    let (code, text) = check(
+        "lib-const-solver",
+        "use core::numeric::U64_MAX;\n\npub fn f(x: u64) -> ret: u64\n  requires x == U64_MAX\n  ensures ret == u64::MAX\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  x\n}\n",
+    );
+    assert_eq!(code, Some(0), "{text}");
+}

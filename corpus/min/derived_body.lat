@@ -1,8 +1,4 @@
 // `derived;` — the body is the term the contract defines (docs/SYNTHESIS.md §2).
 // The same function written by hand lowers to identical Core
 // (crates/lattice-cli/tests/derived.rs).
-pub fn doubled(x: u64) -> ret: u64
-  requires x <= 1000u64
-  ensures ret == x + x
-  eff() cost(time <= 1, work <= 1, mem = 0)
-derived;
+pub fn doubled(x: u64) -> ret: u64 requires x <= 1000u64 ensures ret == x + x eff() cost(time <= 1, work <= 1, mem = 0) derived;

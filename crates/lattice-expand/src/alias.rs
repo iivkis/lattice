@@ -1,6 +1,6 @@
 //! `type` aliases: a name for a type, expanded before anything looks at types.
 //!
-//! `docs/TYPES.md` §3 B states the promise this module implements: an alias
+//! `docs/design/TYPES.md` §3 B states the promise this module implements: an alias
 //! *names* a type rather than hiding it, so `` — the program that writes
 //! `OptionU64` and the program that writes `Option[u64]` are one program, with
 //! one Core and one `#H`. That is what makes `lat format --types` allowed to
@@ -225,10 +225,8 @@ fn dealias(ty: &mut Type, aliases: &BTreeMap<String, Alias>) {
             }
         }
         TypeKind::Path { args, .. } => args_dealias(args, aliases),
-        TypeKind::Impl(bounds) => bounds_dealias(bounds, aliases),
-        TypeKind::Exists { ty, body, .. } => {
-            dealias(ty, aliases);
-            dealias(body, aliases);
+        TypeKind::Some(bound) | TypeKind::Any(bound) => {
+            bounds_dealias(std::slice::from_mut(bound), aliases)
         }
         TypeKind::Unit | TypeKind::Never => {}
     }
@@ -276,18 +274,20 @@ fn substitute_in(ty: &mut Type, params: &[String], values: &[Type]) {
                 }
             }
         }
-        TypeKind::Impl(bounds) => {
-            for b in bounds.iter_mut() {
-                for arg in b.args.iter_mut() {
-                    if let TypeArg::Type(t) = arg {
-                        substitute_in(t, params, values);
-                    }
+        TypeKind::Some(bound) | TypeKind::Any(bound) => {
+            for arg in bound.args.iter_mut() {
+                if let TypeArg::Type(t) = arg {
+                    substitute_in(t, params, values);
                 }
             }
-        }
-        TypeKind::Exists { ty, body, .. } => {
-            substitute_in(ty, params, values);
-            substitute_in(body, params, values);
+            if let Some((args, ret)) = &mut bound.fn_sugar {
+                for t in args {
+                    substitute_in(t, params, values);
+                }
+                if let Some(t) = ret {
+                    substitute_in(t, params, values);
+                }
+            }
         }
         TypeKind::Unit | TypeKind::Never => {}
     }

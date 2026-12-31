@@ -1,0 +1,400 @@
+// Consolidated positive cases from crates/lattice-cli/tests/sim_fs.rs
+// (D-138 item 2): one `lat check` + one `lat test --backend vm` instead of
+// one `lat` process per case. Every case keeps its name and its assertion.
+use std::sim::clock::Clock;
+use std::sim::clock::virtual;
+use std::sim::fs::Fs;
+use std::sim::fs::dir;
+use std::sim::fs::drop_mem;
+use std::sim::fs::file;
+use std::sim::fs::file_of;
+use std::sim::fs::file_with;
+use std::sim::fs::mem;
+use std::sim::fs::tmp_dir;
+use std::sim::fs::trace;
+
+mod inner {
+  #[derive(Free)]
+  pub struct Mem { pub x: u64 }
+}
+mod a {
+  #[derive(Free)]
+  pub struct Mem { pub x: u64 }
+}
+mod b {
+  #[derive(Free)]
+  pub struct Mem { pub x: u64 }
+}
+
+fn user_size(m: own inner::Mem) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let r = m.x;
+  m.free();
+  r
+}
+
+fn take_b(m: own b::Mem) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let r = m.x;
+  m.free();
+  r
+}
+
+fn seed_offsets() -> own Vec[u8]
+  eff() cost(time <= 64, work <= 64, mem <= 32)
+{
+  let mut v: own Vec[u8] = Vec::new();
+  v.push(80u8);
+  v.push(75u8);
+  v.push(3u8);
+  v.push(4u8);
+  v.push(20u8);
+  v.push(0u8);
+  v
+}
+
+fn seed_replace() -> own Vec[u8]
+  eff() cost(time <= 64, work <= 64, mem <= 32)
+{
+  let mut v: own Vec[u8] = Vec::new();
+  v.push(1u8);
+  v.push(2u8);
+  v.push(3u8);
+  v
+}
+
+#[test]
+pub fn t_table() -> bool
+  ensures true
+  provides(fs = mem(
+    file_of("a.txt", 0x2au8, 50u64),
+    file_of("b.txt", 0u8, 7u64),
+    dir("logs"),
+    file_of("big.txt", 0xffu8, 4096u64)
+  ))
+  eff(fs) cost(time <= 512, work <= 512, mem <= 32)
+{
+  // fifty: the size is an input of the test, not of the machine
+  let fifty = match fs.stat("a.txt") {
+    Result::Ok(s) => s.size == 50u64,
+    _ => false,
+  };
+  // bytes: content, Eof one past the last byte
+  let byte = match fs.read_at("a.txt", 49u64) {
+    Result::Ok(0x2au8) => match fs.read_at("big.txt", 0u64) {
+      Result::Ok(0xffu8) => match fs.read_at("a.txt", 50u64) {
+        Result::Err(std::sim::fs::FsErr::Eof) => true,
+        _ => false,
+      },
+      _ => false,
+    },
+    _ => false,
+  };
+  // isdir: a directory answers IsDir instead of inventing bytes
+  let isdir = match fs.read_at("logs", 0u64) {
+    Result::Err(std::sim::fs::FsErr::IsDir) => true,
+    _ => false,
+  };
+  // deterministic: two reads of the same slot answer the same number
+  let first = match fs.stat("big.txt") {
+    Result::Ok(s) => s.size == 4096u64,
+    _ => false,
+  };
+  let second = match fs.stat("big.txt") {
+    Result::Ok(s) => s.size == 4096u64,
+    _ => false,
+  };
+  // missing: a name outside the table is NotFound for stat and read_at
+  let missing = match fs.stat("nope.txt") {
+    Result::Err(std::sim::fs::FsErr::NotFound) => match fs.read_at("nope.txt", 0u64) {
+      Result::Err(std::sim::fs::FsErr::NotFound) => true,
+      _ => false,
+    },
+    _ => false,
+  };
+  drop_mem(fs);
+  // shadow: a user Mem in a module does not shadow the standard one
+  let u = user_size(inner::Mem { x: 7u64 });
+  fifty && byte && isdir && first && second && missing && u == 7u64
+}
+
+#[test]
+pub fn t_copy_field() -> bool
+  ensures true
+  eff() cost(time <= 128, work <= 128, mem <= 32)
+{
+  let e = file("a.txt", 50u64);
+  let d = e.is_dir;
+  let n = e.bytes.len();
+  e.free();
+  let m = mem(
+    file("x", 1u64),
+    file("y", 2u64),
+    file("z", 3u64),
+    file("w", 4u64)
+  );
+  let slot_dir = m.a.is_dir;
+  drop_mem(m);
+  !d && n == 50u64 && !slot_dir
+}
+
+#[test]
+pub fn t_shadow() -> bool
+  ensures true
+  provides(fs = mem(
+    file_of("a.txt", 0x2au8, 50u64),
+    file_of("b.txt", 0u8, 7u64),
+    dir("logs"),
+    file_of("big.txt", 0xffu8, 4096u64)
+  ))
+  eff(fs) cost(time <= 128, work <= 128, mem <= 32)
+{
+  let ok = match fs.stat("a.txt") {
+    Result::Ok(s) => s.size == 50u64,
+    _ => false,
+  };
+  drop_mem(fs);
+  let u = user_size(inner::Mem { x: 7u64 });
+  ok && u == 7u64
+}
+
+#[test]
+pub fn t_two_mems() -> bool
+  ensures true
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let r = take_b(b::Mem { x: 3u64 });
+  r == 3u64
+}
+
+#[test]
+pub fn t_write_replaces() -> bool
+  ensures true
+  provides(fs = mem(
+    file("a.txt", 3u64),
+    file("b.txt", 0u64),
+    file("c.txt", 0u64),
+    file("d.txt", 0u64)
+  ))
+  eff(fs) cost(time <= 65536, work <= 65536, mem <= 65536)
+{
+  let mut data: own Vec[u8] = Vec::new();
+  data.push(1u8);
+  data.push(2u8);
+  let written = match fs.write("a.txt", &data) {
+    Result::Ok(n) => n,
+    Result::Err(_) => 0u64,
+  };
+  let size = match fs.stat("a.txt") {
+    Result::Ok(s) => s.size,
+    Result::Err(_) => 0u64,
+  };
+  let byte = match fs.read_at("a.txt", 1u64) {
+    Result::Ok(x) => x,
+    Result::Err(_) => 99u8,
+  };
+  data.free();
+  drop_mem(fs);
+  written == 2u64 && size == 2u64 && byte == 2u8
+}
+
+#[test]
+pub fn t_write_claims() -> bool
+  ensures true
+  provides(fs = mem(
+    file("a.txt", 3u64),
+    dir("logs"),
+    file("", 0u64),
+    file("", 0u64)
+  ))
+  eff(fs) cost(time <= 65536, work <= 65536, mem <= 65536)
+{
+  let mut data: own Vec[u8] = Vec::new();
+  data.push(1u8);
+  data.push(2u8);
+  let claimed = match fs.write("new.txt", &data) {
+    Result::Ok(n) => n,
+    Result::Err(_) => 0u64,
+  };
+  let newsize = match fs.stat("new.txt") {
+    Result::Ok(s) => s.size,
+    Result::Err(_) => 0u64,
+  };
+  let isdir = match fs.write("logs", &data) {
+    Result::Ok(_) => false,
+    Result::Err(std::sim::fs::FsErr::IsDir) => true,
+    _ => false,
+  };
+  match fs.write("x1.txt", &data) {
+    Result::Ok(_) => {},
+    Result::Err(_) => {},
+  }
+  let full = match fs.write("x2.txt", &data) {
+    Result::Ok(_) => false,
+    Result::Err(std::sim::fs::FsErr::NotFound) => true,
+    _ => false,
+  };
+  data.free();
+  drop_mem(fs);
+  claimed == 2u64 && newsize == 2u64 && isdir && full
+}
+
+#[test]
+pub fn t_tmpdir() -> bool
+  ensures true
+  provides(fs = tmp_dir())
+  eff(fs) cost(time <= 65536, work <= 65536, mem <= 65536)
+{
+  let mut data: own Vec[u8] = Vec::new();
+  data.push(7u8);
+  data.push(8u8);
+  let absent = match fs.stat("a.txt") {
+    Result::Ok(_) => false,
+    Result::Err(std::sim::fs::FsErr::NotFound) => true,
+    _ => false,
+  };
+  let written = match fs.write("a.txt", &data) {
+    Result::Ok(n) => n,
+    Result::Err(_) => 0u64,
+  };
+  let size = match fs.stat("a.txt") {
+    Result::Ok(s) => s.size,
+    Result::Err(_) => 0u64,
+  };
+  let byte = match fs.read_at("a.txt", 1u64) {
+    Result::Ok(x) => x,
+    Result::Err(_) => 99u8,
+  };
+  match fs.write("b.txt", &data) {
+    Result::Ok(_) => {},
+    Result::Err(_) => {},
+  }
+  match fs.write("c.txt", &data) {
+    Result::Ok(_) => {},
+    Result::Err(_) => {},
+  }
+  match fs.write("d.txt", &data) {
+    Result::Ok(_) => {},
+    Result::Err(_) => {},
+  }
+  let full = match fs.write("e.txt", &data) {
+    Result::Ok(_) => false,
+    Result::Err(std::sim::fs::FsErr::NotFound) => true,
+    _ => false,
+  };
+  data.free();
+  fs.free();
+  absent && written == 2u64 && size == 2u64 && byte == 8u8 && full
+}
+
+#[test]
+pub fn t_virtual() -> bool
+  ensures true
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  let mut v = virtual(100u64);
+  let a = v.now_nanos();
+  let b = v.now_nanos();
+  let c = v.advance(50u64);
+  let d = v.now_nanos();
+  a == 100u64 && b == 100u64 && c == 150u64 && d == 150u64
+}
+
+#[test]
+pub fn t_trace() -> bool
+  ensures true
+  provides(fs = trace(42u64))
+  eff(fs) cost(time <= 65536, work <= 65536, mem <= 65536)
+{
+  let mut data: own Vec[u8] = Vec::new();
+  data.push(7u8);
+  data.push(8u8);
+  let w = match fs.write("a.txt", &data) {
+    Result::Ok(n) => n,
+    Result::Err(_) => 0u64,
+  };
+  let sz = match fs.stat("a.txt") {
+    Result::Ok(s) => s.size,
+    Result::Err(_) => 0u64,
+  };
+  let b = match fs.read_at("a.txt", 1u64) {
+    Result::Ok(x) => x,
+    Result::Err(_) => 99u8,
+  };
+  let n = fs.seal();
+  let n2 = fs.seal();
+  let mut tabs = 0u64;
+  let mut nls = 0u64;
+  let mut i = 0u64;
+  while i < fs.log.len() as u64 {
+    match fs.log.get(i as usize) {
+      Option::Some(x) => {
+        if x == 9u8 { tabs = tabs + 1u64; }
+        if x == 10u8 { nls = nls + 1u64; }
+      },
+      _ => {},
+    }
+    i = i + 1u64;
+  }
+  let head = match fs.log.get(0) { Option::Some(x) => x == 76u8, _ => false };
+  data.free();
+  fs.free();
+  w == 2u64 && sz == 2u64 && b == 8u8 && n == 3u64 && n2 == 3u64 && tabs == 24u64 && nls == 4u64 && head
+}
+
+#[test]
+pub fn t_file_with() -> bool
+  ensures true
+  provides(fs = mem(file_with("f.bin", seed_offsets()), file("a", 1u64), file("b", 1u64), file("c", 1u64)))
+  eff(fs) cost(time <= 65536, work <= 65536, mem <= 65536)
+{
+  let b0 = match fs.read_at("f.bin", 0u64) { Result::Ok(x) => x, Result::Err(_) => 99u8 };
+  let b1 = match fs.read_at("f.bin", 1u64) { Result::Ok(x) => x, Result::Err(_) => 99u8 };
+  let b4 = match fs.read_at("f.bin", 4u64) { Result::Ok(x) => x, Result::Err(_) => 99u8 };
+  let b5 = match fs.read_at("f.bin", 5u64) { Result::Ok(x) => x, Result::Err(_) => 99u8 };
+  let past = match fs.read_at("f.bin", 6u64) { Result::Ok(_) => false, Result::Err(_) => true };
+  let size = match fs.stat("f.bin") { Result::Ok(s) => s.size, Result::Err(_) => 99u64 };
+  fs.free();
+  b0 == 80u8 && b1 == 75u8 && b4 == 20u8 && b5 == 0u8 && past && size == 6u64
+}
+
+#[test]
+pub fn t_file_with_write() -> bool
+  ensures true
+  provides(fs = mem(file_with("f.bin", seed_replace()), file("a", 1u64), file("b", 1u64), file("c", 1u64)))
+  eff(fs) cost(time <= 65536, work <= 65536, mem <= 65536)
+{
+  let mut data: own Vec[u8] = Vec::new();
+  data.push(9u8);
+  data.push(8u8);
+  data.push(7u8);
+  data.push(6u8);
+  let written = match fs.write("f.bin", &data) {
+    Result::Ok(n) => n,
+    Result::Err(_) => 99u64,
+  };
+  let b0 = match fs.read_at("f.bin", 0u64) { Result::Ok(x) => x, Result::Err(_) => 99u8 };
+  let b3 = match fs.read_at("f.bin", 3u64) { Result::Ok(x) => x, Result::Err(_) => 99u8 };
+  let size = match fs.stat("f.bin") { Result::Ok(s) => s.size, Result::Err(_) => 99u64 };
+  data.free();
+  fs.free();
+  written == 4u64 && b0 == 9u8 && b3 == 6u8 && size == 4u64
+}
+
+#[test]
+pub fn t_file_with_empty() -> bool
+  ensures true
+  provides(fs = mem(file_with("e.bin", Vec::new()), file("a", 1u64), file("b", 1u64), file("c", 1u64)))
+  eff(fs) cost(time <= 65536, work <= 65536, mem <= 65536)
+{
+  let size = match fs.stat("e.bin") { Result::Ok(s) => s.size, Result::Err(_) => 99u64 };
+  let eof = match fs.read_at("e.bin", 0u64) {
+    Result::Ok(_) => false,
+    Result::Err(std::sim::fs::FsErr::Eof) => true,
+    Result::Err(_) => false,
+  };
+  fs.free();
+  size == 0u64 && eof
+}

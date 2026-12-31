@@ -25,7 +25,6 @@ pub enum ItemClass {
     Const,
     Lemma,
     Macro,
-    Syntax,
     ExternBlock,
     Use,
 }
@@ -223,23 +222,13 @@ fn collect_into(
                 item.span,
                 false,
             ),
-            ItemKind::Macro(m) => add(
+            ItemKind::Surface(m) => add(
                 tree,
                 out,
                 module,
                 &m.name.name,
                 item.vis,
                 ItemClass::Macro,
-                item.span,
-                false,
-            ),
-            ItemKind::Syntax(s) => add(
-                tree,
-                out,
-                module,
-                &s.name.name,
-                item.vis,
-                ItemClass::Syntax,
                 item.span,
                 false,
             ),
@@ -300,13 +289,13 @@ fn collect_into(
             ItemKind::Use(u) => {
                 tree.uses.push(use_entry(module, u));
             }
-            ItemKind::MacroInvoke { name, span, .. } => {
+            ItemKind::SurfaceInvoke { name, span, .. } => {
                 out.push(
                     Diagnostic::new(
                         ErrorCode::Macro,
                         *span,
                         format!(
-                            "macro invocation `{}!` must be expanded before item collection",
+                            "surface invocation `{}!` must be expanded before item collection",
                             name.name
                         ),
                     )

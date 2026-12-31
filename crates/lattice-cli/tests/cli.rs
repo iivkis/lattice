@@ -6,6 +6,7 @@ use lattice_tool::json::Json;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
 static SCRATCH_ID: AtomicU64 = AtomicU64::new(0);
@@ -358,6 +359,67 @@ fn doc_writes_markdown_for_the_module() {
 }
 
 #[test]
+fn doc_on_a_directory_writes_every_module() {
+    // §13 / §15.2: `lat doc <dir> -o <out>` renders the tree, mirroring
+    // relative paths (this is the `std/` form).
+    let base = scratch(
+        "doc-dir",
+        "pub fn main() -> u64 eff() cost(time <= 1, work <= 1, mem = 0) { 0 }\n",
+    );
+    let tree = base.parent().unwrap().join("tree");
+    std::fs::create_dir_all(tree.join("sub")).unwrap();
+    std::fs::write(
+        tree.join("a.lat"),
+        "/// Alpha docs.\npub fn alpha() -> u64\n  eff() cost(time <= 2, work <= 2, mem = 0)\n{\n  1\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tree.join("sub/b.lat"),
+        "/// Beta docs.\npub fn beta() -> u64\n  eff() cost(time <= 2, work <= 2, mem = 0)\n{\n  2\n}\n",
+    )
+    .unwrap();
+    let out = base.parent().unwrap().join("docs-out");
+    let o = lat(&["doc", tree.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let a = std::fs::read_to_string(out.join("a.md")).expect("a.md");
+    assert!(a.contains("Alpha docs."), "{a}");
+    let b = std::fs::read_to_string(out.join("sub/b.md")).expect("sub/b.md");
+    assert!(b.contains("Beta docs."), "{b}");
+}
+
+#[test]
+fn doc_on_a_directory_needs_an_output_dir() {
+    let base = scratch(
+        "doc-dir-no-o",
+        "pub fn main() -> u64 eff() cost(time <= 1, work <= 1, mem = 0) { 0 }\n",
+    );
+    let tree = base.parent().unwrap().join("tree2");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(
+        tree.join("a.lat"),
+        "pub fn alpha() -> u64 eff() cost(time <= 2, work <= 2, mem = 0) { 1 }\n",
+    )
+    .unwrap();
+    let o = lat(&["doc", tree.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(2), "{}", stdout(&o));
+}
+
+#[test]
+fn doc_on_a_directory_stops_at_the_first_broken_module() {
+    let base = scratch(
+        "doc-dir-broken",
+        "pub fn main() -> u64 eff() cost(time <= 1, work <= 1, mem = 0) { 0 }\n",
+    );
+    let tree = base.parent().unwrap().join("tree3");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(tree.join("bad.lat"), "pub fn broken( -> u64 { 1 }\n").unwrap();
+    let out = base.parent().unwrap().join("docs-out3");
+    let o = lat(&["doc", tree.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(stdout(&o).contains("E1002"), "{}", stdout(&o));
+}
+
+#[test]
 fn build_emits_llvm_ir_without_a_toolchain() {
     let p = scratch("clean", OK);
     let out = p.parent().unwrap().join("out.ll");
@@ -375,51 +437,76 @@ fn build_emits_llvm_ir_without_a_toolchain() {
     assert!(ir.contains("define"), "{ir}");
 }
 
+/// One full-repo audit per test binary (D-138 item 5): the plain and `--json`
+/// forms each cost ~14 s and used to be called three times across two tests.
+/// The JSON carries the same `no-unsafe` / `contract-vacuity` checks plus the
+/// `passed` verdict, so one invocation serves both assertions.
+fn workspace_audit() -> &'static Output {
+    static AUDIT: OnceLock<Output> = OnceLock::new();
+    AUDIT.get_or_init(|| {
+        // The workspace root is two levels above the crate manifest dir.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("workspace root")
+            .to_path_buf();
+        lat(&["audit-repo", "--root", root.to_str().unwrap(), "--json"])
+    })
+}
+
 #[test]
 fn audit_repo_passes_on_this_workspace() {
-    // The workspace root is two levels above the crate manifest dir.
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("workspace root")
-        .to_path_buf();
-    let o = lat(&["audit-repo", "--root", root.to_str().unwrap()]);
-    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
-    let out = stdout(&o);
-    assert!(out.contains("no-unsafe"), "{out}");
-    assert!(out.contains("0 failed"), "{out}");
-    let j = lat(&["audit-repo", "--root", root.to_str().unwrap(), "--json"]);
-    assert!(stdout(&j).contains(r#""passed":true"#), "{}", stdout(&j));
+    let o = workspace_audit();
+    let out = stdout(o);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+    let j = Json::parse(&out).unwrap_or_else(|| panic!("audit JSON: {out}"));
+    assert_eq!(object_field(&j, "passed"), &Json::Bool(true), "{out}");
+    let checks = match object_field(&j, "checks") {
+        Json::Arr(items) => items,
+        other => panic!("checks array: {other:?}"),
+    };
+    let no_unsafe = checks
+        .iter()
+        .find(|c| object_field(c, "id") == &Json::Str("no-unsafe".into()))
+        .unwrap_or_else(|| panic!("no no-unsafe check in {out}"));
+    assert_eq!(object_field(no_unsafe, "ok"), &Json::Bool(true), "{out}");
 }
 
 /// `audit-repo` publishes how much of the contract surface says `true`.
 ///
-/// `lat fmt --contracts` materialises a missing clause as `true`, which is never
-/// stronger than its absence — so counting clauses proves nothing, and the share
+/// `lat fmt --contracts` drops clauses written as `true` (their absence means
+/// the same), so what is counted here is what authors actually wrote — and the share
 /// that is literally `true` is the number worth watching (D-118, §4.2). It is a
 /// metric, not a policy: no threshold is declared, so none is invented. What the
 /// check must not do is fail silently — an unparseable library or a library with
 /// no clause at all is a red line, because a zero would read like a pass.
 #[test]
 fn audit_repo_publishes_the_vacuous_contract_share() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("workspace root")
-        .to_path_buf();
-    let o = lat(&["audit-repo", "--root", root.to_str().unwrap()]);
-    let out = stdout(&o);
-    let line = out
-        .lines()
-        .find(|l| l.contains("contract-vacuity"))
-        .unwrap_or_else(|| panic!("no contract-vacuity line in {out}"));
-    assert!(line.contains("ok"), "the metric is not measurable: {line}");
-    assert!(line.contains("`requires`"), "{line}");
-    assert!(line.contains("`ensures`"), "{line}");
-    assert!(line.contains("vacuous"), "{line}");
+    let out = stdout(workspace_audit());
+    let j = Json::parse(&out).unwrap_or_else(|| panic!("audit JSON: {out}"));
+    let checks = match object_field(&j, "checks") {
+        Json::Arr(items) => items,
+        other => panic!("checks array: {other:?}"),
+    };
+    let check = checks
+        .iter()
+        .find(|c| object_field(c, "id") == &Json::Str("contract-vacuity".into()))
+        .unwrap_or_else(|| panic!("no contract-vacuity check in {out}"));
+    assert_eq!(
+        object_field(check, "ok"),
+        &Json::Bool(true),
+        "the metric is not measurable: {check:?}"
+    );
+    let detail = match object_field(check, "detail") {
+        Json::Str(s) => s.clone(),
+        other => panic!("detail: {other:?}"),
+    };
+    assert!(detail.contains("`requires`"), "{detail}");
+    assert!(detail.contains("`ensures`"), "{detail}");
+    assert!(detail.contains("vacuous"), "{detail}");
     assert!(
-        line.chars().any(|c| c.is_ascii_digit()),
-        "the share is a number: {line}"
+        detail.chars().any(|c| c.is_ascii_digit()),
+        "the share is a number: {detail}"
     );
 }
 

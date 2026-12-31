@@ -1,0 +1,10 @@
+//! example: core::numeric::half
+//! expect: exit 0
+use core::numeric::half;
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 8, work <= 8, mem <= 8) {
+    if half(9u64) == 4u64 {
+        0
+    } else {
+        1
+    }
+}

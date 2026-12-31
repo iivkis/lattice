@@ -4,7 +4,7 @@
 //! This file is about what the *parser* decides at the literal — a malformed
 //! literal, a mismatched argument count, a missing separator — and about the two
 //! things that must not happen to a valid call: it must never be reported as an
-//! unknown user macro (`UNEXPANDED`), and never as a form the checker accepted
+//! unknown user surface (`UNEXPANDED`), and never as a form the checker accepted
 //! but the compiler did not implement (`BUILTIN_UNLOWERED` was the D-35 state and
 //! no longer exists: a valid call expands into `String` assembly). What the
 //! expansion *does* is pinned in `format_expand.rs`.
@@ -151,7 +151,7 @@ fn raw_string_literal_is_accepted_as_format_string() {
 fn user_macro_cannot_shadow_a_builtin_form() {
     let (code, out) = check(
         "shadow",
-        "macro format {\n    () => { 0 }\n}\n\nfn main() -> i64 { 0 }\n",
+        "surface format {\n    () => { 0 }\n}\n\nfn main() -> i64 { 0 }\n",
     );
     assert_ne!(code, 0);
     assert!(out.contains("E1004/SHADOW_BUILTIN"), "{out}");

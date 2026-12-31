@@ -1,0 +1,90 @@
+// Consolidated rejection cases from crates/lattice-cli/tests/sim_fs.rs (D-138 item 2).
+use std::sim::fs::Fs;
+use std::sim::fs::drop_mem;
+use std::sim::fs::file;
+use std::sim::fs::file_of;
+use std::sim::fs::mem;
+
+mod inner {
+  #[derive(Free)]
+  pub struct Mem { pub x: u64 }
+}
+mod a {
+  #[derive(Free)]
+  pub struct Mem { pub x: u64 }
+}
+mod b {
+  #[derive(Free)]
+  pub struct Mem { pub x: u64 }
+}
+
+fn touch() -> u64
+  eff(fs) cost(time <= 1, work <= 1, mem = 0)
+{ 1u64 }
+
+fn take_user(m: own inner::Mem) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let r = m.x;
+  m.free();
+  r
+}
+
+fn take_b(m: own b::Mem) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let r = m.x;
+  m.free();
+  r
+}
+
+// E3005/PROVIDER_LEAK: a root that provides cannot call eff(fs) directly.
+#[test]
+pub fn neg_provider_leak() -> bool
+  provides(fs = mem(file("a", 1u64), file("b", 2u64), file("c", 3u64), file("d", 4u64)))
+  eff(fs) cost(time <= 64, work <= 64, mem <= 32)
+{
+  touch();
+  let ok = match fs.stat("a") {
+    Result::Ok(_s) => true,
+    _ => false,
+  };
+  drop_mem(fs);
+  ok
+}
+
+// E3005/PROVIDES_UNUSED: the clause names a kind the root does not declare.
+#[test]
+pub fn neg_provides_unused() -> bool
+  provides(fs = mem(
+    file_of("a.txt", 0x2au8, 50u64),
+    file_of("b.txt", 0u8, 7u64),
+    file_of("c.txt", 0u8, 1u64),
+    file_of("d.txt", 0xffu8, 4096u64)
+  ))
+  eff() cost(time <= 64, work <= 64, mem <= 32)
+{
+  match fs.stat("a.txt") {
+    Result::Ok(_s) => true,
+    _ => false,
+  }
+}
+
+// E2001/TYPE_MISMATCH, no OVERLAP: std::sim::fs::Mem is not a user Mem.
+#[test]
+pub fn neg_standard_not_user_mem() -> bool
+  eff() cost(time <= 16, work <= 16, mem <= 16)
+{
+  let m = mem(file_of("a", 1u8, 1u64), file_of("b", 2u8, 2u64), file_of("c", 3u8, 3u64), file_of("d", 4u8, 4u64));
+  take_user(m);
+  true
+}
+
+// E2001/TYPE_MISMATCH, no OVERLAP: two modules' Mem types are distinct.
+#[test]
+pub fn neg_two_modules_mem() -> bool
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  take_b(a::Mem { x: 3u64 });
+  true
+}

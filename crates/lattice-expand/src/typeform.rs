@@ -1,4 +1,4 @@
-//! §8 `E7014 TYPE_FORM`: the normal form of a type (`docs/TYPES.md` §3 B).
+//! §8 `E7014 TYPE_FORM`: the normal form of a type (`docs/design/TYPES.md` §3 B).
 //!
 //! In a parameter, result or field position a type is either **atomic** (a form
 //! the language gives a literal notation for: a scalar, `&T`, `[T]`,
@@ -22,7 +22,7 @@
 //! message to carry the `type` declaration that removes the finding, and a form
 //! mentioning `Self` has none — a module-level `type` has no binding for `Self`.
 //! Those findings are returned with `blocked` set, and `gates::check_type_form`
-//! drops them while `lat fmt --types` still reports them (`docs/TYPES.md` §3 B,
+//! drops them while `lat fmt --types` still reports them (`docs/design/TYPES.md` §3 B,
 //! "MUST NOT be raised").
 
 use crate::types::type_key;
@@ -32,7 +32,7 @@ use lattice_ast::surface::{
 use lattice_ast::Span;
 use std::collections::BTreeSet;
 
-/// The default `[quality] type_budget` (`docs/TYPES.md` §3 B), in tokens.
+/// The default `[quality] type_budget` (`docs/design/TYPES.md` §3 B), in tokens.
 ///
 /// Declared once, in `lattice_ast::manifest` — the layer that also parses the
 /// field — and re-exported here for the callers that only speak about types.
@@ -111,7 +111,7 @@ pub fn atomic(ty: &Type, names: &BTreeSet<String>) -> bool {
                 | "CellTicket" | "Escrow" | "Mmio" | "Fin" | "Nat" | "bool" | "char" | "u8"
                 | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f16" | "bf16" | "f32"
                 | "f64" | "Self" => true,
-                // A bare path is a name (`docs/TYPES.md` §3 B item 2): it is read
+                // A bare path is a name (`docs/design/TYPES.md` §3 B item 2): it is read
                 // as one word whatever it points at. An applied one is a name
                 // only when the module does declare it.
                 name => names.contains(name) || args.is_empty(),
@@ -122,7 +122,7 @@ pub fn atomic(ty: &Type, names: &BTreeSet<String>) -> bool {
 }
 
 /// The types a module gives a name to: an alias, an opaque type, a nominal type,
-/// and whatever it imports (`docs/TYPES.md` §3 B item 2).
+/// and whatever it imports (`docs/design/TYPES.md` §3 B item 2).
 fn declared_names(items: &[Item]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for item in items {
@@ -200,18 +200,20 @@ fn for_each_path(ty: &Type, f: &mut impl FnMut(&lattice_ast::surface::Path)) {
                 }
             }
         }
-        TypeKind::Impl(bounds) => {
-            for bound in bounds {
-                for arg in &bound.args {
-                    if let TypeArg::Type(t) = arg {
-                        for_each_path(t, f);
-                    }
+        TypeKind::Some(bound) | TypeKind::Any(bound) => {
+            for arg in &bound.args {
+                if let TypeArg::Type(t) = arg {
+                    for_each_path(t, f);
                 }
             }
-        }
-        TypeKind::Exists { ty, body, .. } => {
-            for_each_path(ty, f);
-            for_each_path(body, f);
+            if let Some((args, ret)) = &bound.fn_sugar {
+                for t in args {
+                    for_each_path(t, f);
+                }
+                if let Some(t) = ret {
+                    for_each_path(t, f);
+                }
+            }
         }
         TypeKind::Unit | TypeKind::Never => {}
     }
@@ -228,7 +230,7 @@ pub fn token_count(text: &str) -> usize {
 }
 
 /// The names a `type` declaration may not take: everything that resolves in the
-/// module, including an import's alias (`docs/TYPES.md` §3 C).
+/// module, including an import's alias (`docs/design/TYPES.md` §3 C).
 fn taken_names(items: &[Item]) -> Vec<String> {
     items
         .iter()
@@ -268,7 +270,7 @@ pub fn name_for(text: &str, taken: &[String], generics: &[String]) -> String {
         parts.push("Abbrev".to_string());
     }
     let base: String = parts.concat();
-    // `docs/TYPES.md` §3 C: the constructor plus a counter when the mechanical
+    // `docs/design/TYPES.md` §3 C: the constructor plus a counter when the mechanical
     // name is too long to read — never a truncation, which would cut a name in
     // the middle of a type it is supposed to stand for.
     let mut base = base;

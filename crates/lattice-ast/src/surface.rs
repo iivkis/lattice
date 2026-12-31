@@ -169,12 +169,17 @@ pub enum TypeKind {
     Tuple(Vec<Type>),
     Unit,
     Never,
-    Impl(Vec<Bound>),
-    Exists {
-        name: Ident,
-        ty: Box<Type>,
-        body: Box<Type>,
-    },
+    /// `some T` (`docs/design/TYPES.md` §A, D-118): a hidden type
+    /// parameter bounded by `T` — syntax over monomorphisation, with no
+    /// runtime representation of its own. Desugared before the type
+    /// table in argument position (`someany::desugar`); in result
+    /// position the hidden parameter is solved from the body.
+    Some(Bound),
+    /// `any T` (`docs/design/TYPES.md` §A, D-118): the *closed*
+    /// existential over every implementation of the trait `T` in the
+    /// program — a tag plus the largest variant. The set is closed by
+    /// construction and checked (`OPEN_SET`); there is no `dyn`.
+    Any(Bound),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -251,8 +256,8 @@ impl Type {
             ),
             TypeKind::Unit => "()".into(),
             TypeKind::Never => "!".into(),
-            TypeKind::Impl(_) => "impl ...".into(),
-            TypeKind::Exists { name, .. } => format!("exists {}: ...", name.name),
+            TypeKind::Some(b) => format!("some {}", b.path.text()),
+            TypeKind::Any(b) => format!("any {}", b.path.text()),
         }
     }
 }
@@ -343,6 +348,11 @@ pub enum CostDim {
     Time,
     Work,
     Mem,
+    /// The critical-path dimension (§4.7 grammar: "the opt-in model").
+    /// Unlike `time`/`work`/`mem` it resolves only where written —
+    /// synthesis owes it only to a function that asked (`<= auto`) or
+    /// declared it; omission is no claim, not ⊤ (COST-AUTO Phase C).
+    Span,
     Model,
 }
 
@@ -373,7 +383,7 @@ pub struct Clauses {
     pub cost: Vec<CostBound>,
     pub meas: Option<(Box<Expr>, String)>,
     /// `provides(k = path, …)` — a root names what serves a capability kind
-    /// (§4.4, `docs/TESTABILITY.md` §2a). Only a root may write it, and only
+    /// (§4.4, `docs/design/TESTABILITY.md` §2a). Only a root may write it, and only
     /// for a kind it declares in its own `eff`.
     pub provides: Vec<Provide>,
     pub span: Span,
@@ -387,7 +397,11 @@ pub struct Clauses {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Provide {
     pub kind: Ident,
-    pub provider: Path,
+    /// The provider construction (Block 8): an expression evaluated in the
+    /// root's scope at entry, its value bound under the kind's name for the
+    /// body. Was a bare type path until Block 8 — a clause that named the
+    /// type but constructed nothing.
+    pub value: Expr,
     pub span: Span,
 }
 
@@ -805,7 +819,6 @@ pub enum ExprKind {
         lanes: Vec<Lane>,
     },
     Closure {
-        is_async: bool,
         is_move: bool,
         params: Vec<ClosureParam>,
         ret: Option<Type>,
@@ -862,7 +875,7 @@ pub enum ExprKind {
         range_end: Option<Option<Box<Expr>>>,
         ty_arg: Option<Type>,
     },
-    MacroCall {
+    SurfaceCall {
         name: Ident,
         delim: Punct,
         tokens: Vec<TokenTree>,
@@ -1096,7 +1109,6 @@ pub struct FnDecl {
     pub ret: Option<RetTy>,
     pub clauses: Clauses,
     pub body: Block,
-    pub is_async: bool,
     pub is_unsafe: bool,
     pub is_stream: bool,
     /// `stream fn` state parameters (§3.1 `StreamClauses`).
@@ -1159,32 +1171,72 @@ pub enum SyntaxAtom {
         alts: Vec<Vec<SyntaxAtom>>,
         repeat: Option<char>,
     },
+    /// `$name:(atom)` — a named typed capture (§3.4): the name is the
+    /// template hole `$name`, the inner atom fixes the fragment sort.
+    Named {
+        name: Ident,
+        atom: Box<SyntaxAtom>,
+    },
+}
+
+/// Where a `surface` may be invoked (§3.4): item position, expression
+/// position, or either (the default for pattern rules).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SurfaceContext {
+    #[default]
+    Any,
+    Item,
+    Expr,
+}
+
+/// How a named capture is bound (§3.4 `bind` clause): resolved by the
+/// caller, introduced as a definition, or exported as public surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceBindMode {
+    Caller,
+    Def,
+    Export,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct SyntaxRule {
+pub struct SurfaceBinding {
     pub name: Ident,
-    pub alts: Vec<Vec<SyntaxAtom>>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct SyntaxDecl {
-    pub name: Ident,
-    pub rules: Vec<SyntaxRule>,
+    pub mode: SurfaceBindMode,
     pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct MacroRule {
+pub struct SurfacePatternRule {
     pub lhs: TokenTree,
     pub rhs: TokenTree,
     pub span: Span,
 }
 
+/// One grammar alternative inside a `surface` block (§3.4), with its optional
+/// template (`=>` token tree binding `$1..$k` or `$name` to the captures).
 #[derive(Clone, Debug, PartialEq)]
-pub struct MacroDecl {
+pub struct SyntaxAlt {
+    pub atoms: Vec<SyntaxAtom>,
+    pub template: Option<TokenTree>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyntaxRule {
     pub name: Ident,
-    pub rules: Vec<MacroRule>,
+    pub alts: Vec<SyntaxAlt>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SurfaceDecl {
+    pub name: Ident,
+    pub context: SurfaceContext,
+    pub pattern_rules: Vec<SurfacePatternRule>,
+    pub productions: Vec<SyntaxRule>,
+    pub bindings: Vec<SurfaceBinding>,
+    /// `bound tokens <= N;` — the per-declaration expansion ceiling,
+    /// on top of the global token budget.
+    pub bound_tokens: Option<usize>,
     pub span: Span,
 }
 
@@ -1202,9 +1254,8 @@ pub enum ItemKind {
     Fn(FnDecl),
     Lemma(LemmaDecl),
     Extern(ExternBlock),
-    Syntax(SyntaxDecl),
-    Macro(MacroDecl),
-    MacroInvoke {
+    Surface(SurfaceDecl),
+    SurfaceInvoke {
         name: Ident,
         delim: Punct,
         tokens: Vec<TokenTree>,
@@ -1226,7 +1277,7 @@ impl Item {
     }
     pub fn name(&self) -> Option<String> {
         Some(match &self.kind {
-            ItemKind::Use(_) | ItemKind::MacroInvoke { .. } => return None,
+            ItemKind::Use(_) | ItemKind::SurfaceInvoke { .. } => return None,
             ItemKind::Mod(m) => m.name.name.clone(),
             ItemKind::TypeAlias(t) => t.name.name.clone(),
             ItemKind::Const(c) => c.name.name.clone(),
@@ -1238,8 +1289,7 @@ impl Item {
             ItemKind::Fn(f) => f.name.name.clone(),
             ItemKind::Lemma(l) => l.name.name.clone(),
             ItemKind::Extern(_) => return None,
-            ItemKind::Syntax(s) => s.name.name.clone(),
-            ItemKind::Macro(m) => m.name.name.clone(),
+            ItemKind::Surface(m) => m.name.name.clone(),
         })
     }
 }

@@ -7,31 +7,54 @@
 // `scripts/native-check.sh` can compare the VM's answer with the native one
 // rather than only asserting that the program is accepted.
 #[derive(Clone, Eq, Ord)]
-pub struct P[T] { x: T }
-
+pub struct P[T] {
+    x: T
+}
 #[derive(Ord)]
-pub struct Pair[T] { a: T, b: i64 }
-
+pub struct Pair[T] {
+    a: T, b: i64
+}
 fn ord_code(a: i64, b: i64) -> i64 {
-    let p = P[i64] { x: a };
-    let q = P[i64] { x: b };
+    let p = P[i64] {
+        x: a
+    };
+    let q = P[i64] {
+        x: b
+    };
     match p.cmp(&q) {
         Ordering::Less => 1,
         Ordering::Equal => 2,
         Ordering::Greater => 3,
     }
 }
-
 pub fn main() -> i64 {
-    let c = P[i64] { x: 7 }.clone();
-    let same = P[i64] { x: 3 }.eq(&P[i64] { x: 3 });
-    let diff = P[i64] { x: 3 }.eq(&P[i64] { x: 4 });
-    let pair = Pair[i64] { a: 1, b: 2 }.cmp(&Pair[i64] { a: 1, b: 3 });
+    let c = P[i64] {
+        x: 7
+    }.clone();
+    let same = P[i64] {
+        x: 3
+    }.eq(&P[i64] {
+        x: 3
+    });
+    let diff = P[i64] {
+        x: 3
+    }.eq(&P[i64] {
+        x: 4
+    });
+    let pair = Pair[i64] {
+        a: 1, b: 2
+    }.cmp(&Pair[i64] {
+        a: 1, b: 3
+    });
     let pair_code = match pair {
         Ordering::Less => 1,
         Ordering::Equal => 2,
         Ordering::Greater => 3,
     };
     let total = c.x + ord_code(1, 2) + ord_code(2, 2) + ord_code(3, 2) + pair_code;
-    if same && !diff { total + 1 } else { total }
+    if same && !diff {
+        total + 1
+    } else {
+        total
+    }
 }

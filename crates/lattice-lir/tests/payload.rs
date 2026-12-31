@@ -2,7 +2,7 @@
 //! per test.
 //!
 //! The payload is the load-time trust anchor for a bundle whose body arrives
-//! precomputed (`docs/BENCH.md` §2.16), so what matters here is not that a program
+//! precomputed (`docs/perf/BENCH.md` §2.16), so what matters here is not that a program
 //! survives the encoder — it is that every way of writing a *wrong* program is
 //! refused, one at a time, by name.
 

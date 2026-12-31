@@ -157,6 +157,199 @@ impl FloatTy {
             FloatTy::F64 => 64,
         }
     }
+
+    /// Round a host `f64` to this format (round-to-nearest, ties to even) and
+    /// hand the exact value back as an `f64`. Every narrower format's values
+    /// are representable in `f64`, so the VM can keep one float carrier and
+    /// let the format — never the carrier — decide the result (§11.3).
+    /// A NaN input becomes the format's canonical quiet NaN.
+    pub fn round(self, value: f64) -> f64 {
+        self.from_bits(self.to_bits(value))
+    }
+
+    /// The bit pattern of `value` rounded to this format, zero-extended to
+    /// `u64` (the low 16/32 bits for the narrower formats).
+    pub fn to_bits(self, value: f64) -> u64 {
+        match self {
+            FloatTy::F64 => value.to_bits(),
+            FloatTy::F32 => (value as f32).to_bits() as u64,
+            FloatTy::BF16 => bf16_bits(value) as u64,
+            FloatTy::F16 => f16_bits(value) as u64,
+        }
+    }
+
+    /// A stable one-byte code for serialised forms (LIR payload, derive
+    /// schema). Width cannot serve: `f16` and `bf16` share one.
+    pub fn tag(self) -> u8 {
+        match self {
+            FloatTy::F16 => 0,
+            FloatTy::BF16 => 1,
+            FloatTy::F32 => 2,
+            FloatTy::F64 => 3,
+        }
+    }
+
+    pub fn from_tag(tag: u8) -> Option<FloatTy> {
+        Some(match tag {
+            0 => FloatTy::F16,
+            1 => FloatTy::BF16,
+            2 => FloatTy::F32,
+            3 => FloatTy::F64,
+            _ => return None,
+        })
+    }
+
+    /// The nearest value of this format to an integer, rounded once, however
+    /// wide the integer. Routing through `f64` would double-round: an
+    /// integer just past a 16-bit midpoint can collapse onto it in `f64`
+    /// (53 bits) long before the format's own grid (11/8 bits) is reached,
+    /// and then round the wrong way (D-13). The significand is rounded in
+    /// integer space; the result is then exact in an `f64`.
+    pub fn from_int(self, value: i128) -> f64 {
+        if value == 0 {
+            return 0.0;
+        }
+        let p: i32 = match self {
+            FloatTy::F16 => 11,
+            FloatTy::BF16 => 8,
+            FloatTy::F32 => 24,
+            FloatTy::F64 => 53,
+        };
+        let negative = value < 0;
+        let mag = value.unsigned_abs();
+        let mut e = 127 - mag.leading_zeros() as i32;
+        let m: u128 = if e < p - 1 {
+            mag << ((p - 1 - e) as u32)
+        } else {
+            let shift = (e - (p - 1)) as u32;
+            let mut m = mag >> shift;
+            if shift > 0 {
+                let rem = mag & ((1u128 << shift) - 1);
+                let half = 1u128 << (shift - 1);
+                if rem > half || (rem == half && m & 1 == 1) {
+                    m += 1;
+                }
+            }
+            if m == (1u128 << p) {
+                // The rounding carried into the next binade.
+                m >>= 1;
+                e += 1;
+            }
+            m
+        };
+        let scaled = (m as f64) * 2f64.powi(e - (p - 1));
+        let rounded = self.round(scaled);
+        if negative {
+            -rounded
+        } else {
+            rounded
+        }
+    }
+
+    /// The exact `f64` value of a bit pattern in this format.
+    pub fn from_bits(self, bits: u64) -> f64 {
+        match self {
+            FloatTy::F64 => f64::from_bits(bits),
+            FloatTy::F32 => f32::from_bits(bits as u32) as f64,
+            FloatTy::BF16 => f32::from_bits((bits as u32) << 16) as f64,
+            FloatTy::F16 => f16_from_bits(bits as u16),
+        }
+    }
+}
+
+/// Round `m / 2^shift` to an integer, ties to even. `m` is a 53-bit significand
+/// in every use below, so a shift past 54 can only round to zero.
+fn round_shift_even(m: u64, shift: u32) -> u64 {
+    if shift >= 54 {
+        return 0;
+    }
+    let q = m >> shift;
+    let rem = m & ((1u64 << shift) - 1);
+    let half = 1u64 << (shift - 1);
+    if rem > half || (rem == half && q & 1 == 1) {
+        q + 1
+    } else {
+        q
+    }
+}
+
+fn f16_bits(value: f64) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 48) & 0x8000) as u16;
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    if exp == 0x7ff {
+        // Infinity keeps its sign; a NaN becomes the canonical quiet NaN.
+        return sign | if frac != 0 { 0x7e00 } else { 0x7c00 };
+    }
+    if exp == 0 {
+        // Zero or an `f64` subnormal: far below the smallest binary16
+        // subnormal (2^-24), so it rounds to a signed zero.
+        return sign;
+    }
+    let e = exp - 1023;
+    if e > 15 {
+        return sign | 0x7c00;
+    }
+    let m = (1u64 << 52) | frac;
+    if e < -14 {
+        // Scaled to units of 2^-24; a carry out of the subnormal range is the
+        // smallest normal (0x0400), which the encoding reaches by itself.
+        let q = round_shift_even(m, (28 - e) as u32);
+        return sign | (q as u16);
+    }
+    let mut q = round_shift_even(m, 42);
+    let mut e = e;
+    if q == 0x800 {
+        // The rounding carried into the next binade (or out of the format).
+        q >>= 1;
+        e += 1;
+        if e > 15 {
+            return sign | 0x7c00;
+        }
+    }
+    sign | (((e + 15) as u16) << 10) | ((q & 0x3ff) as u16)
+}
+
+fn f16_from_bits(bits: u16) -> f64 {
+    let sign64 = ((bits as u64) & 0x8000) << 48;
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let frac = (bits & 0x3ff) as u64;
+    if exp == 0x1f {
+        return if frac == 0 {
+            f64::from_bits(sign64 | 0x7ff0_0000_0000_0000)
+        } else {
+            f64::from_bits(sign64 | 0x7ff8_0000_0000_0000)
+        };
+    }
+    if exp == 0 {
+        if frac == 0 {
+            return f64::from_bits(sign64);
+        }
+        // Subnormal: frac * 2^-24. Normalise it into an `f64` normal.
+        let mut m = frac;
+        let mut e = -14i32;
+        while m & 0x400 == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        return f64::from_bits(sign64 | (((e + 1023) as u64) << 52) | ((m & 0x3ff) << 42));
+    }
+    f64::from_bits(sign64 | (((exp - 15 + 1023) as u64) << 52) | (frac << 42))
+}
+
+fn bf16_bits(value: f64) -> u16 {
+    // Widening is exact: a bf16 value is the top half of an `f32`, so an
+    // `f64` converts through `f32` (itself correctly rounded) and then
+    // rounds the low half away, ties to even. The infinity produced by
+    // rounding the largest finite `f32` up is the format's own overflow.
+    let f = value as f32;
+    let bits = f.to_bits();
+    if f.is_nan() {
+        return (((bits >> 16) & 0x8000) as u16) | 0x7fc0;
+    }
+    let rounded = bits.wrapping_add(0x7fff).wrapping_add((bits >> 16) & 1);
+    (rounded >> 16) as u16
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -379,6 +572,19 @@ pub enum Op {
     Write {
         ty: String,
     },
+    /// Deep copy of a fixed-size array value: operand 0 is an `Arr[T, n]` and
+    /// the result is a *different* array with the same elements.
+    ///
+    /// `Arr[T, n]` is a `Copy`/`Pod` value (§4.1): a copy is a value, not a
+    /// second handle on the same storage, so `a.with(i, v)` must not write
+    /// through to `a` and a by-value argument must not let the callee mutate
+    /// its caller's array (D-132). `n` is closed, so the size is a constant of
+    /// the type and both executors copy exactly that many bytes. A plain
+    /// `Copy` (the no-op of the SSA form) is *not* this: it duplicates a name,
+    /// not storage.
+    CopyArr {
+        ty: String,
+    },
     /// Value copy: the result is the operand's value under a fresh SSA name.
     ///
     /// Semantically a no-op, but a *typed* one: a derived `Clone` for a generic
@@ -496,6 +702,21 @@ pub enum Op {
         target: CallTarget,
         nargs: u32,
     },
+    /// The address of a function as a value (D-93 option (b)): the callee side
+    /// of an indirect call. One opaque machine word — the VM writes the callee's
+    /// index in the program's function table, the native backend its code
+    /// address — and no program reads it; `CallValue` is the only consumer.
+    FnAddr {
+        symbol: String,
+    },
+    /// Call through a value: operand 0 is the callee (a `FnPtr` word), followed
+    /// by `nargs` argument operands. The `FnPtr` type carries the result type
+    /// and nothing about the parameters, so the argument count is checked where
+    /// the callee becomes known: at run time in the VM, and by refusal in the
+    /// native backend, which cannot make that check (D-93).
+    CallValue {
+        nargs: u32,
+    },
     FoldBegin {
         decay: Decay,
         state_slots: u32,
@@ -507,10 +728,6 @@ pub enum Op {
     ParJoin {
         lanes: u32,
     },
-    FutureNew {
-        target: CallTarget,
-    },
-    Poll,
     Spawn,
     Join,
     Cancel,
@@ -524,9 +741,19 @@ pub enum Op {
         dst: String,
     },
     // --- system / diff ---
+    /// A certified `extern "C"` bind call (§7.2, D-105). `lib` is the
+    /// bind block's logical library name (the VM `dlopen`s it, AOT links
+    /// `-l<lib>`), `cap` its capability gate, `outs`/`passes` the parameter
+    /// indices (into the C parameter list) whose values materialise as
+    /// return slots after slot 0 (§7.2 canonical order).
     FfiCall {
         symbol: String,
+        lib: String,
+        cap: Option<String>,
+        replayable: bool,
         nargs: u32,
+        outs: Vec<u32>,
+        passes: Vec<u32>,
     },
     CapCheck {
         cap: String,
@@ -582,6 +809,7 @@ impl Op {
             Len => "len",
             Read { .. } => "read",
             Write { .. } => "write",
+            CopyArr { .. } => "copy_arr",
             Copy { .. } => "copy",
             SliceView => "slice_view",
             Offset { .. } => "offset",
@@ -618,12 +846,12 @@ impl Op {
             Pack => "pack",
             Unpack => "unpack",
             Call { .. } => "call",
+            FnAddr { .. } => "fn_addr",
+            CallValue { .. } => "call_value",
             FoldBegin { .. } => "fold",
             FoldNext { .. } => "fold_next",
             FoldDone => "fold_done",
             ParJoin { .. } => "par_join",
-            FutureNew { .. } => "future_new",
-            Poll => "poll",
             Spawn => "spawn",
             Join => "join",
             Cancel => "cancel",
@@ -690,9 +918,13 @@ pub enum Terminator {
     FoldBrk(RegionId),
     /// `par.join R`
     ParJoin(RegionId),
-    /// `suspend R`
-    Suspend(RegionId),
-    Yield(Vec<ValueId>),
+    /// `suspend R(%args)` — cut the segment here; `%args` become the resume
+    /// region's parameters (D-104 phase 2: the cut protocol).
+    Suspend(RegionId, Vec<ValueId>),
+    /// A stream `yield`: the values handed to the driver, the
+    /// continuation region the nestled body resumes in, and that
+    /// region's inputs (wired by the SSA threading pass, D-104).
+    Yield(Vec<ValueId>, RegionId, Vec<ValueId>),
     Stop(Vec<ValueId>),
     Unreachable,
 }
@@ -706,7 +938,8 @@ impl Terminator {
                 ..
             } => vec![*then_region, *else_region],
             Terminator::Jmp { target, .. } => vec![*target],
-            Terminator::FoldBrk(r) | Terminator::ParJoin(r) | Terminator::Suspend(r) => vec![*r],
+            Terminator::FoldBrk(r) | Terminator::ParJoin(r) => vec![*r],
+            Terminator::Suspend(r, _) => vec![*r],
             _ => vec![],
         }
     }
@@ -718,8 +951,8 @@ impl Terminator {
             Terminator::Ret(..) => "ret",
             Terminator::FoldBrk(_) => "fold.brk",
             Terminator::ParJoin(_) => "par.join",
-            Terminator::Suspend(_) => "suspend",
-            Terminator::Yield(_) => "yield",
+            Terminator::Suspend(..) => "suspend",
+            Terminator::Yield(..) => "yield",
             Terminator::Stop(_) => "stop",
             Terminator::Unreachable => "unreachable",
         }
@@ -850,8 +1083,16 @@ impl fmt::Display for CoreFn {
                 )?,
                 Terminator::FoldBrk(r) => writeln!(f, "    fold.brk y{}", r)?,
                 Terminator::ParJoin(r) => writeln!(f, "    par.join y{}", r)?,
-                Terminator::Suspend(r) => writeln!(f, "    suspend y{}", r)?,
-                Terminator::Yield(vs) => writeln!(
+                Terminator::Suspend(r, args) => writeln!(
+                    f,
+                    "    suspend y{}({})",
+                    r,
+                    args.iter()
+                        .map(|v| format!("%v{}", v))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )?,
+                Terminator::Yield(vs, ..) => writeln!(
                     f,
                     "    yield {}",
                     vs.iter()
@@ -1052,16 +1293,6 @@ pub const OPCODE_FAMILIES: &[OpcodeFamilyInfo] = &[
         llvm: "join (threads/tasks/sequential)",
     },
     OpcodeFamilyInfo {
-        family: "future_new",
-        obligations: "capture certs only (no execution)",
-        llvm: "state struct construction",
-    },
-    OpcodeFamilyInfo {
-        family: "poll",
-        obligations: "segment totality",
-        llvm: "state machine dispatch",
-    },
-    OpcodeFamilyInfo {
         family: "spawn",
         obligations: "StrandCert: 'static + Send, token confinement",
         llvm: "call __lat_spawn",
@@ -1113,10 +1344,9 @@ pub const ATTRIBUTES: &[&str] = &[
     "null_ptr",
     "c_len",
     "out",
-    "example",
     "builtin",
     // `#[provider(k)]` on a trait: the trait is the provider trait of capability
-    // kind `k` (`docs/TESTABILITY.md` §2a). The name is declared rather than
+    // kind `k` (`docs/design/TESTABILITY.md` §2a). The name is declared rather than
     // derived from the kind, because the library already spells them differently
     // (`rand` → `Draw`).
     "provider",

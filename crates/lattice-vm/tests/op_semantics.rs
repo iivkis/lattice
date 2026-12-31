@@ -4,7 +4,7 @@
 //! three ways and you know those nine answers. It is not evidence about an
 //! *operation*: a template that adds with a carry the interpreter does not have
 //! can survive a corpus and die on one input the corpus never tried. So the
-//! obligation is factored (`docs/JIT.md` §7.3):
+//! obligation is factored (`docs/perf/JIT.md` §7.3):
 //!
 //! * one lemma per operation — the machine code answers what the interpreter
 //!   answers on the operands that matter, traps included;
@@ -152,7 +152,7 @@ const OPERANDS: [u64; 13] = [
 /// What one executor answered, as text: the value the program returned, or the
 /// trap it raised. The trap's payload is part of the answer — a guard that reports
 /// "unsupported" where the interpreter reports "does not fit in u64" has diverged
-/// even though both are errors (`docs/JIT.md` §7.1).
+/// even though both are errors (`docs/perf/JIT.md` §7.1).
 fn answer<T: std::fmt::Debug, E: std::fmt::Debug>(answer: Result<T, E>) -> String {
     match answer {
         Ok(outcome) => format!("ok {outcome:?}"),
@@ -169,7 +169,12 @@ fn answer<T: std::fmt::Debug, E: std::fmt::Debug>(answer: Result<T, E>) -> Strin
 /// somebody move the row and say what changed. Neither direction is ever reported
 /// as "the executors agree": a refused region means the comparison did not happen
 /// (D-70).
-const REFUSED: [&str; 2] = ["bit:Shl", "bit:Shr"];
+///
+/// Empty since 2026-12-31: the last two rows were the shifts, and the emitter now
+/// has both (`shl`/`shr` with the interpreter's three cases, D-100). The list stays
+/// a constant so that a template lost later fails here instead of quietly turning
+/// a comparison into the interpreter against itself.
+const REFUSED: [&str; 0] = [];
 
 #[test]
 fn every_operation_answers_what_the_interpreter_answers_in_machine_code() {

@@ -246,7 +246,7 @@ pub fn main(n: u64, cap: &Cap[stdio]) -> () eff(stdio) {
 /// `push` answers `()`, and for a long time that was enough for the planner to
 /// refuse every region of the builder: a loop whose body ends in a call with no
 /// result could not be a body, so the document was built in the interpreter while
-/// the walk over it ran in machine code (`docs/BENCH.md` §2.23). A void call is
+/// the walk over it ran in machine code (`docs/perf/BENCH.md` §2.23). A void call is
 /// now a plan op with no destination (`lattice_jit::NO_VALUE`), and the arithmetic
 /// next to it — `%` and `/` — is emitted as `div`, guarded on a zero divisor. This
 /// test is the two executors on one build-and-walk program: the same elements, in
@@ -1109,9 +1109,9 @@ pub fn main() -> i64 {
 
 /// Growth past the arena's first buffer, read back in the same run.
 ///
-/// The arena's buffer starts at 1 MiB and moves when it grows, and a compiled
+/// The arena's buffer starts at 1 Mi and moves when it grows, and a compiled
 /// region reads the address from the state at every element for exactly this
-/// reason (`docs/JIT.md` §6.1). 200 000 lanes need a 2 MiB element block, so the
+/// reason (`docs/perf/JIT.md` §6.1). 200 000 lanes need a 2 Mi element block, so the
 /// walk reads elements the arena allocated after it had already moved once — an
 /// inline read that cached the old address would read the buffer that moved.
 #[test]

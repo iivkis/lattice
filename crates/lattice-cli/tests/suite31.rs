@@ -81,20 +81,20 @@ fn the_suite_31_table_holds() {
             want: "",
             why: "`Arr[T, n]` type/const arguments and `a[i]` index argument",
         },
-        // §3.1 (c) — macro invocations.
+        // §3.1 (c) — surface invocations (one `surface` mechanism, §3.4).
         Row {
-            file: "c_macro_item.lat",
+            file: "c_surface_item.lat",
             args: &[],
             exit: 0,
             want: "",
             why: "an item-level invocation expands",
         },
         Row {
-            file: "c_macro_expr.lat",
+            file: "c_surface_expr.lat",
             args: &[],
-            exit: 1,
-            want: "E1003/UNEXPANDED",
-            why: "an expression-level invocation is recognised but not expanded (D-25)",
+            exit: 0,
+            want: "",
+            why: "an expression-level invocation expands (D-25)",
         },
         // §2.1 — soft keywords as ordinary names.
         Row {

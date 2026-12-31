@@ -137,10 +137,10 @@ fn par_explicit_contract_facts_survive_destination_patterns() {
     let source = r#"
 pub fn triple() -> (u64, u64, u64)
   ensures ret.0 == 20 && ret.1 == 22 && ret.2 == 0
-  eff() cost(time <= 2, work <= 2, mem = 0)
+  eff() cost(time <= 4, work <= 4, mem = 0)
 { (20, 22, 0) }
 pub fn main() -> u64
-  eff() cost(time <= 8, work <= 8, mem = 0)
+  eff() cost(time <= 2Ki, work <= 2Ki, mem = 0)
 {
   let (x, y, z) = triple();
   let (a, b) = par { let a = x + y; || let b = z; };
@@ -918,4 +918,102 @@ pub fn main() -> u64 { 42 }
     let executed = Command::new(&binary).output().expect("run C export caller");
     assert_eq!(executed.status.code(), Some(0), "{executed:?}");
     assert_eq!(String::from_utf8_lossy(&executed.stdout).trim(), "20 21 22");
+}
+
+const MULTI_PAR: &str = "pub fn main() -> u64\n  eff() cost(time <= 100, work <= 100, mem = 0) {\n    let (a, b) = par { let a = 20; || let b = 22; };\n    let (c, d, e) = par { let c = 1; || let d = 2; || let e = 3; };\n    let (f, g) = par { let f = 10; || let g = 32; };\n    a + b + c + d + e + f + g\n  }\n";
+
+/// A `clang` wrapper adding one sanitizer flag to every invocation, the way
+/// `LAT_CLANG` lets a caller choose the C driver (§11.2).
+fn sanitizer_clang(dir: &Path, flag: &str) -> PathBuf {
+    let wrapper = dir.join(format!("clang-{}", flag.trim_start_matches('-')));
+    std::fs::write(&wrapper, format!("#!/bin/sh\nexec clang {flag} \"$@\"\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    wrapper
+}
+
+/// Is `flag` a working sanitizer on this host? The probe is a deliberately
+/// racy (TSan) or leaky (ASan) C program: a flag that links but does not
+/// instrument — or cannot link its runtime at all (zig cc cannot link ASan:
+/// `__asan_init` stays undefined) — must not be mistaken for a clean run.
+/// Returns the wrapper when the probe actually fires.
+fn active_sanitizer(dir: &Path, flag: &str, needle: &str, source: &str) -> Option<PathBuf> {
+    let wrapper = sanitizer_clang(dir, flag);
+    let src = dir.join("probe.c");
+    std::fs::write(&src, source).unwrap();
+    let bin = dir.join("probe-bin");
+    let built = Command::new(&wrapper)
+        .args([
+            "-pthread",
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .ok()?;
+    if !built.status.success() {
+        return None;
+    }
+    let ran = Command::new(bin).output().ok()?;
+    both(&ran).contains(needle).then_some(wrapper)
+}
+
+const RACY_C: &str = r#"
+#include <pthread.h>
+static int x;
+static void* f(void* p) { for (int i = 0; i < 100000; i++) x++; return 0; }
+int main() { pthread_t a, b; pthread_create(&a, 0, f, 0); pthread_create(&b, 0, f, 0);
+  pthread_join(a, 0); pthread_join(b, 0); return x > 0 ? 0 : 1; }
+"#;
+
+const LEAKY_C: &str = r#"
+#include <stdlib.h>
+int main() { void* p = malloc(64); (void)p; return 0; }
+"#;
+
+#[test]
+fn native_par_runs_clean_under_the_sanitizers() {
+    // Suites 23–24 evidence, measured part (D-02): the native leg of a
+    // multi-lane valued `par` program, built with each sanitizer this host's
+    // clang can really link and run, keeps its result and reports nothing.
+    // Honest boundary: lanes are sequential in emitted code today (no
+    // threads are spawned), so this proves the emitted code and harness
+    // clean, not an 8-thread stress — that claim stays open in D-02/D-54.
+    let path = scratch("sanitized-par", MULTI_PAR);
+    let dir = path.parent().unwrap().to_path_buf();
+    for (flag, needle, source) in [
+        ("-fsanitize=thread", "ThreadSanitizer", RACY_C),
+        ("-fsanitize=address", "AddressSanitizer", LEAKY_C),
+    ] {
+        let Some(clang) = active_sanitizer(&dir, flag, needle, source) else {
+            eprintln!("{flag}: sanitizer not active on this host; skipping its run");
+            continue;
+        };
+        let exe = dir.join(format!("prog-{}", flag.trim_start_matches("-fsanitize=")));
+        let build = Command::new(BIN)
+            .env("LAT_CLANG", &clang)
+            .args([
+                "build",
+                path.to_str().unwrap(),
+                "--target",
+                "llvm",
+                "-o",
+                exe.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run lat");
+        assert_eq!(build.status.code(), Some(0), "{flag}: {}", both(&build));
+        let ran = Command::new(&exe)
+            .output()
+            .expect("run sanitized native program");
+        assert_eq!(ran.status.code(), Some(90), "{flag}: {}", both(&ran));
+        assert!(
+            !both(&ran).contains(needle),
+            "{flag} reported on clean code: {}",
+            both(&ran)
+        );
+    }
 }

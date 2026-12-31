@@ -30,6 +30,43 @@ pub fn parse_program(file: usize, src: &str) -> ParseOutput {
     parse_with(file, src, None)
 }
 
+/// Parse the *declarations* of a program: every function body is skipped at the
+/// token level, so a caller that only needs the module's `struct`/`enum` items
+/// does not pay for the statements inside them.
+///
+/// This exists because one caller is on the hot path of every `lat` invocation.
+/// The checker registers the standard library's nominal types on every run
+/// (`lattice-expand::types::register_standard_types`), and the six files that
+/// declare them are mostly code: parsing them whole cost 16 ms of the 28 ms a
+/// `lat check` takes, and the suite spawns `lat` thousands of times (measured
+/// 2026-12-31). Skipping bodies is exact for that caller — a `struct` or `enum`
+/// is an item of a module, never of a block — and the returned `FnDecl`s carry
+/// the same signatures, with empty bodies. Nothing else may use this: a caller
+/// that wants bodies wants `parse_program`.
+pub fn parse_program_declarations(file: usize, src: &str) -> ParseOutput {
+    parse_declarations(file, src)
+}
+
+fn parse_declarations(_file: usize, src: &str) -> ParseOutput {
+    let (toks, mut diagnostics) = lex(src);
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        diags: Vec::new(),
+        in_contract: false,
+        no_struct_lit: false,
+        depth: 0,
+        fold_depth: 0,
+        declarations_only: true,
+    };
+    let program = p.parse_program();
+    diagnostics.extend(p.diags);
+    ParseOutput {
+        program,
+        diagnostics,
+    }
+}
+
 /// Parse compiler-generated source (SPEC §12.2 derived impls). Every token
 /// span is collapsed to `at`, so generated nodes point at the attribute that
 /// requested them instead of at unrelated offsets of the generated text.
@@ -51,6 +88,8 @@ fn parse_with(file: usize, src: &str, collapse: Option<Span>) -> ParseOutput {
         in_contract: false,
         no_struct_lit: false,
         depth: 0,
+        fold_depth: 0,
+        declarations_only: false,
     };
     let program = p.parse_program();
     diagnostics.extend(p.diags);
@@ -70,6 +109,12 @@ struct Parser {
     in_contract: bool,
     no_struct_lit: bool,
     depth: usize,
+    /// Nonzero inside a `fold` body: `next`/`done` are contextual terminators
+    /// there (§2.2, §3.4) and ordinary identifiers everywhere else.
+    fold_depth: usize,
+    /// Skip every block instead of parsing it (`parse_program_declarations`):
+    /// the caller asked for the module's declarations, not for its code.
+    declarations_only: bool,
 }
 
 /// Validate that a captured token-tree sequence is exactly one expression.
@@ -137,6 +182,8 @@ fn parse_captured(
         in_contract,
         no_struct_lit,
         depth: 0,
+        fold_depth: 0,
+        declarations_only: false,
     };
     let expr = if in_contract {
         parser.parse_expr_contract()
@@ -173,8 +220,9 @@ impl Parser {
     fn at_soft(&self, s: &str) -> bool {
         self.cur().is_soft(s)
     }
-    /// Identifier-or-keyword spelling (statement words such as `return`, `next`,
-    /// `done` are hard keywords; `let`, `assert`, `send_tag` are soft).
+    /// Identifier-or-keyword spelling (statement words such as `return` are
+    /// hard keywords; `let`, `assert`, `next`, `done`, `send_tag` are soft
+    /// and recognised contextually).
     fn word(&self) -> Option<&str> {
         match &self.cur().kind {
             TokenKind::Ident(s) => Some(s.as_str()),
@@ -242,6 +290,25 @@ impl Parser {
         self.diags
             .push(Diagnostic::new(ErrorCode::Parse, span, msg));
     }
+
+    /// `async`/`await` were removed from the surface (no-legacy, D-104):
+    /// suspension is an effect in the strands model, called directly and
+    /// spawned in a `task::scope` nursery (`docs/design/ASYNC.md`). Like a
+    /// retired flag (D-84), the removal explains itself and names the
+    /// replacement instead of failing with a bare parse error.
+    fn removed_async(&mut self, span: Span) {
+        self.diags.push(
+            Diagnostic::new(
+                ErrorCode::Parse,
+                span,
+                "`async`/`await` were removed (no-legacy, D-104): suspension is \
+                 an effect in the strands model -- call the suspending function \
+                 directly and spawn it in a `task::scope` nursery \
+                 (docs/design/ASYNC.md)",
+            )
+            .with_subcode("ASYNC_REMOVED"),
+        );
+    }
     fn expect(&mut self, p: Punct) -> bool {
         if self.eat(p) {
             true
@@ -278,7 +345,7 @@ impl Parser {
         }
     }
     /// `IDENT "!" BalancedDelimiter` lookahead (decision point (c)).
-    fn at_macro_invocation(&self) -> bool {
+    fn at_surface_invocation(&self) -> bool {
         matches!(&self.cur().kind, TokenKind::Ident(_))
             && self.nth(1).is_punct(Punct::Bang)
             && matches!(
@@ -367,7 +434,21 @@ impl Parser {
                         break;
                     }
                 };
-                if !ATTRIBUTES.contains(&name.name.as_str())
+                if name.name == "example" {
+                    // D-131 Ф3: the example attribute is gone from the language.
+                    // Refused with the destination, not as an unknown word, so the
+                    // author knows where the program goes.
+                    self.diags.push(
+                        Diagnostic::new(
+                            ErrorCode::Parse,
+                            name.span,
+                            "`#[example(...)]` is not a language attribute (D-131): write the \
+                             program as `examples/<item path>.lat` with a `//! example:` header"
+                                .to_string(),
+                        )
+                        .with_subcode("UNKNOWN_ATTRIBUTE"),
+                    );
+                } else if !ATTRIBUTES.contains(&name.name.as_str())
                     && !DERIVE_FAMILY.contains(&name.name.as_str())
                 {
                     self.diags.push(
@@ -519,7 +600,7 @@ impl Parser {
         }
         let needs_str = matches!(
             name.name.as_str(),
-            "repr" | "export" | "header_sentinel" | "null_ptr" | "example"
+            "repr" | "export" | "header_sentinel" | "null_ptr"
         );
         if needs_str {
             let ok = args.iter().any(|a| {
@@ -669,32 +750,27 @@ impl Parser {
             TokenKind::Kw("enum") => ItemKind::Enum(self.parse_enum()?),
             TokenKind::Kw("trait") => ItemKind::Trait(self.parse_trait()?),
             TokenKind::Kw("impl") => ItemKind::Impl(self.parse_impl()?),
-            TokenKind::Kw("fn") => ItemKind::Fn(self.parse_fn(false, false)?),
-            TokenKind::Kw("async") => ItemKind::Fn(self.parse_fn(true, false)?),
-            TokenKind::Kw("unsafe") => ItemKind::Fn(self.parse_fn(false, true)?),
+            TokenKind::Kw("fn") => ItemKind::Fn(self.parse_fn(false)?),
+            TokenKind::Kw("async") => ItemKind::Fn(self.parse_fn(false)?),
+            TokenKind::Kw("unsafe") => ItemKind::Fn(self.parse_fn(true)?),
             TokenKind::Kw("stream") => ItemKind::Fn(self.parse_stream()?),
             TokenKind::Kw("chor") => ItemKind::Fn(self.parse_chor()?),
             TokenKind::Kw("lemma") => ItemKind::Lemma(self.parse_lemma()?),
             TokenKind::Kw("extern") => ItemKind::Extern(self.parse_extern()?),
-            TokenKind::Kw("syntax") => {
-                let d = self.parse_syntax()?;
+            TokenKind::Kw("surface") => {
+                let d = self.parse_surface()?;
                 self.shadow_check(&d.name);
-                ItemKind::Syntax(d)
-            }
-            TokenKind::Kw("macro") => {
-                let d = self.parse_macro()?;
-                self.shadow_check(&d.name);
-                ItemKind::Macro(d)
+                ItemKind::Surface(d)
             }
             TokenKind::Ident(s) if s == "opaque" => ItemKind::Opaque(self.parse_opaque()?),
-            TokenKind::Ident(_) if self.at_macro_invocation() => {
+            TokenKind::Ident(_) if self.at_surface_invocation() => {
                 let name = self.ident()?;
                 self.expect(Punct::Bang);
                 let (delim, tokens) = self.parse_token_tree_delimited()?;
                 // An item-level invocation may be terminated by `;`.
                 self.eat(Punct::Semi);
                 let span = start.join(self.cur().span);
-                ItemKind::MacroInvoke {
+                ItemKind::SurfaceInvoke {
                     name,
                     delim,
                     tokens,
@@ -791,49 +867,51 @@ impl Parser {
         }
     }
 
-    fn parse_bounds(&mut self) -> Vec<Bound> {
-        let mut bounds = Vec::new();
-        loop {
-            if self.at_kw("Fn") || self.at_soft("Fn") {
-                let sp = self.cur().span;
-                self.bump();
-                let mut args = Vec::new();
-                let mut ret = None;
-                if self.eat(Punct::LParen) {
-                    if !self.at(Punct::RParen) {
-                        loop {
-                            args.push(self.parse_type());
-                            if !self.eat(Punct::Comma) {
-                                break;
-                            }
+    /// One bound of a `+` list: an `Fn(...)` sugar form or a trait path
+    /// with its type arguments. `None` at anything else.
+    fn parse_one_bound(&mut self) -> Option<Bound> {
+        if self.at_kw("Fn") || self.at_soft("Fn") {
+            let sp = self.cur().span;
+            self.bump();
+            let mut args = Vec::new();
+            let mut ret = None;
+            if self.eat(Punct::LParen) {
+                if !self.at(Punct::RParen) {
+                    loop {
+                        args.push(self.parse_type());
+                        if !self.eat(Punct::Comma) {
+                            break;
                         }
                     }
-                    self.expect(Punct::RParen);
                 }
-                if self.eat(Punct::Arrow) {
-                    ret = Some(Box::new(self.parse_type()));
-                }
-                bounds.push(Bound {
-                    path: Path::new(vec![Ident::new("Fn", sp)], sp),
-                    args: vec![],
-                    fn_sugar: Some((args, ret)),
-                });
-            } else {
-                let path = match self.parse_path() {
-                    Some(p) => p,
-                    None => break,
-                };
-                let args = if self.at(Punct::LBracket) {
-                    self.parse_type_args()
-                } else {
-                    vec![]
-                };
-                bounds.push(Bound {
-                    path,
-                    args,
-                    fn_sugar: None,
-                });
+                self.expect(Punct::RParen);
             }
+            if self.eat(Punct::Arrow) {
+                ret = Some(Box::new(self.parse_type()));
+            }
+            return Some(Bound {
+                path: Path::new(vec![Ident::new("Fn", sp)], sp),
+                args: vec![],
+                fn_sugar: Some((args, ret)),
+            });
+        }
+        let path = self.parse_path()?;
+        let args = if self.at(Punct::LBracket) {
+            self.parse_type_args()
+        } else {
+            vec![]
+        };
+        Some(Bound {
+            path,
+            args,
+            fn_sugar: None,
+        })
+    }
+
+    fn parse_bounds(&mut self) -> Vec<Bound> {
+        let mut bounds = Vec::new();
+        while let Some(bound) = self.parse_one_bound() {
+            bounds.push(bound);
             if !self.eat(Punct::Plus) {
                 break;
             }
@@ -981,47 +1059,28 @@ impl Parser {
                 self.bump();
                 Type::new(TypeKind::Never, start)
             }
-            TokenKind::Kw("str") => {
+            // `some T` / `any T` (`docs/design/TYPES.md` §A): the
+            // `impl`/`exists` type forms this position used to parse
+            // had no semantics in any build (D-118) and are gone —
+            // no-legacy keeps one spelling per idea.
+            TokenKind::Ident(ref s) if s == "some" || s == "any" => {
+                let any = s == "any";
+                let word = if any { "any" } else { "some" };
                 self.bump();
-                let path = Path::new(vec![Ident::new("str", start)], start);
-                Type::new(
-                    TypeKind::Borrow {
-                        lifetime: Some("static".to_string()),
-                        mutable: false,
-                        inner: Box::new(Type::new(TypeKind::Path { path, args: vec![] }, start)),
-                    },
-                    start,
-                )
-            }
-            TokenKind::Kw("char") | TokenKind::Kw("bool") => {
-                let name = if self.at_kw("char") { "char" } else { "bool" };
-                self.bump();
-                let path = Path::new(vec![Ident::new(name, start)], start);
-                Type::new(TypeKind::Path { path, args: vec![] }, start)
-            }
-            TokenKind::Kw("impl") => {
-                self.bump();
-                let bounds = self.parse_bounds();
-                Type::new(TypeKind::Impl(bounds), start)
-            }
-            TokenKind::Ident(ref s) if s == "exists" => {
-                self.bump();
-                let name = match self.ident() {
-                    Some(n) => n,
-                    None => Ident::new("_", start),
-                };
-                self.expect(Punct::Colon);
-                let ty = self.parse_type();
-                self.expect(Punct::FatArrow);
-                let body = self.parse_type();
-                Type::new(
-                    TypeKind::Exists {
-                        name,
-                        ty: Box::new(ty),
-                        body: Box::new(body),
-                    },
-                    start,
-                )
+                match self.parse_one_bound() {
+                    Some(bound) => Type::new(
+                        if any {
+                            TypeKind::Any(bound)
+                        } else {
+                            TypeKind::Some(bound)
+                        },
+                        start,
+                    ),
+                    None => {
+                        self.error(start, format!("expected a trait bound after `{word}`"));
+                        Type::new(TypeKind::Unit, start)
+                    }
+                }
             }
             TokenKind::Ident(_) => {
                 let path = match self.parse_path() {
@@ -1245,8 +1304,12 @@ impl Parser {
     fn at_stmt_start(&self) -> bool {
         match self.word() {
             Some(w) => match w {
-                "let" | "assert" | "return" | "break" | "continue" | "next" | "done" | "yield"
-                | "stop" | "send_tag" => true,
+                "let" | "assert" | "return" | "break" | "continue" | "yield" | "stop"
+                | "send_tag" => true,
+                // §2.2: `next`/`done` are soft words — fold terminators only
+                // inside a `fold` body, ordinary identifiers elsewhere
+                // (`it.next()`, `let done = …`).
+                "next" | "done" => self.fold_depth > 0 || self.place_assign_ahead(),
                 _ => self.place_assign_ahead(),
             },
             None => false,
@@ -1311,6 +1374,22 @@ impl Parser {
 
     fn parse_block(&mut self) -> Block {
         let start = self.cur().span;
+        if self.declarations_only {
+            // Consume `{ … }` as a token run and answer an empty block. Depth is
+            // counted on the tokens themselves, so a brace inside a string or a
+            // comment cannot confuse it (the lexer has already folded both).
+            self.expect(Punct::LBrace);
+            let mut depth = 1usize;
+            while depth > 0 && !self.at_eof() {
+                if self.at(Punct::LBrace) {
+                    depth += 1;
+                } else if self.at(Punct::RBrace) {
+                    depth -= 1;
+                }
+                self.bump();
+            }
+            return Block::empty(start);
+        }
         self.expect(Punct::LBrace);
         self.depth += 1;
         if self.depth > MAX_DEPTH {
@@ -1446,7 +1525,7 @@ impl Parser {
                     span: start.join(self.cur().span),
                 })
             }
-            Some("next") => {
+            Some("next") if self.fold_depth > 0 => {
                 self.bump();
                 let mut assigns = Vec::new();
                 loop {
@@ -1464,7 +1543,7 @@ impl Parser {
                     span: start.join(self.cur().span),
                 })
             }
-            Some("done") => {
+            Some("done") if self.fold_depth > 0 => {
                 self.bump();
                 let value = self.parse_expr();
                 self.expect(Punct::Semi);
@@ -2133,9 +2212,9 @@ impl Parser {
             if self.at(Punct::Dot) {
                 self.bump();
                 if self.at_kw("await") {
+                    let sp = self.cur().span;
                     self.bump();
-                    let span = e.span.join(self.cur().span);
-                    e = Expr::new(ExprKind::Await(Box::new(e)), span);
+                    self.removed_async(sp);
                     continue;
                 }
                 if let TokenKind::Int { value, .. } = self.cur().kind.clone() {
@@ -2398,18 +2477,20 @@ impl Parser {
                 let span = b.span;
                 Expr::new(ExprKind::Block(b), span)
             }
-            TokenKind::P(Punct::Pipe) => self.parse_closure(false, false),
+            TokenKind::P(Punct::Pipe) => self.parse_closure(false),
             TokenKind::Kw("move") => {
                 self.bump();
-                self.parse_closure(false, true)
+                self.parse_closure(true)
             }
             TokenKind::Kw("async") => {
+                let sp = self.cur().span;
                 self.bump();
+                self.removed_async(sp);
                 if self.at_kw("move") {
                     self.bump();
-                    return self.parse_closure(true, true);
+                    return self.parse_closure(true);
                 }
-                self.parse_closure(true, false)
+                self.parse_closure(false)
             }
             TokenKind::Kw("unsafe") => {
                 self.bump();
@@ -2469,7 +2550,7 @@ impl Parser {
                 self.parse_path_expr()
             }
             TokenKind::Ident(_) => {
-                if self.at_macro_invocation() {
+                if self.at_surface_invocation() {
                     let name = self.ident().unwrap();
                     self.expect(Punct::Bang);
                     if let Some((delim, tokens)) = self.parse_token_tree_delimited() {
@@ -2485,7 +2566,7 @@ impl Parser {
                             self.diags.extend(d);
                         }
                         return Expr::new(
-                            ExprKind::MacroCall {
+                            ExprKind::SurfaceCall {
                                 name,
                                 delim,
                                 tokens,
@@ -2534,9 +2615,26 @@ impl Parser {
         let mut args = Vec::new();
         if self.at(Punct::LBracket) {
             let save = self.pos;
+            // A module-qualified path followed by `(...)` reads its brackets
+            // as generic arguments (`chan::bounded[u64, 16](...)`, D-104
+            // phase 2): indexing a module path and immediately calling the
+            // element is not a shape the language has, so the generic
+            // reading wins there. A single-segment path keeps the index
+            // reading (`handlers[i](x)`), and a trailing `(` after a
+            // capitalised last segment (a module constant) also stays an
+            // index. Struct literals and `::` continuations keep their
+            // existing readings on every path.
+            let generic_call = path.segments.len() >= 2
+                && path
+                    .segments
+                    .last()
+                    .is_some_and(|seg| seg.name.starts_with(|c: char| c.is_lowercase()));
             let attempt = self.eval_silent(|p| {
                 let a = p.parse_type_args();
-                if (!p.no_struct_lit && p.at(Punct::LBrace)) || p.at(Punct::ColonColon) {
+                if (!p.no_struct_lit && p.at(Punct::LBrace))
+                    || p.at(Punct::ColonColon)
+                    || (generic_call && p.at(Punct::LParen))
+                {
                     Some(a)
                 } else {
                     None
@@ -2588,7 +2686,7 @@ impl Parser {
         Expr::new(ExprKind::Path { path, args }, span)
     }
 
-    fn parse_closure(&mut self, is_async: bool, is_move: bool) -> Expr {
+    fn parse_closure(&mut self, is_move: bool) -> Expr {
         let start = self.cur().span;
         self.expect(Punct::Pipe);
         let mut params = Vec::new();
@@ -2619,7 +2717,6 @@ impl Parser {
         };
         Expr::new(
             ExprKind::Closure {
-                is_async,
                 is_move,
                 params,
                 ret,
@@ -2763,6 +2860,19 @@ impl Parser {
         }
     }
 
+    /// Whether `e` can head an iterate `for x in e` (§3.3): a variable, or a
+    /// field/index chain over one. The desugared index re-reads the
+    /// collection each iteration (`len` is read once, at entry — the range
+    /// head lowers its bounds once), so a computed head would re-evaluate;
+    /// those are rejected where the fix is a `let`.
+    fn collectable(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Path { .. } => true,
+            ExprKind::Field { recv, .. } | ExprKind::Index { recv, .. } => Self::collectable(recv),
+            _ => false,
+        }
+    }
+
     fn parse_for(&mut self) -> Expr {
         let start = self.cur().span;
         self.bump();
@@ -2772,15 +2882,112 @@ impl Parser {
         } else {
             self.expect_kw("in");
         }
-        let lo = self.parse_expr();
-        self.expect(Punct::DotDot);
-        // The range end is a block-head position like `if`/`while`'s condition:
-        // the body's `{` starts the body, not a struct literal, so
-        // `for i in 0..n { … }` must parse as a `for` and not as `n { … }`.
+        // The head is a block-head position (§3.1 decision point (d)): after
+        // `for IDENT in <Expr>` a following `..` selects the range form and
+        // anything else the iterate form. The head is parsed with struct
+        // literals suppressed so the body's `{` opens the body, not a
+        // literal (`for x in coll { … }`); the flag is shallow — call
+        // arguments inside the head still admit literals.
         let saved = self.no_struct_lit;
         self.no_struct_lit = true;
-        let hi = self.parse_expr();
+        let head = self.parse_expr();
         self.no_struct_lit = saved;
+        if self.eat(Punct::DotDot) {
+            // The range end is a block-head position like `if`/`while`'s
+            // condition: the body's `{` starts the body, not a struct
+            // literal, so `for i in 0..n { … }` must parse as a `for` and
+            // not as `n { … }`.
+            let saved = self.no_struct_lit;
+            self.no_struct_lit = true;
+            let hi = self.parse_expr();
+            self.no_struct_lit = saved;
+            let state = if self.at_soft("with") && self.nth(1).is_punct(Punct::LParen) {
+                self.bump();
+                self.parse_state_inits()
+            } else {
+                vec![]
+            };
+            let inv = self.parse_inv();
+            let body = self.parse_block();
+            return Expr::new(
+                ExprKind::For {
+                    var,
+                    lo: Box::new(head),
+                    hi: Box::new(hi),
+                    state,
+                    inv,
+                    body,
+                },
+                start.join(self.cur().span),
+            );
+        }
+        // Iterate form `for x in <coll>` (§3.3). It desugars to the range
+        // fold `for __iter in 0..coll.len() { let x = coll[__iter]; … }`, so
+        // the canonical invariant `i ≤ len`, the measure, the index
+        // obligations and the `break`/`continue` rules are exactly the range
+        // loop's — §3.3's stated lowering, with `len` evaluated once at
+        // entry because the range head lowers its bounds once. The item
+        // binding is whatever an index expression binds: a copy for `Copy`
+        // elements, an owned value for `own` elements (the body consumes or
+        // frees it), a borrow for borrowing elements. A leading `&`/`&mut`
+        // is dropped: indexing already reads through a borrow and never
+        // consumes the collection, which is §3.3's "an `own` container is
+        // implicitly borrowed".
+        let mut coll = head;
+        while let ExprKind::Unary {
+            op: UnOp::Deref | UnOp::MutRef,
+            expr,
+        } = coll.kind
+        {
+            coll = *expr;
+        }
+        if !Self::collectable(&coll) {
+            self.error(
+                coll.span,
+                "the iterate form needs a place — a variable or a field/index \
+                 chain — not a computed collection; bind the collection with \
+                 `let` first (`let c = …; for x in c { … }`)",
+            );
+        }
+        let idx = Ident::new(format!("__iter{}", start.start), var.span);
+        let lo = Expr::new(
+            ExprKind::Lit(Lit::Int {
+                value: 0,
+                suffix: None,
+            }),
+            var.span,
+        );
+        let hi = Expr::new(
+            ExprKind::MethodCall {
+                recv: Box::new(coll.clone()),
+                name: Ident::new("len", coll.span),
+                args: vec![],
+                call_args: vec![],
+            },
+            coll.span,
+        );
+        let elem = Stmt::Let {
+            pattern: Pattern::Bind(var.clone()),
+            ty: None,
+            value: Expr::new(
+                ExprKind::Index {
+                    recv: Box::new(coll),
+                    index: Box::new(Expr::new(
+                        ExprKind::Path {
+                            path: Path::single(idx.clone()),
+                            args: vec![],
+                        },
+                        var.span,
+                    )),
+                    range_end: None,
+                    ty_arg: None,
+                },
+                var.span,
+            ),
+            by: None,
+            mutable: false,
+            span: var.span,
+        };
         let state = if self.at_soft("with") && self.nth(1).is_punct(Punct::LParen) {
             self.bump();
             self.parse_state_inits()
@@ -2788,10 +2995,14 @@ impl Parser {
             vec![]
         };
         let inv = self.parse_inv();
-        let body = self.parse_block();
+        let mut body = self.parse_block();
+        let mut stmts = Vec::with_capacity(body.stmts.len() + 1);
+        stmts.push(elem);
+        stmts.extend(body.stmts);
+        body.stmts = stmts;
         Expr::new(
             ExprKind::For {
-                var,
+                var: idx,
                 lo: Box::new(lo),
                 hi: Box::new(hi),
                 state,
@@ -2859,7 +3070,9 @@ impl Parser {
         } else {
             None
         };
+        self.fold_depth += 1;
         let body = self.parse_block();
+        self.fold_depth -= 1;
         Expr::new(
             ExprKind::Fold {
                 state,
@@ -2912,7 +3125,7 @@ impl Parser {
     }
 
     // ---------------------------------------------------------------- token trees
-    /// `E1004/SHADOW_BUILTIN`: a user `macro`/`syntax` may not take the name of
+    /// `E1004/SHADOW_BUILTIN`: a user `macro` may not take the name of
     /// a builtin formatting form (§3.4).
     fn shadow_check(&mut self, name: &Ident) {
         if builtin_fmt::is_builtin(&name.name) {
@@ -3298,6 +3511,7 @@ impl Parser {
                     "time" => CostDim::Time,
                     "work" => CostDim::Work,
                     "mem" => CostDim::Mem,
+                    "span" => CostDim::Span,
                     "model" => CostDim::Model,
                     other => {
                         self.error(self.cur().span, format!("unknown cost dimension `{other}`"));
@@ -3317,6 +3531,19 @@ impl Parser {
                 CostOp::Le
             };
             let expr = self.parse_expr();
+            // COST-AUTO §4: `auto` is a request to synthesise the bound, so it
+            // is only meaningful under `<=`. `= auto` would pin the cost to an
+            // exact value nobody wrote, which is exactly the claim the
+            // synthesiser must refuse — say so here, at the token, instead of
+            // letting `auto` read as an ordinary identifier below.
+            if let ExprKind::Path { path, .. } = &expr.kind {
+                if path.segments.len() == 1 && path.segments[0].name == "auto" && op == CostOp::Eq {
+                    self.error(
+                        expr.span,
+                        "`= auto` is not a bound: `auto` asks the checker to                          synthesise the bound, and a synthesised bound is an                          upper estimate, never an exact value. Write `<= auto`",
+                    );
+                }
+            }
             bounds.push(CostBound { dim, op, expr });
             if !self.eat(Punct::Comma) {
                 break;
@@ -3368,14 +3595,14 @@ impl Parser {
                         break;
                     };
                     self.expect(Punct::Eq);
-                    let Some(provider) = self.parse_path() else {
-                        self.skip_to_sync();
-                        break;
-                    };
+                    // Block 8: the clause carries a construction expression
+                    // (`provides(fs = mem(...))`), evaluated in the root's
+                    // scope at entry — not a bare type path.
+                    let value = self.parse_expr();
                     c.provides.push(Provide {
-                        span: start.join(provider.span),
+                        span: start.join(value.span),
                         kind,
-                        provider,
+                        value,
                     });
                     if !self.eat(Punct::Comma) {
                         break;
@@ -3513,14 +3740,14 @@ impl Parser {
         NamedType { name, ty, node }
     }
 
-    fn parse_fn(&mut self, is_async: bool, is_unsafe: bool) -> Option<FnDecl> {
+    fn parse_fn(&mut self, is_unsafe: bool) -> Option<FnDecl> {
         let start = self.cur().span;
-        let mut is_async = is_async;
         let mut is_unsafe = is_unsafe;
         loop {
             if self.at_kw("async") {
-                is_async = true;
+                let sp = self.cur().span;
                 self.bump();
+                self.removed_async(sp);
             } else if self.at_kw("unsafe") {
                 is_unsafe = true;
                 self.bump();
@@ -3553,7 +3780,6 @@ impl Parser {
             ret,
             clauses,
             body,
-            is_async,
             is_unsafe,
             is_stream: false,
             state: vec![],
@@ -3610,7 +3836,6 @@ impl Parser {
             ret,
             clauses,
             body,
-            is_async: false,
             is_unsafe: false,
             is_stream: true,
             derived: false,
@@ -3658,7 +3883,6 @@ impl Parser {
             ret,
             clauses,
             body,
-            is_async: false,
             is_unsafe: false,
             is_stream: false,
             state: vec![],
@@ -3763,12 +3987,12 @@ impl Parser {
                 continue;
             }
             if self.at_kw("fn") || self.at_kw("async") || self.at_kw("unsafe") {
-                let mut is_async = false;
                 let mut is_unsafe = false;
                 loop {
                     if self.at_kw("async") {
-                        is_async = true;
+                        let sp = self.cur().span;
                         self.bump();
+                        self.removed_async(sp);
                     } else if self.at_kw("unsafe") {
                         is_unsafe = true;
                         self.bump();
@@ -3791,7 +4015,7 @@ impl Parser {
                     self.expect(Punct::Semi);
                     None
                 };
-                let _ = (is_async, is_unsafe);
+                let _ = is_unsafe;
                 items.push(TraitItem::Fn(FnSig {
                     name: fname,
                     generics: fgenerics,
@@ -3873,7 +4097,7 @@ impl Parser {
                 continue;
             }
             if self.at_kw("fn") || self.at_kw("async") || self.at_kw("unsafe") {
-                if let Some(f) = self.parse_fn(false, false) {
+                if let Some(f) = self.parse_fn(false) {
                     items.push(ImplItem::Fn(f));
                 }
                 continue;
@@ -3951,43 +4175,61 @@ impl Parser {
         })
     }
 
-    fn parse_syntax(&mut self) -> Option<SyntaxDecl> {
+    /// One grammar production inside a `surface` block: `name ::= seq (| seq (=> template)?)* ;`
+    /// The caller has already confirmed `IDENT` followed by `::=`; the head
+    /// ident is consumed here.
+    fn parse_production(&mut self) -> Option<SyntaxRule> {
         let start = self.cur().span;
-        self.bump();
         let name = self.ident()?;
-        self.expect(Punct::LBrace);
-        let mut rules = Vec::new();
-        while !self.at(Punct::RBrace) && !self.at_eof() {
-            let rname = match self.ident() {
-                Some(n) => n,
-                None => break,
-            };
-            self.expect(Punct::ColonColon);
-            self.expect(Punct::Eq);
-            let mut alts = Vec::new();
-            loop {
-                let mut seq = Vec::new();
-                while !self.at(Punct::Semi) && !self.at(Punct::Pipe) && !self.at_eof() {
-                    seq.push(self.parse_syntax_atom());
-                }
-                alts.push(seq);
-                if !self.eat(Punct::Pipe) {
-                    break;
-                }
+        self.expect(Punct::ColonColon);
+        self.expect(Punct::Eq);
+        let mut alts = Vec::new();
+        loop {
+            let mut atoms = Vec::new();
+            while !self.at(Punct::Semi)
+                && !self.at(Punct::Pipe)
+                && !self.at(Punct::FatArrow)
+                && !self.at_eof()
+            {
+                atoms.push(self.parse_syntax_atom());
             }
-            self.expect(Punct::Semi);
-            rules.push(SyntaxRule { name: rname, alts });
+            let template = if self.eat(Punct::FatArrow) {
+                // A production template ends at the alternative separator
+                // or the production terminator, whichever comes first.
+                Some(self.capture_balanced_tokens_until(true))
+            } else {
+                None
+            };
+            alts.push(SyntaxAlt { atoms, template });
+            if !self.eat(Punct::Pipe) {
+                break;
+            }
         }
-        self.expect(Punct::RBrace);
-        Some(SyntaxDecl {
+        self.expect(Punct::Semi);
+        Some(SyntaxRule {
             name,
-            rules,
+            alts,
             span: start.join(self.cur().span),
         })
     }
 
     fn parse_syntax_atom(&mut self) -> SyntaxAtom {
         match self.cur().kind.clone() {
+            TokenKind::P(Punct::Dollar) => {
+                self.bump();
+                let name = match self.ident() {
+                    Some(n) => n,
+                    None => {
+                        return SyntaxAtom::Str(String::new());
+                    }
+                };
+                self.expect(Punct::Colon);
+                let atom = self.parse_syntax_atom();
+                SyntaxAtom::Named {
+                    name,
+                    atom: Box::new(atom),
+                }
+            }
             TokenKind::Str(s) => {
                 self.bump();
                 SyntaxAtom::Str(s)
@@ -4026,42 +4268,158 @@ impl Parser {
             },
             _ => {
                 let sp = self.cur().span;
-                self.error(sp, "invalid atom in syntax block");
+                self.error(sp, "invalid atom in surface production");
                 self.bump();
                 SyntaxAtom::Str(String::new())
             }
         }
     }
 
-    fn parse_macro(&mut self) -> Option<MacroDecl> {
+    fn parse_surface(&mut self) -> Option<SurfaceDecl> {
         let start = self.cur().span;
         self.bump();
         let name = self.ident()?;
         self.expect(Punct::LBrace);
-        let mut rules = Vec::new();
+        let mut context = SurfaceContext::Any;
+        let mut seen_context = false;
+        let mut bindings: Vec<SurfaceBinding> = Vec::new();
+        let mut bound_tokens: Option<usize> = None;
+        let mut pattern_rules = Vec::new();
+        let mut productions = Vec::new();
+        let is_word = |parser: &Parser, word: &str| matches!(&parser.cur().kind, TokenKind::Ident(n) if n == word);
         while !self.at(Punct::RBrace) && !self.at_eof() {
-            let lhs = self.capture_balanced_tokens();
-            self.expect(Punct::FatArrow);
-            let rhs = self.capture_balanced_tokens();
-            self.expect(Punct::Semi);
-            rules.push(MacroRule {
-                lhs,
-                rhs,
-                span: start,
-            });
+            // Contract clauses come first by lookahead so ordinary
+            // productions and pattern rules keep their shapes.
+            if is_word(self, "context")
+                && matches!(self.nth(1).kind, TokenKind::Ident(_))
+                && matches!(self.nth(2).kind, TokenKind::P(Punct::Semi))
+            {
+                let cstart = self.cur().span;
+                self.bump();
+                let ctx = self.ident()?;
+                if seen_context {
+                    self.error(cstart, "duplicate `context` clause in surface declaration");
+                }
+                seen_context = true;
+                context = match ctx.name.as_str() {
+                    "item" => SurfaceContext::Item,
+                    "expr" => SurfaceContext::Expr,
+                    other => {
+                        self.error(
+                            ctx.span,
+                            format!("surface context must be `item` or `expr`, found `{other}`"),
+                        );
+                        SurfaceContext::Any
+                    }
+                };
+                self.expect(Punct::Semi);
+                continue;
+            }
+            if is_word(self, "bind") && matches!(self.nth(1).kind, TokenKind::P(Punct::Dollar)) {
+                let bstart = self.cur().span;
+                self.bump();
+                self.expect(Punct::Dollar);
+                let bname = self.ident()?;
+                self.expect(Punct::Eq);
+                let mode_id = self.ident()?;
+                let mode = match mode_id.name.as_str() {
+                    "caller" => SurfaceBindMode::Caller,
+                    "def" => SurfaceBindMode::Def,
+                    "export" => SurfaceBindMode::Export,
+                    "fresh" => {
+                        self.error(
+                            mode_id.span,
+                            "`fresh` binders are introduced by templates, not declared on captures",
+                        );
+                        SurfaceBindMode::Caller
+                    }
+                    other => {
+                        self.error(
+                            mode_id.span,
+                            format!("unknown surface bind mode `{other}` (caller, def, export)"),
+                        );
+                        SurfaceBindMode::Caller
+                    }
+                };
+                self.expect(Punct::Semi);
+                bindings.push(SurfaceBinding {
+                    name: bname,
+                    mode,
+                    span: bstart.join(mode_id.span),
+                });
+                continue;
+            }
+            if is_word(self, "bound")
+                && matches!(&self.nth(1).kind, TokenKind::Ident(n) if n == "tokens")
+            {
+                let bstart = self.cur().span;
+                self.bump();
+                let _ = self.ident();
+                self.expect(Punct::Le);
+                let limit = match self.cur().kind.clone() {
+                    TokenKind::Int { value, .. } if value >= 0 => {
+                        self.bump();
+                        Some(value as usize)
+                    }
+                    _ => {
+                        let sp = self.cur().span;
+                        self.error(sp, "expected a non-negative integer token bound");
+                        None
+                    }
+                };
+                if bound_tokens.is_some() {
+                    self.error(bstart, "duplicate `bound` clause in surface declaration");
+                } else {
+                    bound_tokens = limit;
+                }
+                self.expect(Punct::Semi);
+                continue;
+            }
+            // A production head is `IDENT ::= …`; anything else is a token
+            // pattern rule. `::=` lexes as two tokens (`::` then `=`).
+            let is_production = matches!(self.cur().kind, TokenKind::Ident(_))
+                && matches!(self.nth(1).kind, TokenKind::P(Punct::ColonColon))
+                && matches!(self.nth(2).kind, TokenKind::P(Punct::Eq));
+            if is_production {
+                if let Some(pr) = self.parse_production() {
+                    productions.push(pr);
+                }
+            } else {
+                let lhs = self.capture_balanced_tokens();
+                self.expect(Punct::FatArrow);
+                let rhs = self.capture_balanced_tokens();
+                self.expect(Punct::Semi);
+                pattern_rules.push(SurfacePatternRule {
+                    lhs,
+                    rhs,
+                    span: start,
+                });
+            }
         }
         self.expect(Punct::RBrace);
-        Some(MacroDecl {
+        Some(SurfaceDecl {
             name,
-            rules,
+            context,
+            pattern_rules,
+            productions,
+            bindings,
+            bound_tokens,
             span: start.join(self.cur().span),
         })
     }
 
     fn capture_balanced_tokens(&mut self) -> TokenTree {
+        self.capture_balanced_tokens_until(false)
+    }
+
+    fn capture_balanced_tokens_until(&mut self, stop_at_pipe: bool) -> TokenTree {
         let start = self.cur().span;
         let mut inner = Vec::new();
-        while !self.at(Punct::FatArrow) && !self.at(Punct::Semi) && !self.at_eof() {
+        while !self.at(Punct::FatArrow)
+            && !self.at(Punct::Semi)
+            && !(stop_at_pipe && self.at(Punct::Pipe))
+            && !self.at_eof()
+        {
             if let TokenKind::P(p @ (Punct::LParen | Punct::LBracket | Punct::LBrace)) =
                 self.cur().kind.clone()
             {

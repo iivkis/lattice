@@ -4,6 +4,38 @@ use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::span::Span;
 use lattice_ast::tok::{is_reserved_keyword, Punct, Token, TokenKind};
 
+/// What followed the digits of a decimal literal: a type suffix (`u64`), or a
+/// scale suffix (`K`, `Mi`, … — `docs/design/COST-AUTO.md` §5). A scaled
+/// literal carries no type suffix: its type is the type of the plain literal
+/// with the same value, and the scale is already inside that value.
+enum LexedSuffix {
+    Type(String),
+    Scale { name: &'static str, int_mult: i128 },
+}
+
+impl LexedSuffix {
+    fn len(&self) -> usize {
+        match self {
+            LexedSuffix::Type(s) => s.len(),
+            LexedSuffix::Scale { name, .. } => name.len(),
+        }
+    }
+}
+
+/// Scale suffixes: dimensionless multipliers, longest first so `Ki` wins
+/// over `K`. `K`/`M`/`G` are powers of 1000, `Ki`/`Mi`/`Gi` powers of 1024 —
+/// on integers and floats alike. The suffix claims nothing about dimension
+/// (bytes live in `mem`'s unit, steps in `time`/`work`); the old byte forms
+/// (`KB`, `KiB`, …) are gone (D-129). Case is fixed — one canonical spelling.
+const SCALE_SUFFIXES: &[(&str, i128)] = &[
+    ("Ki", 1 << 10),
+    ("Mi", 1 << 20),
+    ("Gi", 1 << 30),
+    ("K", 1_000),
+    ("M", 1_000_000),
+    ("G", 1_000_000_000),
+];
+
 /// Lex `src` into tokens. The final token is always `Eof`.
 /// Lexical errors are collected; a maximal prefix is still tokenised so that the
 /// parser can report further structural problems.
@@ -275,14 +307,17 @@ impl<'a> Lexer<'a> {
                 self.pos = save;
             }
         }
-        let suffix = self.lex_suffix();
+        let suffix = self.lex_number_suffix();
         let raw: String = self.text
             [start..self.pos - suffix.as_ref().map(|s| s.len()).unwrap_or(0)]
             .chars()
             .filter(|c| *c != '_')
             .collect();
+        // Scaling happens here, before the downstream range checks ever see
+        // the value: `1K` *is* `1000`, typed and checked exactly like it
+        // (`docs/design/COST-AUTO.md` §5).
         if is_float {
-            let value = raw.parse::<f64>().unwrap_or_else(|_| {
+            let mut value = raw.parse::<f64>().unwrap_or_else(|_| {
                 self.err(
                     Span::new(start as u32, self.pos as u32),
                     "float literal out of range",
@@ -290,6 +325,14 @@ impl<'a> Lexer<'a> {
                 );
                 f64::INFINITY
             });
+            let mut type_suffix = None;
+            match &suffix {
+                Some(LexedSuffix::Type(s)) => type_suffix = Some(s.clone()),
+                Some(LexedSuffix::Scale { int_mult, .. }) => {
+                    value *= *int_mult as f64;
+                }
+                None => {}
+            }
             if value.is_infinite() {
                 self.err(
                     Span::new(start as u32, self.pos as u32),
@@ -300,13 +343,13 @@ impl<'a> Lexer<'a> {
             self.push(
                 TokenKind::Float {
                     value,
-                    suffix,
+                    suffix: type_suffix,
                     text: self.text[start..self.pos].to_string(),
                 },
                 start,
             );
         } else {
-            let value = raw.parse::<i128>().unwrap_or_else(|_| {
+            let mut value = raw.parse::<i128>().unwrap_or_else(|_| {
                 self.err(
                     Span::new(start as u32, self.pos as u32),
                     "integer literal out of range",
@@ -314,10 +357,31 @@ impl<'a> Lexer<'a> {
                 );
                 0
             });
+            let mut type_suffix = None;
+            match &suffix {
+                Some(LexedSuffix::Type(s)) => type_suffix = Some(s.clone()),
+                Some(LexedSuffix::Scale { name, int_mult, .. }) => {
+                    match value.checked_mul(*int_mult) {
+                        Some(v) => value = v,
+                        None => {
+                            self.err(
+                                Span::new(start as u32, self.pos as u32),
+                                format!(
+                                    "integer literal is out of range after applying \
+                                     scale suffix `{name}`"
+                                ),
+                                Some("INT_LIT_RANGE"),
+                            );
+                            value = 0;
+                        }
+                    }
+                }
+                None => {}
+            }
             self.push(
                 TokenKind::Int {
                     value,
-                    suffix,
+                    suffix: type_suffix,
                     text: self.text[start..self.pos].to_string(),
                 },
                 start,
@@ -339,6 +403,24 @@ impl<'a> Lexer<'a> {
             }
         }
         None
+    }
+
+    /// The suffix of a *decimal* literal: a scale (`1K`, `4Ki`) or a type
+    /// (`3u8`), never both — `5Ki64` is not one literal, it is `5` followed by
+    /// the identifier `Ki64`, and the parser refuses the pair. Hexadecimal
+    /// literals keep type suffixes only (`0x1KB` would be ambiguous: `B` is a
+    /// hex digit), so the hex branch calls `lex_suffix` directly.
+    fn lex_number_suffix(&mut self) -> Option<LexedSuffix> {
+        for &(name, int_mult) in SCALE_SUFFIXES {
+            if self.text[self.pos..].starts_with(name) {
+                let after = self.text[self.pos + name.len()..].chars().next();
+                if after.map(|c| !is_ident_continue(c)).unwrap_or(true) {
+                    self.pos += name.len();
+                    return Some(LexedSuffix::Scale { name, int_mult });
+                }
+            }
+        }
+        self.lex_suffix().map(LexedSuffix::Type)
     }
 
     fn lex_quote(&mut self) {
@@ -732,6 +814,83 @@ mod tests {
         assert!(matches!(&k[7], TokenKind::Float { suffix: Some(s), .. } if s == "f32"));
         // 0b101 is two tokens: `0` and ident `b101`
         assert!(matches!(k[8], TokenKind::Int { value: 0, .. }));
+    }
+
+    #[test]
+    fn scaled_numbers() {
+        // `docs/design/COST-AUTO.md` §5: the value is scaled in the lexer, so a
+        // suffixed literal and the plain literal are the same token value, and
+        // a scaled literal carries no type suffix.
+        let k = kinds("1K 2M 3G 1Ki 1Mi 1Gi 2.5M 1_000K 0K");
+        let ints: Vec<i128> = k
+            .iter()
+            .filter_map(|t| match t {
+                TokenKind::Int { value, suffix, .. } => {
+                    assert!(suffix.is_none(), "scaled literals carry no type suffix");
+                    Some(*value)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ints,
+            vec![
+                1_000,
+                2_000_000,
+                3_000_000_000,
+                1024,
+                1 << 20,
+                1 << 30,
+                1_000_000,
+                0,
+            ]
+        );
+        assert!(matches!(&k[6], TokenKind::Float { value, suffix, .. }
+            if *value == 2_500_000.0 && suffix.is_none()));
+    }
+
+    #[test]
+    fn binary_scale_suffixes_are_dimensionless() {
+        // `Ki`/`Mi`/`Gi` are multipliers, not byte units (D-129): they
+        // scale floats exactly like `K` does.
+        let (t, d) = lex("1.5Mi 8Ki");
+        assert!(d.is_empty(), "{d:?}");
+        assert!(
+            matches!(&t[0].kind, TokenKind::Float { value, .. } if *value == 1.5 * 1_048_576.0)
+        );
+        assert!(matches!(&t[1].kind, TokenKind::Int { value: 8192, .. }));
+    }
+
+    #[test]
+    fn the_old_byte_forms_are_gone() {
+        // `8KiB` is not one literal: `Ki` fails its boundary check (`B`
+        // continues the identifier), so this is `8` and `KiB` — no legacy
+        // alias for the removed byte spelling (D-129).
+        let (toks, diags) = lex("8KiB");
+        assert!(diags.is_empty(), "{diags:?}");
+        assert!(matches!(&toks[0].kind, TokenKind::Int { value: 8, .. }));
+        assert!(matches!(&toks[1].kind, TokenKind::Ident(s) if s == "KiB"));
+    }
+
+    #[test]
+    fn a_scale_suffix_does_not_combine_with_a_type_suffix() {
+        // `5Ki64` is not one literal: the scale candidate fails its boundary
+        // check (`i` continues the identifier), so this is `5` and `Ki64`,
+        // which the parser refuses as two adjacent primaries.
+        let (toks, diags) = lex("5Ki64");
+        assert!(diags.is_empty(), "{diags:?}");
+        assert!(matches!(&toks[0].kind, TokenKind::Int { value: 5, .. }));
+        assert!(matches!(&toks[1].kind, TokenKind::Ident(s) if s == "Ki64"));
+    }
+
+    #[test]
+    fn a_scaled_overflow_is_the_range_error_on_the_scaled_value() {
+        // i128::MAX fits the digits; multiplying by K does not fit i128.
+        let (_t, d) = lex("170141183460469231731687303715884105727K");
+        assert!(
+            d.iter().any(|x| x.subcode == Some("INT_LIT_RANGE")),
+            "{d:?}"
+        );
     }
 
     #[test]

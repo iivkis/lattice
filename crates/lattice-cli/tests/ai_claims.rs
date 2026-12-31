@@ -1,4 +1,4 @@
-//! The three pillars of `docs/AI.md`, held to the tree.
+//! The three pillars of `docs/design/AI.md`, held to the tree.
 //!
 //! The document makes claims about what this compiler does *today*: a cost
 //! clause that does not grow with its loop is refused and one that does grow is
@@ -7,7 +7,7 @@
 //! in its cost parses. A document that says "checked"
 //! while the checker stays silent reads like an answer, so each claim has a case
 //! here. When one of these starts failing, the right move is to fix
-//! `docs/AI.md` §2 — that is the whole point: the framing is measurable.
+//! `docs/design/AI.md` §2 — that is the whole point: the framing is measurable.
 //!
 //! Measured 2026-12-29 against commit `893be66`; §2.1 re-measured after stage B
 //! (D-109), when the first of its two rows became a refusal.
@@ -50,7 +50,7 @@ fn a_budget_can_be_stated() {
     let out = check("matmul-shape", MATMUL_SHAPE);
     assert!(
         out.status.success(),
-        "docs/AI.md §2.1 says a matmul-shaped signature with `time <= m * k * n` \
+        "docs/design/AI.md §2.1 says a matmul-shaped signature with `time <= m * k * n` \
          checks clean; it no longer does — fix the document or the refusal: {}",
         text(&out)
     );
@@ -79,10 +79,13 @@ fn a_bound_that_ignores_its_loop_is_refused() {
     assert!(t.contains("`time` of `sum` must grow with `n`"), "{t}");
 }
 
-/// §2.1, second half: the bound is still **not proved**. A bound that mentions
-/// the parameter passes on that mention alone — the body is not measured, and a
-/// call's declared cost is not substituted into the caller. When body cost is
-/// derived, this test fails and the section must lose the sentence.
+/// §2.1 as settled by D-01 (2026-12-30): the unit is the §4.7 weighted Core
+/// operation, and a constant declared bound below the cheapest execution —
+/// calls substituted with the callee's *inferred minimum* — is refused
+/// (`COST_UNDERDECLARED`). What remains unproved is the symbolic half: `sum`'s
+/// `<= n` is still accepted on mention, and `main <= 10` passes even though
+/// `sum(3)` really costs more than that — substitution is by minimum, never
+/// by the callee's declared or actual cost.
 const GROWING_BUDGET: &str =
     "pub fn sum(n: u64) -> u64 eff() cost(time <= n, work <= n, mem = 0) {\n\
      \x20 let mut i = 0u64;\n\
@@ -93,19 +96,33 @@ const GROWING_BUDGET: &str =
      \x20 }\n\
      \x20 acc\n\
      }\n\
-     pub fn main() -> u64 eff() cost(time <= 2, work <= 2, mem = 0) {\n\
+     pub fn main() -> u64 eff() cost(time <= MAIN_BUDGET, work <= 10, mem = 0) {\n\
      \x20 let x = sum(3u64);\n\
      \x20 x\n\
      }\n";
 
 #[test]
-fn a_growing_bound_is_not_proved_yet() {
-    let out = check("growing-budget", GROWING_BUDGET);
+fn a_call_below_the_callees_inferred_minimum_is_refused() {
+    // One call to `sum` costs at least 1 + 2 (the call step plus `sum`'s
+    // cheapest execution: loop entry and one guard) — `<= 2` is false for
+    // every argument, even though `sum`'s own symbolic bound is unproved.
+    let src = GROWING_BUDGET.replace("MAIN_BUDGET", "2");
+    let out = check("growing-budget-tight", &src);
+    let t = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{t}");
+    assert!(t.contains("E4007/COST_UNDERDECLARED"), "{t}");
+    assert!(t.contains("`time` of `main` must be at least 3"), "{t}");
+}
+
+#[test]
+fn a_symbolic_bound_is_still_not_proved() {
+    // Above the inferred minimum the constant passes on the minimum alone;
+    // `sum`'s `<= n` is still accepted on mention (AI.md §2.1, D-109).
+    let src = GROWING_BUDGET.replace("MAIN_BUDGET", "10");
+    let out = check("growing-budget", &src);
     assert!(
         out.status.success(),
-        "docs/AI.md §2.1 records that a `cost` which mentions the parameter is \
-         accepted without proof, and that a call's cost is not substituted. If \
-         that changed, the document is out of date (and the news is good): {}",
+        "the symbolic half of §2.1 is unproved by design (D-109): {}",
         text(&out)
     );
 }
@@ -123,7 +140,7 @@ fn a_quantified_arithmetic_property_is_proved() {
     let out = check("forall-arithmetic", QUANTIFIED_ARITHMETIC);
     assert!(
         out.status.success(),
-        "docs/AI.md §2.2 says the arithmetic quantifier fragment is proved: {}",
+        "docs/design/AI.md §2.2 says the arithmetic quantifier fragment is proved: {}",
         text(&out)
     );
 }

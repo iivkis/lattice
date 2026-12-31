@@ -11,13 +11,11 @@ fn word(text: &str) -> own String {
     out.push_str(text);
     out
 }
-
 pub fn main() -> i64 {
     let mut q: own VecDeque[u64] = VecDeque::new();
     q.push_front(1u64);
     q.push_front(0u64);
     q.push_back(2u64);
-
     let filled = q.len() as i64;
     let front = match q.get(0) {
         Some(x) => x,
@@ -40,7 +38,6 @@ pub fn main() -> i64 {
         Some(x) => x,
         None => 9u64,
     };
-
     q.clear();
     let emptied = q.len() as i64;
     q.push_front(5u64);
@@ -71,18 +68,10 @@ pub fn main() -> i64 {
     d.clear();
     let drained = d.len() as i64;
     d.free();
-
-    let ok = filled == 3
-        && front == 0
-        && grown == 13
-        && top == 9
-        && back == 2
-        && emptied == 0
-        && refilled == 1
-        && only == 5
-        && nothing == 7
-        && owned == 2
-        && taken_len == 4
-        && drained == 0;
-    if ok { 87 } else { 13 }
+    let ok = filled == 3 && front == 0 && grown == 13 && top == 9 && back == 2 && emptied == 0 && refilled == 1 && only == 5 && nothing == 7 && owned == 2 && taken_len == 4 && drained == 0;
+    if ok {
+        87
+    } else {
+        13
+    }
 }

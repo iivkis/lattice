@@ -1,0 +1,10 @@
+//! example: std::sim::fs::drop_mem
+//! expect: exit 0
+use std::sim::fs::drop_mem;
+use std::sim::fs::file;
+use std::sim::fs::mem;
+pub fn main() -> i64 eff() cost(time <= 64, work <= 64, mem <= 32) {
+    let m = mem(file("a.txt", 1u64), file("b.txt", 2u64), file("c.txt", 3u64), file("d.txt", 4u64));
+    drop_mem(m);
+    0
+}

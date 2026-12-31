@@ -1,0 +1,12 @@
+//! example: std::sort::argmin
+//! expect: exit 0
+use std::sort::argmin;
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 65536, work <= 65536, mem <= 512) {
+    let a: Arr[u32, 4] = [30u32, 10, 40, 20];
+    let(b, m) = argmin(a, 0, 4);
+    if m == 1 && b[1] == 10u32 {
+        0
+    } else {
+        1
+    }
+}

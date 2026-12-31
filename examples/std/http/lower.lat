@@ -1,0 +1,9 @@
+//! example: std::http::lower
+//! expect: exit 0
+pub fn main() -> i64 eff() cost(time <= 100000, work <= 100000, mem <= 8192) {
+    if std::http::lower(65u8) == 97u8 {
+        0
+    } else {
+        1
+    }
+}

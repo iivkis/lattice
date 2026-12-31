@@ -39,7 +39,8 @@ pub struct Entry {
     pub signature: String,
     /// Method names of a trait, in declaration order (empty otherwise).
     pub methods: Vec<String>,
-    /// The string of an `#[example("…")]` attribute, when present.
+    /// The body of the example file `examples/<path>.lat`, when one exists
+    /// (D-131). Filled in by [`build`]; the index never reads it from source.
     pub example: Option<String>,
     /// The caps of the declared `eff(...)` clause; `None` when the item has no
     /// `eff` clause at all (which is different from `eff()`: no effects).
@@ -92,6 +93,13 @@ pub fn build(root: &Path) -> Result<Index, String> {
             ));
         }
         index_items(&src, &module, &layer, &out.program.items, &mut index);
+    }
+    // D-131: examples are files under `<workspace>/examples/<mirror>.lat`, a
+    // sibling of `stdlib`, so the module index of the library stays clean.
+    if let Some(examples) = root.parent().map(|p| p.join("examples")) {
+        for entry in &mut index.entries {
+            entry.example = crate::examples::load(&examples, &entry.path());
+        }
     }
     Ok(index)
 }
@@ -161,7 +169,7 @@ fn index_item(src: &str, module: &str, item: &Item, index: &mut Index) {
             f.name.name.clone(),
             signature_at(src, item.span),
             Vec::new(),
-            example_of(item),
+            None,
         )),
         ItemKind::Struct(s) => index.entries.push(entry(
             None,
@@ -169,7 +177,7 @@ fn index_item(src: &str, module: &str, item: &Item, index: &mut Index) {
             s.name.name.clone(),
             signature_at(src, item.span),
             Vec::new(),
-            example_of(item),
+            None,
         )),
         ItemKind::Enum(e) => index.entries.push(entry(
             None,
@@ -177,7 +185,7 @@ fn index_item(src: &str, module: &str, item: &Item, index: &mut Index) {
             e.name.name.clone(),
             signature_at(src, item.span),
             Vec::new(),
-            example_of(item),
+            None,
         )),
         ItemKind::Opaque(o) => index.entries.push(entry(
             None,
@@ -185,7 +193,7 @@ fn index_item(src: &str, module: &str, item: &Item, index: &mut Index) {
             o.name.name.clone(),
             signature_at(src, item.span),
             Vec::new(),
-            example_of(item),
+            None,
         )),
         ItemKind::TypeAlias(t) => index.entries.push(entry(
             None,
@@ -193,7 +201,7 @@ fn index_item(src: &str, module: &str, item: &Item, index: &mut Index) {
             t.name.name.clone(),
             signature_at(src, item.span),
             Vec::new(),
-            example_of(item),
+            None,
         )),
         ItemKind::Const(c) => index.entries.push(entry(
             None,
@@ -201,7 +209,7 @@ fn index_item(src: &str, module: &str, item: &Item, index: &mut Index) {
             c.name.name.clone(),
             signature_at(src, item.span),
             Vec::new(),
-            example_of(item),
+            None,
         )),
         ItemKind::Trait(t) => {
             if !item.vis.is_public() {
@@ -222,7 +230,7 @@ fn index_item(src: &str, module: &str, item: &Item, index: &mut Index) {
                 container.clone(),
                 signature_at(src, item.span),
                 methods,
-                example_of(item),
+                None,
             ));
             // A trait's methods are public elements of their own: they are what
             // an implementor has to provide, so `GET_SIGNATURE` must reach them
@@ -328,6 +336,7 @@ fn cost_dim(dim: &lattice_ast::surface::CostDim) -> String {
         lattice_ast::surface::CostDim::Time => "time",
         lattice_ast::surface::CostDim::Work => "work",
         lattice_ast::surface::CostDim::Mem => "mem",
+        lattice_ast::surface::CostDim::Span => "span",
         lattice_ast::surface::CostDim::Model => "model",
     }
     .to_string()
@@ -341,24 +350,6 @@ fn text_at(src: &str, span: lattice_ast::Span) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-/// `#[example("…)]`: the first string argument of the attribute.
-fn example_of(item: &Item) -> Option<String> {
-    item.attrs.iter().find_map(|a| {
-        if a.name() != "example" {
-            return None;
-        }
-        match a {
-            lattice_ast::surface::Attr::Plain { args, .. } => args.iter().find_map(|x| match x {
-                lattice_ast::surface::AttrArg::Lit(lattice_ast::surface::AttrValue::Str(s)) => {
-                    Some(s.clone())
-                }
-                _ => None,
-            }),
-            _ => None,
-        }
-    })
 }
 
 impl Index {

@@ -1,4 +1,4 @@
-//! The §15.2 inventory (`docs/cli-inventory.md`) is measured, not described.
+//! The §15.2 inventory (`docs/tools/cli-inventory.md`) is measured, not described.
 //!
 //! Every row of that file is one assertion here: a command or flag the document
 //! calls *present* has to work, and one it calls *absent* has to be rejected
@@ -44,7 +44,7 @@ pub fn t_add() -> bool
 }
 "#;
 
-const DOC: &str = include_str!("../../../docs/cli-inventory.md");
+const DOC: &str = include_str!("../../../docs/tools/cli-inventory.md");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Cmd {
@@ -65,12 +65,12 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("init", Cmd::Partial),
     ("check", Cmd::Present),
     ("run", Cmd::Partial),
-    ("verify-bundle", Cmd::Partial),
+    ("verify-bundle", Cmd::Present),
     ("build", Cmd::Partial),
     ("test", Cmd::Partial),
     ("conformance", Cmd::Partial),
     ("audit-repo", Cmd::Partial),
-    ("doc", Cmd::Partial),
+    ("doc", Cmd::Present),
     ("mcp", Cmd::Partial),
     ("lsp", Cmd::Partial),
     ("replay", Cmd::Partial),
@@ -141,7 +141,7 @@ fn the_categories_are_a_partition() {
     let present = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Present).count();
     let partial = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Partial).count();
     let absent = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Absent).count();
-    assert_eq!((present, partial, absent), (3, 13, 0), "command partition");
+    assert_eq!((present, partial, absent), (5, 11, 0), "command partition");
     assert_eq!(present + partial + absent, cmds);
 
     assert_eq!(FLAGS.len(), 34, "§15.2 mentions 34 command+flag pairs");
@@ -161,14 +161,14 @@ fn the_categories_are_a_partition() {
 
     // The prose states exactly these numbers.
     for line in [
-        format!("| есть | **{present}** | `check`, `view`, `hash` |"),
-        format!("| частично | **{partial}** | `init`, `run`, `verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`, `lsp`, `mod`, `replay`, `conformance` |"),
+        format!("| есть | **{present}** | `check`, `view`, `hash`, `verify-bundle`, `doc` |"),
+        format!("| частично | **{partial}** | `init`, `run`, `build`, `test`, `audit-repo`, `format`, `mcp`, `lsp`, `mod`, `replay`, `conformance` |"),
         format!("| нет | **{absent}** | — |"),
         format!("**есть {f_present}**, **заглушка {f_stub}**, **нет {f_absent}**"),
     ] {
         assert!(
             DOC.contains(&line),
-            "docs/cli-inventory.md does not state `{line}`"
+            "docs/tools/cli-inventory.md does not state `{line}`"
         );
     }
 }
@@ -285,22 +285,34 @@ fn implemented_flags_have_observable_effects() {
     let test = lat(&["test", p.to_str().unwrap(), "--caps", "sql"]);
     assert_eq!(test.status.code(), Some(0), "test --caps: {test:?}");
 
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // D-138 item 3: auditing the whole workspace here cost 14.7 s (measured
+    // 2026-12-31) just to prove that `--std-dir` and `--runtime-dir` reach
+    // `cmd_audit` and land in its JSON. A tiny root with an empty `crates/`
+    // and the two supplied directories exercises the same flag path in 0.03 s;
+    // the full audit is its own CI step.
+    let root = dir.join("audit-root");
+    let std_dir = dir.join("std-dir");
+    let runtime_dir = dir.join("runtime-dir");
+    for d in [&root, &std_dir, &runtime_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::create_dir_all(root.join("crates")).unwrap();
     let audit = lat(&[
         "audit-repo",
         "--root",
         root.to_str().unwrap(),
         "--std-dir",
-        "stdlib",
+        std_dir.to_str().unwrap(),
         "--runtime-dir",
-        "crates/lattice-runtime",
+        runtime_dir.to_str().unwrap(),
         "--json",
     ]);
-    assert_eq!(audit.status.code(), Some(0), "audit dirs: {audit:?}");
     let json = String::from_utf8_lossy(&audit.stdout);
     assert!(
-        json.contains("stdlib-dir") && json.contains("runtime-dir"),
-        "{json}"
+        json.contains("\"id\":\"stdlib-dir\"")
+            && json.contains("\"id\":\"runtime-dir\"")
+            && json.contains("\"ok\":true"),
+        "audit dirs: {audit:?}"
     );
 }
 

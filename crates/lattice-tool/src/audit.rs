@@ -40,15 +40,11 @@ pub const NAMES_ONLY: &[&str] = &[
     "E3004", // SECRET_LEAK — labels exist, the flow check does not
     "E3009", // CLEANUP — abortable futures do not exist yet
     "E4006", // SEPARATION — region split/merge not implemented
-    "E4008", // COST_UNDERIVABLE — app cost synthesis not implemented
     "E7013", // TRAP_SITE — trap-site strict policy not implemented
-    "E1006", // PACKAGE — CLI-only package diagnostics; the scanner skips lattice-cli
-    "E8005", // VENDOR — CLI-only vendor diagnostics; the scanner skips lattice-cli
-    "E8006", // FETCH — CLI-only fetch diagnostics; the scanner skips lattice-cli
 ];
 
 /// The normative domain constants (§2.4, §1.3.7), in the order printed by
-/// `lat hash --domain constants` and checked against `docs/constants.md`.
+/// `lat hash --domain constants` and checked against `docs/tools/constants.md`.
 pub fn constants_table() -> Vec<(&'static str, String)> {
     vec![
         ("FORMAT_VERSION", lattice_ast::FORMAT_VERSION.to_string()),
@@ -396,10 +392,16 @@ fn mentions_keyword(code: &str, needle: &str) -> bool {
 /// (`docs/DEVIATIONS.md` D-97). A crate is not trusted because it is listed:
 /// it also has to deny `unsafe_op_in_unsafe_fn`, so every one of its `unsafe`
 /// blocks carries the operation it is allowed to perform unchecked.
-const UNSAFE_BY_DESIGN: [(&str, &str); 1] = [(
-    "lattice-jit",
-    "D-97: it maps and calls generated machine code",
-)];
+const UNSAFE_BY_DESIGN: [(&str, &str); 2] = [
+    (
+        "lattice-jit",
+        "D-97: it maps and calls generated machine code",
+    ),
+    (
+        "lattice-runtime",
+        "D-105: VM bind dispatch (dlopen + libffi) in the `ffi` module only",
+    ),
+];
 
 /// Whether `krate` is allowed to contain `unsafe`, and why.
 fn unsafe_by_design(krate: &str) -> Option<&'static str> {
@@ -453,12 +455,24 @@ fn taxonomy(root: &Path) -> Vec<(String, String)> {
 /// line outside the taxonomy and outside the CLI's total code mapping either
 /// constructs `ErrorCode::<Variant>` or carries it as a solver `Reject` string.
 fn raised_codes(root: &Path, crates: &[String], names: &[(String, String)]) -> Vec<String> {
-    let mut raised: Vec<String> = Vec::new();
+    // The needle for every code is built once, not on every line of every file:
+    // the old loop formatted ~58 strings per code line and did a linear scan of
+    // `raised` for each hit (D-138), which dominated `lat audit-repo`.
+    let enum_needles: Vec<String> = names
+        .iter()
+        .map(|(variant, _)| format!("ErrorCode::{variant}"))
+        .collect();
+    let string_needles: Vec<String> = names
+        .iter()
+        .map(|(_, code)| format!("\"{code}\""))
+        .collect();
+    let mut raised: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for krate in crates {
-        // The CLI maps every code string to the enum, which is not a raise site.
-        if krate == "lattice-cli" {
-            continue;
-        }
+        // The CLI is scanned by enum form only: its retired-flag tables and
+        // solver-label handling name code strings without raising them,
+        // while its real diagnostics are built from `ErrorCode::Variant`
+        // like everywhere else (D-03: E1006/E8005/E8006 live there).
+        let enum_only = krate == "lattice-cli";
         let mut files = Vec::new();
         rs_files(&root.join("crates").join(krate).join("src"), &mut files);
         for f in files {
@@ -471,18 +485,21 @@ fn raised_codes(root: &Path, crates: &[String], names: &[(String, String)]) -> V
             };
             for (_, line) in code_lines(&text) {
                 let code_line = line.trim_start();
-                for (variant, code) in names {
-                    let via_enum = code_line.contains(&format!("ErrorCode::{variant}"));
-                    let via_string = code_line.contains(&format!("\"{code}\""));
-                    if (via_enum || via_string) && !raised.contains(code) {
-                        raised.push(code.clone());
+                // Most lines cannot name a code in either form; skip the scan.
+                if !code_line.contains("ErrorCode::") && (enum_only || !code_line.contains("\"E")) {
+                    continue;
+                }
+                for (i, (_, code)) in names.iter().enumerate() {
+                    if code_line.contains(&enum_needles[i])
+                        || (!enum_only && code_line.contains(&string_needles[i]))
+                    {
+                        raised.insert(code.as_str());
                     }
                 }
             }
         }
     }
-    raised.sort();
-    raised
+    raised.into_iter().map(str::to_string).collect()
 }
 
 /// Run every check against the repository rooted at `root`.
@@ -723,9 +740,9 @@ pub fn audit_repo(root: &Path) -> AuditReport {
                 .count()
         })
         .unwrap_or(0);
-    // 8. Binary domain constants agree with docs/constants.md (§2.4, §13).
+    // 8. Binary domain constants agree with docs/tools/constants.md (§2.4, §13).
     let expected = constants_table();
-    let doc = std::fs::read_to_string(root.join("docs/constants.md")).unwrap_or_default();
+    let doc = std::fs::read_to_string(root.join("docs/tools/constants.md")).unwrap_or_default();
     let mismatches: Vec<String> = expected
         .iter()
         .filter(|(name, value)| {
@@ -736,7 +753,7 @@ pub fn audit_repo(root: &Path) -> AuditReport {
         .collect();
     report.checks.push(Check {
         id: "domain-constants",
-        claim: "binary domain constants agree with docs/constants.md (§2.4, §1.3.7)".into(),
+        claim: "binary domain constants agree with docs/tools/constants.md (§2.4, §1.3.7)".into(),
         ok: mismatches.is_empty(),
         detail: if mismatches.is_empty() {
             format!("{} constants agree", expected.len())
@@ -836,9 +853,11 @@ mod tests {
             "#![forbid(unsafe_code)]\npub fn f() -> u32 { 1 }\n",
             "[package]\nname = \"lattice-core\"\n\n[dependencies]\n",
         );
+        // The declared exception (D-105) mirrors the real root: deny at the
+        // crate, deny unchecked ops in `unsafe` fns, one `#[allow]` module.
         t.crate_with(
             "lattice-runtime",
-            "#![forbid(unsafe_code)]\npub fn r() {}\n",
+            "#![deny(unsafe_code)]\n#![deny(unsafe_op_in_unsafe_fn)]\npub fn r() {}\n",
             "[package]\nname = \"lattice-runtime\"\n",
         );
         t.crate_with(
@@ -868,7 +887,7 @@ mod tests {
             "crates/lattice-parser/Cargo.toml",
             "[package]\nname = \"lattice-parser\"\n\n[dependencies]\nlattice-ast.workspace = true\n",
         );
-        t.write("docs/constants.md", &constants_doc());
+        t.write("docs/tools/constants.md", &constants_doc());
         for i in 0..10 {
             t.write(&format!("corpus/min/{i:02}.lat"), "fn f() {}\n");
         }
@@ -1026,7 +1045,7 @@ mod tests {
             .collect();
         t.crate_with(
             "lattice-runtime",
-            &format!("#![forbid(unsafe_code)]\n{body}"),
+            &format!("#![deny(unsafe_op_in_unsafe_fn)]\n{body}"),
             "[package]\nname = \"lattice-runtime\"\n",
         );
         let r = audit_repo(&t.root);

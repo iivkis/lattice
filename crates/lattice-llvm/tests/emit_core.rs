@@ -1,8 +1,8 @@
 //! Core → LIR → LLVM IR (§11.2), with the local structural verifier on the result.
 
 use lattice_ast::core::{
-    ArithKind, ArithMode, CoreFn, CoreInstr, CoreParam, CoreProgram, CoreRegion, FnKind, LitVal,
-    Op, PrimTy, Terminator,
+    ArithKind, ArithMode, CoreFn, CoreInstr, CoreParam, CoreProgram, CoreRegion, FloatTy, FnKind,
+    LitVal, Op, PrimTy, Terminator,
 };
 use lattice_ast::surface::Mode;
 use lattice_ast::Hash;
@@ -159,7 +159,11 @@ fn unsupported_lir_is_an_error_not_a_fallback() {
     };
     for (op, ty, ret) in [
         ("cmp:Nope", LirTy::int(64, true), LirTy::Bool),
-        ("fExp", LirTy::Float { bits: 64 }, LirTy::Float { bits: 64 }),
+        (
+            "fExp",
+            LirTy::float(FloatTy::F64),
+            LirTy::float(FloatTy::F64),
+        ),
         ("addBogus", LirTy::int(64, true), LirTy::int(64, true)),
     ] {
         let error =

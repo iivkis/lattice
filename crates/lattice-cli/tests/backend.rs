@@ -198,6 +198,24 @@ fn a_shift_that_used_to_diverge_now_agrees() {
     assert!(!text.contains("DIVERGED"), "{text}");
 }
 
+/// A closure literal becomes an ordinary function whose leading parameters are its
+/// captures (D-93), so the three executors must agree on a program that calls one —
+/// including inside a loop, where the JIT compiles it and the comparison is real.
+const CLOSURE_CALLS: &str = "#[test]\npub fn captures() -> bool\n  eff() cost(time <= 128, work <= 128, mem = 0)\n{\n  let k = 3u64;\n  let f = |x: u64| x + k;\n  let mut i = 0u64;\n  let mut acc = 0u64;\n  while i < 10u64 {\n    acc = acc + f(i);\n    i = i + 1u64;\n  }\n  acc == 75u64\n}\n";
+
+#[test]
+fn a_captured_closure_agrees_across_executors() {
+    let p = file("closure-calls.lat", CLOSURE_CALLS);
+    let out = lat(&["test", p.to_str().unwrap(), "--backend", "all"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("ok      captures (vm+jit+native, jit:") && !text.contains("no machine code"),
+        "a closure in a loop must run in machine code too, not only in the VM: {text}"
+    );
+    assert!(!text.contains("DIVERGED"), "{text}");
+}
+
 /// The three modes are three different answers about the same program, and each one
 /// is the answer its own executor produced: the derived-`Debug` traversal runs in the
 /// VM and cannot be built for a native target (D-65).
@@ -335,4 +353,50 @@ fn a_batch_that_dies_falls_back_to_one_process_per_test() {
     assert!(text.contains("ok      before (vm+jit+native"), "{text}");
     assert!(text.contains("ok      after (vm+jit+native"), "{text}");
     assert!(text.contains("checked arithmetic"), "{text}");
+}
+
+/// `INT_MIN / -1` is the one overflowing signed division. There is no
+/// DivOverflow obligation — divisor-zero is contractual and fully
+/// static (D-58 audit, 2026-12-30) — so the check is operational:
+/// the VM traps with checked arithmetic and native lowers signed
+/// `div` through the trap helper (`llvm.trap`, SIGILL), never through
+/// a plain `sdiv` (poison). A plain `sdiv` here used to answer garbage
+/// natively while the VM trapped.
+#[test]
+fn int_min_div_minus_one_traps_on_both_executors() {
+    const SRC: &str = r#"#[test]
+pub fn int_min_div_minus_one() -> bool
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let m: i64 = -9223372036854775808;
+  m / -1 == 0i64
+}
+"#;
+    let p = file("div-overflow.lat", SRC);
+    let out = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = stdout(&out);
+    assert_ne!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("checked arithmetic"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
+}
+
+/// The remainder at the same edge is defined, not a trap: `INT_MIN % -1`
+/// is 0 in the VM, and native lowers signed `mod` with a safe
+/// denominator. Plain signed division away from the edge agrees too.
+#[test]
+fn int_min_mod_minus_one_and_signed_division_agree() {
+    const SRC: &str = r#"#[test]
+pub fn int_min_mod_and_signed_division() -> bool
+  eff() cost(time <= 16, work <= 16, mem = 0)
+{
+  let m: i64 = -9223372036854775808;
+  m % -1 == 0i64 && 10i64 / 3 == 3i64 && -10i64 / 3 == -3i64 && 10i64 / -3 == -3i64
+}
+"#;
+    let p = file("div-edge.lat", SRC);
+    let out = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("vm == native"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
 }

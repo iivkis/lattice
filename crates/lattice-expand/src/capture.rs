@@ -359,7 +359,7 @@ fn collect_expr(
             collect_expr(recv, scope, uses, in_contract);
             collect_expr(index, scope, uses, in_contract);
         }
-        ExprKind::MacroCall { .. } => {}
+        ExprKind::SurfaceCall { .. } => {}
         ExprKind::Builtin(b) => {
             collect_builtin(b, scope, uses, in_contract);
         }

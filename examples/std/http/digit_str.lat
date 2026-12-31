@@ -1,0 +1,9 @@
+//! example: std::http::digit_str
+//! expect: exit 0
+pub fn main() -> i64 eff() cost(time <= 100000, work <= 100000, mem <= 8192) {
+    if std::http::eq_bytes(std::http::digit_str(7u64).as_bytes(), "7".as_bytes()) {
+        0
+    } else {
+        1
+    }
+}

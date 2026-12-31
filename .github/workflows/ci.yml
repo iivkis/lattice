@@ -12,15 +12,23 @@
 #  * No `target/` cache. Cargo's freshness is mtime-based and a fresh checkout
 #    makes every source newer than anything restored, so a dependency-free
 #    workspace gains nothing — the cache would be 1 KB of metadata, as the first
-#    version of this workflow showed. Caching is for dependency graphs; this
-#    repository has none.
+#    version of this workflow showed. What *does* work without dependency graphs
+#    is a content-hash compiler cache, so the build goes through `sccache` with
+#    the cache itself restored by `actions/cache` (see the steps below, and the
+#    hit rate the stats step prints).
 #  * Cheapest failure first: `fmt` (~1 s) before `test` (~15 s) before the audit.
 #  * `concurrency` cancels superseded runs: only the newest commit's result
 #    matters.
 name: ci
 
+# Every branch push used to start *two* runs — one for `push`, one for
+# `pull_request` — on the same commit: measured 2026-12-31, runs 52918964753 and
+# 52918958766 for `812a15f`, and 52916680773/52916675855 for `13d8f2b`, where the
+# pair even disagreed (one green, one red on a flaky test). A commit's verdict has
+# to be one verdict, and half the runner minutes were going to the duplicate.
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -63,6 +71,54 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
+
+      # The build *is* cached — but not through `target/`, which cannot work
+      # here (the header explains: checkout stamps every source with a fresh
+      # mtime, cargo compares mtimes, so a restored `target/` is dirty by
+      # construction). `sccache` keys on the preprocessed source, so every crate
+      # a commit does not touch is a hit. Measured baseline before it was added
+      # (2026-12-31, runs 52911549807 and 52916675855): the `test` step was
+      # 202–203 s of a 238 s job, i.e. the cache has one target.
+      #
+      # The runner image has no `sccache` (measured: the first version of this
+      # probe printed "no sccache on this image"), so the action fetches a
+      # prebuilt binary. It carries `continue-on-error`, and the probe then
+      # *compiles a one-line program through `sccache`* before anything is
+      # enabled: a cache that can turn the gate red is worse than no cache, and
+      # "the binary exists" is not the same claim as "the wrapper works".
+      - name: sccache
+        id: install
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: build cache
+        id: sccache
+        run: |
+          printf 'fn main() {}\n' > "$RUNNER_TEMP/probe.rs"
+          if command -v sccache >/dev/null 2>&1 \
+             && sccache rustc --edition 2021 "$RUNNER_TEMP/probe.rs" -o "$RUNNER_TEMP/probe" >/dev/null 2>&1; then
+            echo "enabled=yes" >> "$GITHUB_OUTPUT"
+            echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+            # The cache is a directory restored by `actions/cache`, not GitHub's
+            # cache service through sccache's own backend: one mechanism to
+            # reason about, and the hit rate is reported either way.
+            echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+            echo "SCCACHE_DIR=${{ github.workspace }}/.sccache" >> "$GITHUB_ENV"
+            echo "SCCACHE_CACHE_SIZE=2G" >> "$GITHUB_ENV"
+            echo "::notice::sccache $(sccache --version 2>&1 | head -1) — compiler cache on, disk-backed"
+          else
+            echo "enabled=no" >> "$GITHUB_OUTPUT"
+            echo "::notice::sccache unavailable or not working — the build is not cached (a target/ cache cannot work here, see the header)"
+          fi
+
+      - name: restore compiler cache
+        if: steps.sccache.outputs.enabled == 'yes'
+        uses: actions/cache@v4
+        with:
+          path: .sccache
+          key: sccache-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            sccache-${{ runner.os }}-
 
       - name: toolchain
         run: |
@@ -314,21 +370,43 @@ jobs:
           done < "$RUNNER_TEMP/slice.txt"
           exit 0
 
-      # Builds every target (bins, tests, benches) and runs the complete suite.
-      # Runs every test (no fail-fast) and turns the failing ones into
-      # annotations: the step log is not always downloadable, and the
-      # annotations are what a failed run shows first.
+      # One build, then the test *binaries* in a pool of workers. Measured
+      # reason (2026-12-31, runs 52911549807 and 52916675855): `cargo test`
+      # runs the binaries one at a time, and this step was 202–203 s of a 238 s
+      # job. The separation comes from `scripts/test-parallel.sh`, which the
+      # local gate uses too: it builds once with `--no-run`, then keeps
+      # `2 x cores` binaries running, longest-waiting first (`reactor_driver`
+      # waits 26 s on loopback sockets while using 4 s of CPU). The build is
+      # still single — cross-target codegen parallelism is shared/mutex-bound in
+      # this workspace and measured slower, not faster — what is parallel is the
+      # running.
+      #
+      # Sharding this across *jobs* (a matrix of N runners, artifacts in between)
+      # was considered and rejected on arithmetic: the build is ~125 s of the
+      # 225 s, and the artifact upload/download round trip costs more than the
+      # run split saves, while adding a second machine's setup to every run. The
+      # run half is what shards, and it shards inside one runner for free.
       - name: test
         timeout-minutes: 5
         run: |
           set +e
-          timeout 300 cargo test --workspace --all-targets --no-fail-fast > "$RUNNER_TEMP/test.log" 2>&1
-          # `timeout` so a hung test binary is killed at the budget instead of at
-          # the job wall; 124 means it was killed here, not that the code failed.
+          # `LAT_TEST_CACHE=0`: the verdict cache is a local convenience; on a
+          # throwaway runner it only adds a hash and two file writes per target.
+          LAT_TEST_CACHE=0 timeout 300 scripts/test-parallel.sh > "$RUNNER_TEMP/test.log" 2>&1
+          # `timeout` so a hung binary is killed at the budget instead of at the
+          # step wall; 124 means it was killed here, not that the code failed.
           rc=$?
-          grep -E '^(test .* FAILED$|error(\[|:)|failures:$|.*panicked at|  left:|  right:|.*REJECT|.*D-3[0-9]|.*  FAIL |.*\bE[0-9]{4}\b)' "$RUNNER_TEMP/test.log" \
-            | head -60 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done
-          grep -E '^test result' "$RUNNER_TEMP/test.log" | awk '{p+=$4; f+=$6} END {print "passed", p, "failed", f}'
+          # Failures as annotations: the step log is not always downloadable and
+          # the annotations are what a failed run shows first. The script prints
+          # each failure as `--- <target> (exit N)` followed by the tail.
+          # The *message* of a panic is on the line after `panicked at`, and that
+          # line is where the diagnostic lives (which backend, the server's exit
+          # code, its stderr) — so it is carried along instead of dropping it.
+          awk '/^(--- |test-parallel:)/ { print; next }
+               /panicked at/ { print; if ((getline line) > 0) print line; next }
+               /FAILED$/ { print }' "$RUNNER_TEMP/test.log" \
+            | head -80 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done
+          tail -4 "$RUNNER_TEMP/test.log"
           exit $rc
 
       # The repository's own contract check: LoC budgets (§6.1/§12.6), no
@@ -343,3 +421,17 @@ jobs:
       # the VM. A missing tool prints `skipped`; only a claimed capability fails.
       - name: backend capabilities
         run: scripts/native-check.sh
+
+      # The cache is only worth its upload if it hits. The numbers go out as
+      # notices so they are readable through the check-run API, where the step
+      # log may not be downloadable.
+      - name: compiler cache stats
+        if: always() && steps.sccache.outputs.enabled == 'yes'
+        run: |
+          if ! command -v sccache >/dev/null 2>&1; then
+            echo "::notice::no sccache — nothing was cached"
+            exit 0
+          fi
+          sccache --show-stats 2>&1 | grep -E 'Compile requests|Cache hits|Cache misses|hit rate|Cache size' \
+            | sed 's/  */ /g' | while IFS= read -r l; do echo "::notice::sccache:$l"; done
+          exit 0

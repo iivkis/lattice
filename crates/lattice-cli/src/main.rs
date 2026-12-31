@@ -196,6 +196,7 @@ fn opts_for(st: &settings::Settings) -> Options {
         budget_steps: st.manifest.budget_steps,
         local_context: st.manifest.local_context,
         type_budget: st.manifest.type_budget,
+        providers_strict: st.manifest.providers == lattice_ast::manifest::ProvidersMode::Strict,
         ..Options::default()
     }
 }
@@ -230,6 +231,8 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, CliError> {
                 expansion: None,
                 bundle_caps: None,
                 artifact: None,
+                discharged: Vec::new(),
+                lemma_facts: Vec::new(),
             });
         }
     };
@@ -262,6 +265,8 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, CliError> {
                 expansion: None,
                 bundle_caps: None,
                 artifact: None,
+                discharged: Vec::new(),
+                lemma_facts: Vec::new(),
             });
         }
     }
@@ -291,6 +296,8 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, CliError> {
                 expansion: None,
                 bundle_caps: None,
                 artifact: None,
+                discharged: Vec::new(),
+                lemma_facts: Vec::new(),
             });
         }
     }
@@ -312,31 +319,28 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, CliError> {
     );
     // §7.2: `lat check` runs the header preflight when `clang` is present, and
     // `lat build` (hence `run`/`test`, which build) runs it unconditionally.
-    // Only those four commands answer for the FFI boundary, so only they ask:
-    // `view`/`doc`/`format`/`stats` print what is written and make no claim
-    // about C compatibility, so they neither shell out to clang nor fail on its
-    // absence (D-08).
-    opts.preflight = matches!(args.command.as_str(), "check" | "build" | "run" | "test");
-    // §11.4/§15.2: a `.latb` argument is a container, and `run` accepts one. Its
-    // payload is the checked source, so the analysis runs on the payload rather
-    // than on the envelope; the trust step then needs a manifest and the analysed
-    // program, which is more than `verify-bundle` has, so it runs here.
+    // Only the commands that answer for the FFI boundary ask: the four above
+    // plus `replay`, which re-executes the program and would otherwise refuse
+    // every bind trace as never validated (D-105). `view`/`doc`/`format`/`stats`
+    // print what is written and make no claim about C compatibility, so they
+    // neither shell out to clang nor fail on its absence (D-08).
+    opts.preflight = matches!(
+        args.command.as_str(),
+        "check" | "build" | "run" | "test" | "replay"
+    );
+    // §11.4/§15.2: a `.latb` argument is a container, and `run` accepts one.
+    // The payload is the precomputed LIR program: decoded and linearly
+    // verified by the container, so there is nothing to analyse and nothing
+    // to re-derive (`docs/perf/BENCH.md` §2.16). The trust step needs a
+    // manifest, which is more than `verify-bundle` has, so it runs here.
+    // A payload that is not LIR is refused (D-126).
     if path.ends_with(".latb") {
         let container = match read_container(path) {
             Ok(c) => c,
             Err(d) => return Ok(broken(path, d)),
         };
-        // The payload decides whether the frontend runs at all: a LIR payload was
-        // decoded and linearly verified by the container, so there is nothing to
-        // analyse and nothing to re-derive (`docs/BENCH.md` §2.16).
-        return match lattice_vm::container::payload_of(&container.payload) {
-            Ok(lattice_vm::container::Payload::Source(src)) => {
-                let a = pipeline::analyze(path, src, &opts);
-                Ok(attach_bundle(a, &container, args, &st))
-            }
-            Ok(lattice_vm::container::Payload::Lir(program)) => {
-                Ok(attach_artifact(path, *program, &container, args))
-            }
+        return match lattice_vm::container::payload_lir(&container.payload) {
+            Ok(program) => Ok(attach_artifact(path, *program, &container, args)),
             Err(d) => Ok(broken(path, d)),
         };
     }
@@ -360,6 +364,8 @@ fn broken(path: &str, d: Diagnostic) -> pipeline::Analyzed {
         expansion: None,
         bundle_caps: None,
         artifact: None,
+        discharged: Vec::new(),
+        lemma_facts: Vec::new(),
     }
 }
 
@@ -401,6 +407,8 @@ fn attach_artifact(
         expansion: None,
         bundle_caps: None,
         artifact: Some(program),
+        discharged: Vec::new(),
+        lemma_facts: Vec::new(),
     };
     // Commands that answer about a *source* program (doc, format, stats, and the
     // native backends) have nothing to read here. `check`, `run` and `view` do,
@@ -431,8 +439,22 @@ fn attach_artifact(
         return a;
     }
     // The mask must fit the manifest the bundle is run under, and any `--caps`
-    // grant must fit the mask (§11.4 `E8002`). Same rule for both payload forms.
-    let check = |_claim: &Claim, _payload: &[u8]| -> Result<(), Diagnostic> { Ok(()) };
+    // grant must fit the mask (§11.4 `E8002`). The certificate bundle is held
+    // to its receipts (§11.4, D-96): every cert-claiming instruction must be
+    // justified by a receipt whose derivation re-checks, chained to the
+    // declared Core program. A bundle without certificates establishes no
+    // trust on this path — `establish_trust` refuses it before the closure
+    // runs (NO_BUNDLE, D-126); the `None` arm here is defence in depth.
+    let certs = container.certs.clone();
+    let check = |claim: &Claim, _payload: &[u8]| -> Result<(), Diagnostic> {
+        match &certs {
+            Some(bytes) => lattice_vm::container::verify_cert_bundle(claim, program, bytes),
+            None => Err(bundle_diagnostic(
+                "bundle without a certificate bundle cannot establish trust (§11.4)",
+            )
+            .with_subcode("NO_BUNDLE")),
+        }
+    };
     let trust = lattice_vm::container::Trust::Tcb(&check);
     let st = match settings_for(args) {
         Ok(st) => st,
@@ -452,82 +474,53 @@ fn attach_artifact(
         }
     }
 }
-
-/// The trust step of a `.latb` input, run where the analysed program exists
-/// (§11.4). Every claim is checked against the program in hand rather than
-/// trusted: `canonical_hash` against the checked Core, `lir_hash` against the
-/// erased LIR (the `erase(core) == lir` obligation), and the capability mask
-/// against the manifest and `--caps`. A bundle that fails keeps its file and
-/// gains a diagnostic: it is rejected, not run.
-fn attach_bundle(
-    mut a: pipeline::Analyzed,
-    container: &lattice_vm::container::Container,
-    args: &Args,
-    st: &settings::Settings,
-) -> pipeline::Analyzed {
-    if a.failed() {
-        return a;
-    }
-    let refuse = |a: &mut pipeline::Analyzed, d: Diagnostic| a.diagnostics.push(d);
-    // The program in hand *is* the payload: `load` analysed `source_of_payload`,
-    // so the claims below are checked against exactly the bytes the container
-    // carries rather than against a second read of the file.
-    let (lir, _erase) = match erase_checked_for_execution(&a) {
-        Ok(v) => v,
-        Err(d) => {
-            refuse(&mut a, d);
-            return a;
-        }
-    };
-    let core_hash = core_program_hash(&a.core);
-    let lir_hash = lir.hash().hex;
-    let check = |claim: &Claim, _payload: &[u8]| -> Result<(), Diagnostic> {
-        if claim.canonical_hash != core_hash {
-            return Err(bundle_diagnostic(&format!(
-                "bundle canonical_hash {} does not match the checked Core {core_hash}",
-                claim.canonical_hash
-            ))
-            .with_subcode("CORE_MISMATCH"));
-        }
-        if claim.lir_hash != lir_hash {
-            return Err(bundle_diagnostic(&format!(
-                "bundle lir_hash {} does not match the erased program {lir_hash}",
-                claim.lir_hash
-            ))
-            .with_subcode("LIR_MISMATCH"));
-        }
-        Ok(())
-    };
-    // `manifest_hash` is carried, not compared: §11.4 asks for the mask to fit the
-    // manifest the bundle is *run* under, which keeps a container portable between
-    // projects with the same dependency authority instead of tying it to one.
-    // §15.2 no-legacy cleanup removed `run --trusted-pubkey` as an inert flag, and
-    // this path does not bring it back: a signature is checked by `verify-bundle`,
-    // while `run` does the §11.4 TCB step, which is stronger — it re-derives the
-    // claims from the program instead of trusting whoever signed them. A signed
-    // bundle with no key to check it against is refused by the container itself
-    // (`NO_BUNDLE`), so the flag would only change *who* vouched, not whether
-    // anything was checked.
-    let trust = lattice_vm::container::Trust::Tcb(&check);
-    match lattice_vm::container::verify(container, trust, &st.manifest, &args.values("caps")) {
-        Ok(v) => {
-            a.bundle_caps = Some(v.caps);
-            a
-        }
-        Err(d) => {
-            refuse(&mut a, d);
-            a
-        }
-    }
-}
-
 /// The hash that names a checked program: over the `#H` of every function, in a
 /// fixed order, in the canonical domain — the same shape as `LirProgram::hash`,
 /// so the two claims in a container name two different layers of one program.
-fn core_program_hash(core: &lattice_ast::core::CoreProgram) -> String {
-    let mut strs: Vec<String> = core.functions.iter().map(|f| f.hash.hex.clone()).collect();
-    strs.sort();
-    lattice_ast::hash::domain_hash(lattice_ast::DOMAIN_CANON, strs.join("|").as_bytes()).hex
+/// The provider set joins the function hashes (rule 4): two roots that name
+/// different providers over the same bodies are different binaries. An empty
+/// set (the overwhelmingly common case) leaves the hash exactly as it was.
+fn core_program_hash(core: &lattice_ast::core::CoreProgram, providers: &[String]) -> String {
+    let functions: Vec<String> = core.functions.iter().map(|f| f.hash.hex.clone()).collect();
+    lattice_vm::container::core_program_hash(&functions, providers)
+}
+
+/// The provider set a program names (`docs/design/TESTABILITY.md` §2 rule 4):
+/// `kind=WrittenPath` per `provides` entry on any root, sorted and deduped.
+/// The spelling is the written clause expression (Block 8) — conservative in
+/// the safe direction: two spellings of one provider hash differently rather
+/// than one provider hashing as another.
+fn provider_set(a: &pipeline::Analyzed) -> Vec<String> {
+    fn collect(item: &lattice_ast::surface::Item, out: &mut Vec<String>) {
+        match &item.kind {
+            lattice_ast::surface::ItemKind::Fn(decl) => {
+                for p in &decl.clauses.provides {
+                    out.push(format!(
+                        "{}={}",
+                        p.kind.name,
+                        lattice_expand::lower::expr_text(&p.value)
+                    ));
+                }
+            }
+            lattice_ast::surface::ItemKind::Mod(m) => {
+                if let Some(items) = &m.items {
+                    for it in items {
+                        collect(it, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(ex) = &a.expansion {
+        for item in &ex.items {
+            collect(item, &mut out);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// A `.latb` diagnostic: the container is the subject, not the source line.
@@ -712,6 +705,92 @@ fn cmd_build(args: &Args) -> Result<i32, CliError> {
 /// VM runs. The claims are the three hashes the trust step re-derives, so a
 /// reader can refuse a bundle whose payload does not mean what it claims; the
 /// capability mask is the manifest's, which is what the program was built for.
+/// Assemble the §11.4 certificate bundle for a freshly erased program
+/// (D-96). Pairing is by content, not by name: each LIR function names the
+/// Core function it was erased from (`core_hash`), the instance Core carries
+/// the `CertRef` of every discharged instruction in order, and the final LIR
+/// program carries the cert-claiming instructions in the same relative order
+/// (erasure, literal folding and promotion never drop or reorder an
+/// arithmetic instruction). Any mismatch — a count that differs, a hash with
+/// no retained discharge — returns `None`, and the build refuses rather
+/// than writing an uncertified bundle (D-126): the bundle is written
+/// whole or not at all.
+fn cert_bundle_for(
+    a: &pipeline::Analyzed,
+    lir: &lattice_lir::LirProgram,
+    providers: &[String],
+) -> Option<Vec<u8>> {
+    use lattice_vm::container::is_cert_claiming;
+    let (exec_core, _validation) = a.execution_cores();
+    let origins: std::collections::HashMap<&str, &lattice_ast::core::CoreFn> = exec_core
+        .functions
+        .iter()
+        .map(|f| (f.hash.hex.as_str(), f))
+        .collect();
+    let discharged: std::collections::HashMap<&str, &pipeline::DischargedObligation> = a
+        .discharged
+        .iter()
+        .map(|d| (d.cert_hash.as_str(), d))
+        .collect();
+    let mut receipts = Vec::new();
+    for (fi, lf) in lir.functions.iter().enumerate() {
+        let mut sites: Vec<(u32, u32)> = Vec::new();
+        for region in &lf.regions {
+            let mut ordinal = 0u32;
+            for instr in &region.instrs {
+                if is_cert_claiming(instr) {
+                    sites.push((region.id, ordinal));
+                    ordinal += 1;
+                }
+            }
+        }
+        if sites.is_empty() {
+            continue;
+        }
+        let origin = origins.get(lf.core_hash.hex.as_str())?;
+        let origin_certs: Vec<&lattice_ast::core::CertRef> = origin
+            .regions
+            .iter()
+            .flat_map(|r| r.instrs.iter())
+            .filter_map(|i| i.cert.as_ref())
+            .collect();
+        if origin_certs.len() != sites.len() {
+            return None;
+        }
+        for (cert_ref, (region_id, ordinal)) in origin_certs.into_iter().zip(sites) {
+            let d = discharged.get(cert_ref.hash.as_str())?;
+            receipts.push(lattice_vm::cert_ser::CertReceipt {
+                core_function: lf.core_hash.hex.clone(),
+                obligation: d.obligation,
+                kind: d.kind.clone(),
+                goal: d.goal.clone(),
+                cert: d.cert.clone(),
+                cert_hash: lattice_vm::cert_ser::receipt_hash(&d.goal, &d.cert).ok()?,
+                lir_function: fi as u32,
+                lir_region: region_id,
+                lir_ordinal: ordinal,
+            });
+        }
+    }
+    let data = lattice_vm::cert_ser::CertBundleData {
+        core_functions: a
+            .core
+            .functions
+            .iter()
+            .map(|f| f.hash.hex.clone())
+            .collect(),
+        providers: providers.to_vec(),
+        erased_from: lir
+            .functions
+            .iter()
+            .map(|f| f.core_hash.hex.clone())
+            .collect(),
+        lemmas: a.lemma_facts.clone(),
+        receipts,
+    };
+    lattice_vm::cert_ser::encode_bundle(&data).ok()
+}
+
 fn build_bundle(args: &Args) -> Result<i32, CliError> {
     let out = args
         .value("o")
@@ -729,25 +808,40 @@ fn build_bundle(args: &Args) -> Result<i32, CliError> {
         Ok(value) => value,
         Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
     };
+    let providers = provider_set(&a);
+    // The §11.4 certificate bundle (D-96): one receipt per cert-claiming
+    // instruction, so a reader holding no Core program re-checks the
+    // discharges instead of trusting the opcode names. A program whose
+    // receipts cannot be paired completely fails the build (D-126): there
+    // is no uncertified form to fall back to, and a partial bundle is
+    // never written either.
+    let Some(certs) = cert_bundle_for(&a, &lir, &providers) else {
+        return Ok(report_one(
+            &a.path,
+            &a.src,
+            &bundle_diagnostic(
+                "certificate bundle could not be assembled completely for this program; \
+                 refusing to write an uncertified bundle (§11.4)",
+            )
+            .with_subcode("CERT_BUNDLE"),
+            args.flag("json"),
+        ));
+    };
     let claim = Claim {
-        canonical_hash: core_program_hash(&a.core),
+        canonical_hash: core_program_hash(&a.core, &providers),
         lir_hash: lir.hash().hex,
         manifest_hash: lattice_vm::container::manifest_hash(&st.manifest),
         caps: st.manifest.capabilities.clone(),
-        // A certificate bundle is the §11.4 PCC payload `verify-bundle` reads;
-        // this producer writes the executable container, whose claims the reader
-        // re-derives from the payload itself.
-        has_bundle: false,
+        has_bundle: true,
     };
     // The payload is the executable program, not the source it was derived from:
     // a reader then decodes and validates linearly instead of running the frontend
-    // (`docs/BENCH.md` §2.16). The container, the claims and the mask are the same
-    // for both forms (`docs/DIRECTION.md` §11).
+    // (`docs/perf/BENCH.md` §2.16); the source form is not read (D-126).
     let payload = match lattice_vm::container::payload_of_lir(&lir) {
         Ok(p) => p,
         Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
     };
-    let container = lattice_vm::container::Container::new(claim, payload);
+    let container = lattice_vm::container::Container::new_certified(claim, payload, certs);
     let bytes = container.encode();
     if let Err(e) = std::fs::write(&out, &bytes) {
         return Err(io_error(&out, "write", &e));
@@ -911,25 +1005,20 @@ fn float_to_integer(f: f64, bits: u8, signed: bool) -> Option<i128> {
 fn value_for(ty: &LirTy, text: &str) -> Result<lattice_vm::value::Value, String> {
     use lattice_vm::value::Value;
     match ty {
-        LirTy::Float { bits } => {
+        LirTy::Float { kind } => {
             let f = text
                 .parse::<f64>()
-                .map_err(|_| format!("cannot read `{text}` as `f{bits}`"))?;
-            let rounded = match bits {
-                32 => {
-                    let narrowed = f as f32;
-                    if f.is_finite() && narrowed.is_infinite() {
-                        return Err(format!("`{text}` is outside the range of `f32`"));
-                    }
-                    narrowed as f64
-                }
-                64 => f,
-                _ => {
-                    return Err(format!(
-                        "cannot read `{text}` as unsupported float `f{bits}`"
-                    ))
-                }
-            };
+                .map_err(|_| format!("cannot read `{text}` as `{}`", kind.name()))?;
+            // Rounded once to the entry's own format; a finite input that
+            // overflows it is refused rather than silently becoming an
+            // infinity the caller never asked for.
+            let rounded = kind.round(f);
+            if f.is_finite() && rounded.is_infinite() {
+                return Err(format!(
+                    "`{text}` is outside the range of `{}`",
+                    kind.name()
+                ));
+            }
             Ok(Value::float(rounded))
         }
         LirTy::Bool => match text {
@@ -1463,7 +1552,7 @@ fn cmd_test_acceptance(suite: &str, numbers: &[usize], json: bool) -> Result<i32
 ///
 /// `All` is the default: the project has three ways to answer the same question —
 /// the interpreter, the interpreter with machine code on, and the native backend —
-/// and a test nobody compared is a test that was not verified (docs/DIRECTION.md
+/// and a test nobody compared is a test that was not verified (docs/design/DIRECTION.md
 /// §3.1, D-70). Leaving one of the three out has to be an explicit request.
 ///
 /// The single-executor modes are not a weakening of that rule: `vm` is the
@@ -1606,7 +1695,7 @@ fn jit_verdict(name: &str, jit: &Option<VmAnswer>, steps: u64) -> Verdict {
 /// One executor's answer, normalized so that three of them can be compared
 /// pairwise: did it pass, what did it print, and — when it rejected — which
 /// diagnostic. The diagnostic is compared by code, subcode and message because a
-/// trap is an answer too (`docs/JIT.md` §7): an overflow that machine code wraps
+/// trap is an answer too (`docs/perf/JIT.md` §7): an overflow that machine code wraps
 /// and the interpreter traps is a divergence, not a difference of reporting.
 struct Observed {
     executor: &'static str,
@@ -2036,7 +2125,7 @@ impl NativeSide {
     /// function of the program, the triple and the FP contract: the third executor
     /// is the expensive one (≈285 ms of a 305 ms `lat test`, all of it clang), and
     /// paying it once per distinct program instead of once per run is a cost fix,
-    /// not a weaker comparison (`docs/JIT.md` §7.2).
+    /// not a weaker comparison (`docs/perf/JIT.md` §7.2).
     fn prepare(
         a: &pipeline::Analyzed,
         lir: &LirProgram,
@@ -2250,7 +2339,7 @@ impl NativeSide {
         // signatures, so the *linked executable* is cacheable too. That is what
         // makes the third executor free on a re-run: a gate that runs the same
         // program twice pays clang once, and an unchanged test file pays it never
-        // (`docs/JIT.md` §7.2).
+        // (`docs/perf/JIT.md` §7.2).
         let key = lattice_ast::hash::hash_bytes(
             format!("{}\0{}\0{}", self.clang.display(), self.key, src).as_bytes(),
         )
@@ -2498,7 +2587,7 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
         let mut vm_printed: (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
         // The interpreter is the oracle, so its machine says so: machine code is
         // on by default and a VM that quietly ran it would be comparing the
-        // second executor against itself (`docs/JIT.md` §7).
+        // second executor against itself (`docs/perf/JIT.md` §7).
         let vm = if backend.runs_vm() {
             let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(rs.caps.clone());
             machine.disable_jit();
@@ -2617,7 +2706,7 @@ fn cmd_view(args: &Args) -> Result<i32, CliError> {
         // The middle layer, made observable: Core → LIR is where ghost erasure
         // can drop a value the backend still needs (D-28). `format --ssmf` shows
         // Core, `build` shows LLVM; without this there was no way to see the
-        // layer in between except `LAT_DUMP_ERASE` on stderr (`docs/DEBUGGING.md`).
+        // layer in between except `LAT_DUMP_ERASE` on stderr (`docs/tools/DEBUGGING.md`).
         let (lir, templates) = match erase_for_view(&a) {
             Ok(value) => value,
             Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
@@ -2683,11 +2772,27 @@ fn cmd_view(args: &Args) -> Result<i32, CliError> {
             .collect::<Vec<_>>()
             .join(", ");
         let rets = f.rets.iter().map(type_text).collect::<Vec<_>>().join(", ");
+        // The materialised cost triple (§4.7, COST-AUTO §3): declared bounds
+        // as written, derived ones as synthesised — after materialisation
+        // the two are indistinguishable, which is the point.
+        let cost = if f.cost.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "  cost({})",
+                f.cost
+                    .iter()
+                    .map(|(d, t)| format!("{d} <= {t}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
         println!(
-            "fn {}({}) -> {}  [{} regions, kind {}]",
+            "fn {}({}) -> {}{}  [{} regions, kind {}]",
             f.name,
             params,
             if rets.is_empty() { "()".into() } else { rets },
+            cost,
             f.regions.len(),
             kind_text(&f.kind)
         );
@@ -2702,7 +2807,7 @@ fn lir_text(t: &lattice_lir::lir::LirTy) -> String {
         LirTy::Unit => "()".into(),
         LirTy::Bool => "bool".into(),
         LirTy::Int { bits, signed } => format!("{}{bits}", if *signed { "i" } else { "u" }),
-        LirTy::Float { bits } => format!("f{bits}"),
+        LirTy::Float { kind } => kind.name().to_string(),
         LirTy::Ptr { to, mutable } => {
             format!("&{}{}", if *mutable { "mut " } else { "" }, lir_text(to))
         }
@@ -2801,6 +2906,10 @@ fn cmd_mask(args: &Args) -> Result<i32, CliError> {
 }
 
 fn cmd_doc(args: &Args) -> Result<i32, CliError> {
+    let path = input(args)?.to_string();
+    if std::path::Path::new(&path).is_dir() {
+        return cmd_doc_dir(args, &path);
+    }
     let a = load(args)?;
     if a.failed() {
         return Ok(report(&a, args.flag("json"), args.flag("first")));
@@ -2808,7 +2917,8 @@ fn cmd_doc(args: &Args) -> Result<i32, CliError> {
     let Some(ex) = &a.expansion else {
         return Ok(REJECTED);
     };
-    let entries = doc::extract(&ex.items, &a.src);
+    let mut entries = doc::extract(&ex.items, &a.src);
+    doc::apply_core_cost(&mut entries, &a.core.functions);
     let md = doc::to_markdown(&entries);
     match args.value("o") {
         None => print!("{md}"),
@@ -2827,8 +2937,68 @@ fn cmd_doc(args: &Args) -> Result<i32, CliError> {
     Ok(OK)
 }
 
+/// `lat doc <dir> -o <out>` (§13): render every `.lat` module under a
+/// directory tree (the `std/` form) to `<out>/<relative path>.md`, mirroring
+/// the tree. Files are analysed in sorted order and the first broken module
+/// stops the run with its diagnostics — a partial tree is never reported as
+/// success. `-o` is required here: concatenated stdout for a tree would be
+/// unusable, and the §15.2 form spells `-o` as part of the command.
+fn cmd_doc_dir(args: &Args, dir: &str) -> Result<i32, CliError> {
+    let Some(out) = args.value("o") else {
+        return Err(usage_error("`doc` on a directory needs `-o <dir>`"));
+    };
+    let root = std::path::Path::new(dir);
+    let mut files = Vec::new();
+    collect_lat_files(root, &mut files);
+    files.sort();
+    if files.is_empty() {
+        return Err(usage_error(&format!(
+            "`doc`: no `.lat` files under `{dir}`"
+        )));
+    }
+    std::fs::create_dir_all(out).map_err(|e| format!("lat: cannot create `{out}`: {e}"))?;
+    for file in &files {
+        let path = file.to_string_lossy().to_string();
+        let a = pipeline::analyze_file(&path, &pipeline::Options::default())
+            .map_err(|e| io_error(&path, "read", &e))?;
+        if a.failed() {
+            return Ok(report(&a, args.flag("json"), args.flag("first")));
+        }
+        let Some(ex) = &a.expansion else {
+            return Ok(REJECTED);
+        };
+        let mut entries = doc::extract(&ex.items, &a.src);
+        doc::apply_core_cost(&mut entries, &a.core.functions);
+        let md = doc::to_markdown(&entries);
+        let rel = file.strip_prefix(root).unwrap_or(file.as_path());
+        let out_path = std::path::Path::new(out).join(rel).with_extension("md");
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("lat: cannot create {}: {e}", parent.display()))?;
+        }
+        std::fs::write(&out_path, &md)
+            .map_err(|e| format!("lat: cannot write {}: {e}", out_path.display()))?;
+        println!("wrote {}", out_path.display());
+    }
+    Ok(OK)
+}
+
+fn collect_lat_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_lat_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "lat") {
+            out.push(path);
+        }
+    }
+}
+
 /// `--types --write` may not write a rewrite it cannot prove
-/// (`docs/TYPES.md` §3 C item 2). The proof is the one the mode promises: the
+/// (`docs/design/TYPES.md` §3 C item 2). The proof is the one the mode promises: the
 /// rewritten program has the same SSMF, byte for byte, and `lat check` is still
 /// clean. When either fails, the alias edits are dropped and every finding is
 /// reported with the reason — a refusal, not a silent partial rewrite.
@@ -2925,10 +3095,14 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
         return Ok(OK);
     }
     let src = std::fs::read_to_string(&path).map_err(|e| io_error(&path, "read", &e))?;
-    // `--derived` / `--contracts` are the *semantic* modes (`docs/TYPES.md` §3
+    // `--derived` / `--contracts` are the *semantic* modes (`docs/design/TYPES.md` §3
     // D/E): they write the parts the pipeline already knows into the source. The
     // default path stays the token-stream formatter, which by construction only
-    // moves whitespace.
+    // moves whitespace. `--sizes` is separate from both: it rewrites numeric
+    // literals to their suffixed spelling (`1000` → `1K`), in whichever path
+    // runs (`docs/design/COST-AUTO.md` §5).
+    let sizes = args.flag("sizes");
+    let fmt_opts = format::FormatOptions { sizes };
     let opts = rewrite::Options {
         derived: args.flag("derived"),
         contracts: args.flag("contracts"),
@@ -2938,6 +3112,20 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
         let mut outcome = rewrite::rewrite(&src, opts);
         if opts.types {
             outcome = checked_aliases(&path, &src, opts, outcome, args);
+        }
+        if sizes && outcome.refused.is_none() {
+            let formatted = format::format_source_with(&outcome.text, fmt_opts);
+            if formatted.text != outcome.text {
+                outcome.changes.push(rewrite::Change {
+                    kind: rewrite::ChangeKind::Sizes,
+                    line: 1,
+                    function: String::new(),
+                    why: "numeric literals rewritten with `K`/`M`/`G`/`Ki`/`Mi`/`Gi` \
+                          suffixes (`--sizes`)"
+                        .to_string(),
+                });
+                outcome.text = formatted.text;
+            }
         }
         let report = rewrite::report(&path, &outcome, !outcome.changes.is_empty());
         if args.flag("check") {
@@ -2950,7 +3138,7 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
             // Only a change the mode is willing to make is a rejection: a
             // finding it has already refused to name (``blocked``) is reported
             // above, but `--check` may not demand a rewrite the same run would
-            // decline to write (`docs/TYPES.md` §3 C item 2).
+            // decline to write (`docs/design/TYPES.md` §3 C item 2).
             let findings = outcome.changes.len()
                 + outcome.types.iter().filter(|f| f.blocked.is_none()).count();
             if findings == 0 {
@@ -2961,7 +3149,7 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
                 "FORMAT",
                 format!(
                     "`{path}` is not in the normal form: {} change(s) and {} type finding(s) \
-                     (`constraints` in docs/TYPES.md §3 B/C)",
+                     (`constraints` in docs/design/TYPES.md §3 B/C)",
                     outcome.changes.len(),
                     outcome.types.len()
                 ),
@@ -2981,7 +3169,7 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
         print!("{}", outcome.text);
         return Ok(OK);
     }
-    let formatted = format::format_source(&src);
+    let formatted = format::format_source_with(&src, fmt_opts);
     if args.flag("check") {
         if formatted.text == src {
             return Ok(OK);
@@ -3127,10 +3315,14 @@ fn cmd_conformance(args: &Args) -> Result<i32, CliError> {
     } else {
         "unchecked"
     };
-    let unchecked: Vec<String> = [report.native_skipped.clone(), report.gamma_skipped.clone()]
-        .into_iter()
-        .flatten()
-        .collect();
+    let unchecked: Vec<String> = [
+        report.native_skipped.clone(),
+        report.gamma_skipped.clone(),
+        report.aarch64_skipped.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     if args.flag("json") {
         let doc = json_object(vec![
             ("command", Json::Str("conformance".into())),
@@ -3140,6 +3332,7 @@ fn cmd_conformance(args: &Args) -> Result<i32, CliError> {
             ("passed", Json::Int(report.passed() as i64)),
             ("failed", Json::Int(report.failed() as i64)),
             ("native_checked", Json::Int(report.native_checked as i64)),
+            ("aarch64_compiled", Json::Bool(report.aarch64_compiled)),
             (
                 "unchecked",
                 json_array(unchecked.iter().map(|u| Json::Str(u.clone())).collect()),
@@ -3179,6 +3372,11 @@ fn cmd_conformance(args: &Args) -> Result<i32, CliError> {
         if report.native_skipped.is_none() {
             println!("LLVM: {} native cases compared", report.native_checked);
         }
+        if report.aarch64_compiled {
+            println!(
+                "AArch64: matrix IR compiles for aarch64-linux-gnu (compile only; not executed)"
+            );
+        }
         for c in failures.iter().take(20) {
             println!(
                 "  FAIL {} {} {:?}: expected {}, got {}",
@@ -3212,6 +3410,9 @@ fn cmd_replay(args: &Args) -> Result<i32, CliError> {
     let a = load(args)?;
     if a.failed() {
         return Ok(report(&a, false, false));
+    }
+    if let Some(code) = refuse_unverified_ffi(&a, "replay") {
+        return Ok(code);
     }
     let entry = match args.value("entry") {
         Some(e) => e.to_string(),
@@ -3284,11 +3485,43 @@ fn cmd_verify_bundle(args: &Args) -> Result<i32, CliError> {
         Ok(c) => c,
         Err(d) => return Ok(report_diagnostic(&d, false)),
     };
+    // Without a key the §11.4 TCB check runs — and for a LIR-form bundle that
+    // check *is* the certificate bundle (D-96): receipts re-checked against
+    // their goals, chained to the declared Core program, covering every
+    // cert-claiming instruction. `establish_trust` already refuses a
+    // cert-less bundle on this branch (D-126), so the `None` arm is defence
+    // in depth; a payload that is not LIR is refused by `payload_lir`.
+    let certs = container.certs.clone();
+    let check = |claim: &Claim, payload: &[u8]| -> Result<(), Diagnostic> {
+        let program = lattice_vm::container::payload_lir(payload)?;
+        let Some(bytes) = &certs else {
+            return Err(bundle_diagnostic(
+                "LIR bundle without a certificate bundle cannot establish trust",
+            )
+            .with_subcode("NO_BUNDLE"));
+        };
+        lattice_vm::container::verify_cert_bundle(claim, &program, bytes)
+    };
     let trust = match key {
         Some(pk) => lattice_vm::container::Trust::Pubkey(pk),
-        None => lattice_vm::container::Trust::Tcb(&lattice_vm::container::NoTcb),
+        None => lattice_vm::container::Trust::Tcb(&check),
     };
-    match lattice_vm::container::establish_trust(&container, trust) {
+    // §11.4: with a key the signature alone establishes trust. Without one the
+    // full TCB step runs — the certificates above *plus* the capability mask
+    // against the manifest resolved for this bundle (the same upward search
+    // `run` uses, §1.2; no manifest found means the default manifest, which
+    // allows nothing, so a bundle declaring capabilities outside a project is
+    // refused `E8002` rather than trusted blind). D-38.
+    let outcome = if key.is_some() {
+        lattice_vm::container::establish_trust(&container, trust)
+    } else {
+        match settings_for(args) {
+            Ok(st) => lattice_vm::container::verify(&container, trust, &st.manifest, &[])
+                .map(|verified| verified.by),
+            Err(d) => Err(d),
+        }
+    };
+    match outcome {
         Ok(by) => {
             println!("{path}: bundle trust established ({by:?})");
             Ok(OK)
@@ -3562,5 +3795,44 @@ mod tests {
             mutable: false,
         };
         assert!(value_for(&ptr, "1").is_err());
+    }
+
+    #[test]
+    fn the_provider_set_enters_the_program_hash_and_nothing_else_changes() {
+        // Rule 4: two roots differing only in the provider they name are
+        // different binaries. The bodies below are identical text except the
+        // clause value, and both call the same method on the bound `fs`:
+        // linking follows method calls, so a provider whose `Fs` impl is
+        // never called is not linked and the clause reads as "does not
+        // implement" — the bodies must not be the difference.
+        // Block 8 puts the construction inside the clause, so the cores
+        // differ as well; the set is still recorded beside the hash (and
+        // beside the lockfile fingerprint) as `kind=<written expression>`.
+        let with = |clause: &str| {
+            format!(
+                "use std::sim::fs::Fs;\nuse std::sim::fs::file;\nuse std::sim::fs::mem;\nuse std::sim::fs::tmp_dir;\n\npub fn main() -> i64\n  {clause}\n  eff(fs) cost(time <= 65536, work <= 65536, mem <= 65536)\n{{\n  let mut data: own Vec[u8] = Vec::new();\n  data.push(7u8);\n  let w1 = match fs.write(\"x.txt\", &data) {{ Result::Ok(_) => 0u64, Result::Err(_) => 1u64 }};\n  data.free();\n  fs.free();\n  if w1 == 0u64 {{ 0 }} else {{ 1 }}\n}}\n"
+            )
+        };
+        let a = pipeline::analyze(
+            "a.lat",
+            &with("provides(fs = mem(file(\"a\", 1u64), file(\"b\", 1u64), file(\"c\", 1u64), file(\"d\", 1u64)))"),
+            &pipeline::Options::default(),
+        );
+        let b = pipeline::analyze(
+            "b.lat",
+            &with("provides(fs = tmp_dir())"),
+            &pipeline::Options::default(),
+        );
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
+        assert!(b.diagnostics.is_empty(), "{:?}", b.diagnostics);
+        assert_eq!(
+            provider_set(&a),
+            vec!["fs=mem(file(\"a\", 1u64), file(\"b\", 1u64), file(\"c\", 1u64), file(\"d\", 1u64))".to_string()]
+        );
+        assert_eq!(provider_set(&b), vec!["fs=tmp_dir()".to_string()]);
+        assert_ne!(
+            core_program_hash(&a.core, &provider_set(&a)),
+            core_program_hash(&b.core, &provider_set(&b))
+        );
     }
 }

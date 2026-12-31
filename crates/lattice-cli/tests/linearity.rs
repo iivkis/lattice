@@ -81,7 +81,7 @@ fn a_copy_tuple_from_a_call_is_not_consumed() {
         "copy_tuple",
         r#"
 pub fn pair() -> (u64, u64)
-  eff() cost(time <= 2, work <= 2, mem = 0)
+  eff() cost(time <= 4, work <= 4, mem = 0)
 {
   (1, 2)
 }
@@ -152,13 +152,13 @@ fn a_tuple_with_an_owned_component_is_read_once() {
         "mixed_tuple",
         r#"
 pub fn mk() -> (own StringBuf[16], u64)
-  eff() cost(time <= 4, work <= 4, mem = 0)
+  eff() cost(time <= 8, work <= 8, mem = 0)
 {
   (StringBuf::new(), 3)
 }
 
 pub fn take() -> u64
-  eff() cost(time <= 8, work <= 8, mem = 0)
+  eff() cost(time <= 16, work <= 16, mem = 0)
 {
   let (s, n) = mk();
   s.free();
@@ -264,7 +264,8 @@ fn a_trait_method_result_is_not_consumed() {
         "trait_method",
         r#"
 pub trait Counter {
-  fn total(&self) -> u64;
+  fn total(&self) -> u64
+    eff() cost(time <= 2, work <= 2, mem = 0);
 }
 
 pub struct C { n: u64 }
@@ -296,7 +297,7 @@ fn a_builtin_result_is_not_consumed() {
         r#"
 pub fn twice(a: u64, b: u64) -> u64
   requires a <= b
-  eff() cost(time <= 8, work <= 8, mem = 0)
+  eff() cost(time <= 16, work <= 16, mem = 0)
 {
   let m = mid(a, b);
   let d = m - a;
@@ -485,4 +486,72 @@ pub fn f() -> i64
 "#,
         "VIEW_EXPIRY",
     );
+}
+
+#[test]
+fn a_mutating_method_on_a_field_updates_the_field() {
+    // The receiver of `self.inner.bump(..)` is a projection of `self`: the
+    // callee's exit writeback lands in the projected copy's slot, so without
+    // a rebuild the parent aggregate keeps the old field and the mutation
+    // vanishes — on the VM, while native (which can address the field)
+    // kept it. The rebuild makes the call reach the value the source
+    // denotes on every executor (D-79's receiver half).
+    let src = r#"
+pub struct C { pub at: u64 }
+
+pub trait B {
+  fn bump(&mut self, by: u64) -> u64
+    eff() cost(time <= 16, work <= 16, mem = 0);
+}
+
+impl B for C {
+  fn bump(&mut self, by: u64) -> u64
+    eff() cost(time <= 8, work <= 8, mem = 0)
+  {
+    self.at = self.at + by;
+    self.at
+  }
+}
+
+#[derive(Free)]
+pub struct Wrap { pub inner: C }
+
+impl B for Wrap {
+  fn bump(&mut self, by: u64) -> u64
+    eff() cost(time <= 16, work <= 16, mem = 0)
+  {
+    self.inner.bump(by)
+  }
+}
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  let mut w = Wrap { inner: C { at: 10u64 } };
+  let n = w.bump(5u64);
+  if n == 15u64 && w.inner.at == 15u64 { 0 } else { 1 }
+}
+"#;
+    let p = scratch("field_receiver", src);
+    let o = Command::new(BIN)
+        .args(["check", p.to_str().unwrap()])
+        .output()
+        .expect("run lat check");
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    let run = Command::new(BIN)
+        .args(["run", p.to_str().unwrap()])
+        .output()
+        .expect("run lat");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "0");
 }

@@ -66,22 +66,29 @@ fn the_suites_1_to_4_table_holds() {
             why: "borrowing and len() do not consume Str; this fixture is not an escape negative",
         },
         // Closure capture matrix (§4.5). Both fixtures *call* the closure, and a
-        // closure is a `FnPtr` value with no executor in this build, so the
-        // verdict is the refusal of the call (D-93, D-108). What the fixtures
-        // still measure is the capture itself: `Fn` vs `move` is decided while
-        // the closure literal is lowered, before the call, and the negative
-        // control `capture_mut_no_move.lat` keeps `E2007/CAPTURE` honest.
+        // closure literal is compiled into a real function, so the verdict is a
+        // clean check — the execution half is `a_captured_closure_runs_on_both
+        // _executors` below, which runs the same two files. What the fixtures
+        // measure is the capture itself: `Fn` vs `move` is decided while the
+        // closure literal is lowered, and the negative control
+        // `capture_mut_no_move.lat` keeps `E2007/CAPTURE` honest.
         Row {
             file: "capture_fn.lat",
-            exit: 1,
-            want: "E5006/FNPTR_UNEXECUTED",
-            why: "a read-only capture is `Fn`; calling it has no executor (D-93)",
+            exit: 0,
+            want: "",
+            why: "a read-only capture is `Fn` and the closure is callable (D-93)",
         },
         Row {
             file: "capture_move.lat",
-            exit: 1,
-            want: "E5006/FNPTR_UNEXECUTED",
-            why: "`move` capture by value is accepted; calling it has no executor (D-93)",
+            exit: 0,
+            want: "",
+            why: "`move` capture by value is accepted and the closure is callable (D-93)",
+        },
+        Row {
+            file: "capture_run.lat",
+            exit: 0,
+            want: "",
+            why: "the execution half: both capture shapes called through the value (D-93)",
         },
         Row {
             file: "capture_mut_no_move.lat",
@@ -120,6 +127,73 @@ fn the_suites_1_to_4_table_holds() {
         bad.is_empty(),
         "the suites 1–4 table is out of date (corpus/suite1_4/README.md):\n{}",
         bad.join("\n")
+    );
+}
+
+/// §4.5's capture matrix, executed (D-93): a closure literal is compiled into a
+/// real function whose leading parameters are its captures, so a call through
+/// the value — `Fn` or `move` — runs on the VM *and* natively, and the two
+/// answers agree. The checked-only verdict above is not enough on its own: a
+/// program that checks and then computes something else is exactly the defect
+/// D-93 recorded.
+#[test]
+fn a_captured_closure_runs_on_both_executors() {
+    // Each fixture called through its own entry: both return `f(5) + f(6)` = 21.
+    for (file, entry) in [("capture_fn.lat", "twice"), ("capture_move.lat", "consume")] {
+        let p = corpus().join("suite1_4").join(file);
+        let o = lat(&["run", p.to_str().unwrap(), "--entry", entry, "--arg", "5"]);
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{file}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(stdout(&o).trim(), "21", "{file}: the capture answer");
+    }
+
+    // The same two shapes behind one `main`, so a native build can run them:
+    // `twice(5) + consume(5)` = 42.
+    let p = corpus().join("suite1_4/capture_run.lat");
+    let vm = lat(&["run", p.to_str().unwrap(), "--arg", "5"]);
+    assert_eq!(
+        vm.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&vm.stderr)
+    );
+    assert_eq!(stdout(&vm).trim(), "42", "the VM's capture answer");
+
+    let exe = lattice_tool::scratch::base()
+        .join(format!("lat-suite14-capture-{}.native", std::process::id()));
+    let build = lat(&[
+        "build",
+        p.to_str().unwrap(),
+        "--target",
+        "llvm",
+        "-o",
+        exe.to_str().unwrap(),
+    ]);
+    if build.status.code() != Some(0) {
+        let text = format!(
+            "{}{}",
+            stdout(&build),
+            String::from_utf8_lossy(&build.stderr)
+        );
+        assert!(
+            text.contains("no C compiler"),
+            "the native build failed for a reason other than a missing toolchain: {text}"
+        );
+        eprintln!("native: skipped: no C compiler on PATH");
+        return;
+    }
+    let run = Command::new(&exe)
+        .arg("5")
+        .status()
+        .expect("run the native program");
+    assert_eq!(
+        run.code(),
+        Some(42),
+        "the native answer must match the VM's 42"
     );
 }
 

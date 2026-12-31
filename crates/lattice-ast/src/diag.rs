@@ -68,7 +68,7 @@ pub enum ErrorCode {
     Disconnected,
     TrapSite,
     /// §8 `E7014 TYPE_FORM`: a signature/field type is neither atomic nor an
-    /// applied `type` name (`docs/TYPES.md` §3 B).
+    /// applied `type` name (`docs/design/TYPES.md` §3 B).
     TypeForm,
     // E8xxx
     Bundle,
@@ -206,6 +206,13 @@ impl ErrorCode {
             Vendor => "E8005",
             Fetch => "E8006",
         }
+    }
+
+    /// The variant named by a diagnostic code string (`"E4002"`), if the
+    /// taxonomy has one — the inverse of [`ErrorCode::code`]. Lives here,
+    /// with the table it inverts, so consumers never re-spell all 59 arms.
+    pub fn from_code_str(code: &str) -> Option<ErrorCode> {
+        Self::ALL.iter().copied().find(|c| c.code() == code)
     }
 
     pub fn name(self) -> &'static str {

@@ -7,8 +7,12 @@
 # single `cargo test -p … --test …` / one `lat run`), and run this once before a
 # commit.
 #
-#   scripts/gates.sh            all gates (~2 minutes warm)
-#   scripts/gates.sh --quick    the cheap subset (~15 s): build, fmt, clippy,
+#   scripts/gates.sh            all gates (~100 s warm, 2-core sandbox)
+#   scripts/gates.sh --smoke    exec scripts/smoke.sh (~10 s warm): every crate's unit
+#                               tests, the gate's own bookkeeping, one invariant per area,
+#                               fmt, and one `lat test` suite — the tier for a poke, not
+#                               for a commit (it says what it leaves out)
+#   scripts/gates.sh --quick    the cheap subset (~25 s warm): build, fmt, clippy,
 #                               VM unit tests, audit-repo, native-check
 #   GATE_TIMEOUT=60 ...         per-step limit (default 240 s); a step that hits
 #                               it stops the run, because a hung binary pins a
@@ -24,32 +28,24 @@
 # minutes; the ceiling is now inside `run()`, so a caller that passes 600 is
 # refused with the reason instead of being obeyed.
 #
-# The profile of the full run on this machine (2 cores, warm target directory),
-# so the cost is not a surprise. After the suite runner was deduplicated and
-# parallelised:
+# The profile of the full run (2 cores, warm target directory), so the cost
+# is not a surprise. Measured 2026-12-30 in the sandbox, after the dev
+# profile moved to `opt-level = 1` (root `Cargo.toml`): 101 s total —
+# workspace tests 48 s (every CLI test spawns a `lat` process; at
+# `opt-level = 0` the same step measured 159 s on this machine, the
+# `derive` binary alone 5.3 s -> 1.5 s, one `lat run scripts/vecbuf.lat`
+# 110 ms -> 53 ms), semantic suites 19 s, clippy 16 s, cli-inventory 8 s,
+# the rest ≤ 3 s each. `--quick` is 25 s warm here (clippy dominates it).
+# The suite runner deduplication (67 checks over 38 distinct targets, each
+# run once on a pool of `LAT_SUITE_JOBS` workers, default one per core) and
+# the dropped duplicate VM-only run are already in these numbers; on the
+# author's hardware the pre-`opt-level = 1` warm run measured 89 s.
 #
-#   workspace tests    ~55 s   every CLI test spawns a `lat` process (it also
-#                              runs the VM unit tests, so the full profile does
-#                              not run them twice); the test
-#                              binaries already run two at a time (`cargo test`
-#                              defaults to one thread per core, which measures at
-#                              the floor here: `--test-threads=1/2/4/8` on
-#                              `--test derive` is 20.0/9.7/10.9/10.4 s)
-#   semantic suites    ~23 s   was ~190 s before the runner deduplicated the
-#                              targets: the 33 suites name 67 checks over 38
-#                              distinct targets, so each target now runs once
-#                              and the checks run on a pool of `LAT_SUITE_JOBS`
-#                              workers (default: one per core, `1` = serial)
-#   vm unit tests        ~7 s   (quick profile only)
-#   cli-inventory        ~6 s
-#   build                ~4 s
-#   audit/native/cross/conformance/fmt   ≤ 2 s each
-#
-# Full profile warm, measured after the duplicate VM run was dropped: 89 s total
-# (build 1 s, fmt 1 s, clippy 1 s, workspace tests 54 s, audit/native/cross ≤ 2 s
-# each, semantic suites 23 s, cli-inventory 6 s, conformance ≤ 1 s).
-#
-# A cold target directory adds the build: ~2 min for the workspace in debug.
+# A cold target directory adds the compile: ~100 s for
+# `cargo build --workspace` and ~175 s to compile and link every test
+# target in the sandbox — the cold workspace-test step (compile + run)
+# lands at ~225 s, under the 300 s ceiling. (At `opt-level = 0` on the
+# author's hardware that step was 151 s: 87 s of `rustc`, 64 s of running.)
 # A run that is much slower than this is not the gate set — check for leftovers
 # first (`ps -eo pid,etimes,pcpu,args --sort=-pcpu | head`). Two orphaned test
 # binaries from a killed run have been observed holding both cores at 80 % and
@@ -57,10 +53,7 @@
 #
 # What is *not* free: the two heavy steps run the same targets twice by design
 # (`cargo test --workspace` for every target, then the §16 suites for their own
-# evidence), and both saturate two cores, so overlapping them buys nothing. The
-# remaining lever is building the tool at `opt-level = 1`, which makes each `lat`
-# invocation ~3x faster (40 ms -> 14 ms on `scripts/vecbuf.lat`) but needs a
-# separate profile and target directory, so it is not on by default.
+# evidence), and both saturate two cores, so overlapping them buys nothing.
 #
 # Targeted alternatives while iterating (what to reach for instead):
 #   cargo test --offline -p lattice-vm --lib strbuf       # one module, < 1 s
@@ -91,22 +84,149 @@ cd "$root" || exit 1
 
 export PATH="$HOME/.local/bin:$PATH"
 
+# Steps run under setsid (their own process group) so the watchdog and the
+# INT/TERM trap can kill a hung step's whole tree, not just its leader.
+have_setsid=0
+command -v setsid >/dev/null 2>&1 && have_setsid=1
+
 # One run at a time in one checkout. A second `gates.sh` does not fail loudly: it
 # blocks on Cargo's target-directory lock with no output at all, which is
 # indistinguishable from a hang — and that is exactly what an interrupted run
 # leaves behind (the runner dies, its `cargo test` children keep the lock). The
 # lock is held by an open descriptor, so it is released when this process dies.
+# Hung steps die whole. Every step runs in its own process group (setsid),
+# and the watchdog enforcing the per-step limit signals the group, so a
+# timeout takes cargo, the test binaries and the lat processes they spawn
+# with it. Bare `timeout` signals only its direct child: the grandchildren
+# used to survive both timeouts and Ctrl-C, holding both cores - and, via
+# the inherited lock fd, this checkout's flock - into the next run, which
+# then measured the scheduler instead of the code. INT/TERM trap into the
+# same group kill. Only SIGKILL of gates.sh itself escapes every trap; the
+# next invocation then finds the lock held with no gates.sh alive, reaps the
+# holders' groups and retries once (see the flock block below).
 lock="${TMPDIR:-/tmp}/lattice-gates-$(printf '%s' "$root" | cksum | cut -d' ' -f1).lock"
 exec 9>"$lock" || exit 4
 if ! flock -n 9; then
-    echo "gates: another run in this checkout holds $lock" >&2
-    echo "gates: wait for it, or stop it — a longer timeout does not help:" >&2
-    echo "gates:   ps -eo pid,etimes,args | grep -E 'gates.sh|cargo' | grep -v grep" >&2
-    exit 4
+    # A SIGKILLed predecessor could not trap, so its step tree may still hold
+    # the lock through the inherited fd 9. If no gates.sh is alive, the
+    # holders are those orphans: reap their process groups and retry once.
+    # A live gates.sh is a real concurrent run - hands off, exit 4 below.
+    live_run=1
+    if command -v pgrep >/dev/null 2>&1; then
+        live_run=0
+        # Exclude ourselves, our subshells (same cmdline, ppid == $$) and our
+        # ancestors: a CI wrapper or `bash -c "... gates.sh ..."` parent
+        # carries the string in its cmdline but is not a concurrent run.
+        ancestors=" $$ "
+        ap=$$
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            pp=$(ps -o ppid= -p "$ap" 2>/dev/null | tr -d ' ')
+            case "$pp" in ""|0|1) break ;; esac
+            ancestors="$ancestors$pp "
+            ap=$pp
+        done
+        for p in $(pgrep -f 'gates\.sh' 2>/dev/null); do
+            case " $ancestors " in *" $p "*) continue ;; esac
+            pp=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+            # Empty ppid: the candidate died between pgrep and ps. Our own
+            # command-substitution subshells (same cmdline) do exactly that,
+            # and a dead candidate is not a live run.
+            [ -z "$pp" ] && continue
+            [ "$pp" = "$$" ] && continue
+            live_run=1
+            break
+        done
+    fi
+    if [ "$live_run" = 0 ]; then
+        mypgid=$(ps -o pgid= -p "$$" | tr -d ' ')
+        holders=""
+        for fd in /proc/[0-9]*/fd/*; do
+            [ "$(readlink "$fd" 2>/dev/null)" = "$lock" ] || continue
+            pid=${fd#/proc/}; pid=${pid%%/*}
+            [ "$pid" = "$$" ] && continue
+            case " $holders " in *" $pid "*) continue ;; esac
+            holders="$holders $pid"
+        done
+        if [ -n "$holders" ]; then
+            echo "gates: lock held by orphans of a killed run (pids:$holders); reaping" >&2
+            # Group-kill only when the holder leads its group (a setsid'd
+            # step tree): a holder sitting in someone else's group - a
+            # watchdog sleep in the supervisor's group, say - gets a pid
+            # kill, never a group kill that could take the harness with it.
+            for pid in $holders; do
+                pg=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
+                if [ -n "$pg" ] && [ "$pg" = "$pid" ] && [ "$pg" != "$mypgid" ] && [ "$pg" != "1" ]; then
+                    kill -TERM -"$pg" 2>/dev/null
+                else
+                    kill -TERM "$pid" 2>/dev/null
+                fi
+            done
+            sleep 3
+            for pid in $holders; do
+                pg=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
+                if [ -n "$pg" ] && [ "$pg" = "$pid" ] && [ "$pg" != "$mypgid" ] && [ "$pg" != "1" ]; then
+                    kill -KILL -"$pg" 2>/dev/null
+                else
+                    kill -KILL "$pid" 2>/dev/null
+                fi
+            done
+            sleep 1
+        fi
+    fi
+    if ! flock -n 9; then
+        echo "gates: another run in this checkout holds $lock" >&2
+        echo "gates: wait for it, or stop it — a longer timeout does not help:" >&2
+        echo "gates:   ps -eo pid,etimes,args | grep -E 'gates.sh|cargo' | grep -v grep" >&2
+        exit 4
+    fi
 fi
+
+# Kill the running step's whole process group, watchdog included. On INT/TERM
+# the exit traps below turn the signal into an exit, and the EXIT trap does
+# the reap; on normal exit both globals are already empty. This is what makes
+# an interrupted run leave nothing behind for the next one to trip over.
+cur_pgid=
+cur_watchdog=
+cleanup() {
+    if [ -n "${cur_watchdog:-}" ]; then
+        kill -TERM -"$cur_watchdog" 2>/dev/null
+    fi
+    if [ -n "${cur_pgid:-}" ]; then
+        kill -TERM -"$cur_pgid" 2>/dev/null
+        sleep 2
+        kill -KILL -"$cur_pgid" 2>/dev/null
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 quick=0
 [ "${1:-}" = "--quick" ] && quick=1
+# `--smoke` is not a smaller version of this script: it is the tier below it
+# (`scripts/smoke.sh`, ~10 s warm), whose whole point is a different list of
+# steps rather than a shorter one. Forwarding keeps one entry point.
+if [ "${1:-}" = "--smoke" ]; then
+    exec bash "$(dirname "$0")/smoke.sh" "${@:2}"
+fi
+
+# Rule (2026-12-31): the heavy profiles are CI's job. Locally only the light
+# tiers run — `--smoke` (9 s cold, 0 s cached) or a single test file — because a
+# full run measured 186 s warm and 264 s cold here before D-138/D-137, and a
+# prompt that waits three minutes is a prompt that gets skipped. CI runs the
+# whole thing itself (`.github/workflows/ci.yml`): `scripts/test-parallel.sh`,
+# one build and then the test binaries in a pool of workers, so nothing is lost
+# by keeping the heavy profile off the laptop.
+#
+#   bash scripts/gates.sh --smoke               # the local tier
+#   GATES_FULL=1 bash scripts/gates.sh          # override, deliberately
+if [ "${CI:-}" = "" ] && [ "${GATES_FULL:-0}" != 1 ]; then
+    echo "gates: the $( [ "$quick" = 1 ] && echo '`--quick`' || echo 'full' ) profile is CI's job — it measured 186 s warm, 264 s cold here before D-138/D-137." >&2
+    echo "       locally: bash scripts/gates.sh --smoke   (9 s cold, 0 s if nothing changed)" >&2
+    echo "       one file: cargo test --offline -p lattice-cli --test places   (1.2 s)" >&2
+    echo "       override: GATES_FULL=1 bash scripts/gates.sh" >&2
+    exit 2
+fi
 
 lat=target/debug/lat
 pass=0
@@ -144,8 +264,35 @@ run() {
         echo "... $name: compiling, limit ${limit}s (a cold target directory is minutes)"
     fi
     start=$(date +%s)
-    timeout "$limit" "$@" >"$log" 2>&1
-    rc=$?
+    if [ "$have_setsid" = 1 ]; then
+        # Own session/process group per step: the watchdog signals the group,
+        # so a timeout reaps the step's whole tree (see the header note).
+        # The marker file is how a fired watchdog becomes exit status 124,
+        # the same code `timeout` used to report.
+        local fired
+        fired=$(mktemp)
+        rm -f "$fired"   # mktemp creates it; existence is the watchdog's signal
+        setsid "$@" >"$log" 2>&1 &
+        cur_pgid=$!
+        # 9>&- : the watchdog and its sleep must not inherit the lock fd, or
+        # a killed gates.sh leaves a sleeping watchdog holding the lock for
+        # the whole limit with no step tree left to reap.
+        setsid env _glimit="$limit" _gpgid="$cur_pgid" _gfired="$fired" bash -c 'sleep "$_glimit"; : >"$_gfired"; kill -TERM -"$_gpgid" 2>/dev/null; sleep 5; kill -KILL -"$_gpgid" 2>/dev/null' 9>&- &
+        cur_watchdog=$!
+        wait "$cur_pgid" 2>/dev/null
+        rc=$?
+        kill -TERM -"$cur_watchdog" 2>/dev/null
+        wait "$cur_watchdog" 2>/dev/null
+        # Reap any group survivor that ignored TERM (or outlived the leader).
+        kill -KILL -"$cur_pgid" 2>/dev/null
+        cur_pgid=
+        cur_watchdog=
+        [ -e "$fired" ] && rc=124
+        rm -f "$fired"
+    else
+        timeout "$limit" "$@" >"$log" 2>&1
+        rc=$?
+    fi
     if [ "$rc" -eq 0 ]; then
         status=ok
         pass=$((pass + 1))
@@ -214,7 +361,14 @@ if [ "$quick" -eq 1 ]; then
 fi
 
 if [ "$quick" -eq 0 ]; then
-    run_slow "workspace tests" cargo test --workspace --offline --all-targets
+    # `cargo test` runs test **binaries** one at a time and only parallelises the
+    # tests inside one binary, so this step used to sum the long poles instead of
+    # overlapping them: `reactor_driver` waits on loopback sockets (2 000
+    # partial-header connections after D-138, was 10 000), while `cli` and
+    # `stdlib_link` spawn many short `lat` processes. `test-parallel.sh` builds
+    # every target once and then runs the binaries on a pool — 118 targets in
+    # 71.3 s on CI after D-138 (52931524715), 74.6 s before it.
+    run_slow "workspace tests" bash scripts/test-parallel.sh
 fi
 
 run "audit-repo" "$lat" audit-repo
@@ -225,7 +379,7 @@ run "native-check (vm == llvm)" bash scripts/native-check.sh
 run "cross (vm == native)" bash scripts/cross-check.sh
 # Девять бенчмарков тремя способами — это **выборка**, и здесь она так и названа.
 # Улика «на каждой форме» — матрица по операциям в `workspace tests`
-# (`crates/lattice-vm/tests/op_semantics.rs`, `docs/JIT.md` §7.2): 13 операций и 6
+# (`crates/lattice-vm/tests/op_semantics.rs`, `docs/perf/JIT.md` §7.2): 13 операций и 6
 # предикатов на решётке 13 × 13 операндов, в машинном коде против интерпретатора,
 # со сравнением текста ловушки и числа шагов. Выборка ловит то, чего матрица не
 # видит по построению, — соединения: рёбра, кадры, арену, границы `Vec` — и

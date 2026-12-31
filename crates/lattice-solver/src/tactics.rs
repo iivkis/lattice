@@ -127,6 +127,12 @@ impl SolveOutcome {
 
 /// Run one obligation to a verdict.
 pub fn solve(ob: &Obligation) -> SolveOutcome {
+    let outcome = solve_inner(ob);
+    solve_log_record(ob, &outcome);
+    outcome
+}
+
+fn solve_inner(ob: &Obligation) -> SolveOutcome {
     if ob.goal.monoid.is_some() {
         return match &ob.axiom {
             Some(axiom) => certify(ob, ProofCert::AxiomApp(axiom.clone())),
@@ -204,6 +210,208 @@ pub fn solve(ob: &Obligation) -> SolveOutcome {
                 "`cost` obligation is missing its cost certificate",
             )),
         },
+    }
+}
+
+/// Discharge log for the ordering experiment (`docs/design/ML.md` A): one JSON line
+/// per obligation when `LAT_SOLVE_LOG=<path>` is set, nothing otherwise. The
+/// log never changes a verdict - the matrix below is computed after the real
+/// solve, standalone, and only recorded. Counterfactual by construction: any
+/// ordering policy can be replayed against `attempts` offline.
+static SOLVE_LOG: std::sync::OnceLock<
+    Option<std::sync::Mutex<std::io::LineWriter<std::fs::File>>>,
+> = std::sync::OnceLock::new();
+
+fn solve_log() -> Option<&'static std::sync::Mutex<std::io::LineWriter<std::fs::File>>> {
+    SOLVE_LOG
+        .get_or_init(|| {
+            let path = std::env::var_os("LAT_SOLVE_LOG")?;
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .ok()?;
+            Some(std::sync::Mutex::new(std::io::LineWriter::new(file)))
+        })
+        .as_ref()
+}
+
+/// Feature schema v1 (`docs/design/ML.md` §2): all integers, extracted from the goal
+/// alone. A ranker adopted from this experiment consumes exactly this vector.
+const SOLVE_FEATURES: [&str; 17] = [
+    "n_hyp",
+    "n_atoms",
+    "hyp_terms",
+    "concl_terms",
+    "n_ranges",
+    "n_int_ranges",
+    "range_lo",
+    "range_hi",
+    "max_coeff_bits",
+    "concl_const_bits",
+    "summary_len",
+    "bit_obligations",
+    "has_sep",
+    "has_cost",
+    "has_set",
+    "has_arr",
+    "stmt_len",
+];
+
+fn bit_len(x: u128) -> u64 {
+    if x == 0 {
+        0
+    } else {
+        (128 - x.leading_zeros()) as u64
+    }
+}
+
+fn goal_features(ob: &Obligation) -> [u64; 17] {
+    let goal = &ob.goal;
+    let mut atoms = std::collections::BTreeSet::new();
+    let mut hyp_terms = 0u64;
+    let mut max_coeff_bits = 0u64;
+    for h in &goal.hypotheses {
+        hyp_terms += h.expr.coeffs.len() as u64;
+        for (var, coeff) in &h.expr.coeffs {
+            atoms.insert(var.as_str());
+            max_coeff_bits = max_coeff_bits.max(bit_len(coeff.unsigned_abs()));
+        }
+    }
+    let mut concl_terms = 0u64;
+    for (var, coeff) in &goal.conclusion.expr.coeffs {
+        concl_terms += 1;
+        atoms.insert(var.as_str());
+        max_coeff_bits = max_coeff_bits.max(bit_len(coeff.unsigned_abs()));
+    }
+    let _ = SOLVE_FEATURES;
+    [
+        goal.hypotheses.len() as u64,
+        atoms.len() as u64,
+        hyp_terms,
+        concl_terms,
+        goal.ranges.len() as u64,
+        goal.ranges.values().filter(|r| r.integer).count() as u64,
+        goal.ranges.values().filter(|r| r.lo.is_some()).count() as u64,
+        goal.ranges.values().filter(|r| r.hi.is_some()).count() as u64,
+        max_coeff_bits,
+        bit_len(goal.conclusion.expr.constant.unsigned_abs()),
+        goal.summary_len as u64,
+        ob.bit.bits.len() as u64,
+        u64::from(ob.sep.is_some()),
+        u64::from(ob.cost.is_some()),
+        u64::from(!ob.set_facts.is_empty()),
+        u64::from(ob.arr.is_some()),
+        (goal.statement.len() / 16) as u64,
+    ]
+}
+
+/// FNV-1a over the goal's canonical structure: the group-split key for the
+/// offline experiment (`docs/design/ML.md` §2). Stable across runs and processes,
+/// unlike `DefaultHasher`.
+fn goal_key(ob: &Obligation) -> String {
+    let goal = &ob.goal;
+    let mut text = String::new();
+    for h in &goal.hypotheses {
+        for (var, coeff) in &h.expr.coeffs {
+            text.push_str(var);
+            text.push('=');
+            text.push_str(&coeff.to_string());
+            text.push(',');
+        }
+        text.push_str(&h.expr.constant.to_string());
+        text.push(';');
+    }
+    text.push('|');
+    for (var, coeff) in &goal.conclusion.expr.coeffs {
+        text.push_str(var);
+        text.push('=');
+        text.push_str(&coeff.to_string());
+        text.push(',');
+    }
+    text.push_str(&goal.conclusion.expr.constant.to_string());
+    for (name, range) in &goal.ranges {
+        text.push_str(&format!("|{name}:{range:?}"));
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn solve_log_record(ob: &Obligation, outcome: &SolveOutcome) {
+    use std::io::Write as _;
+    let Some(log) = solve_log() else {
+        return;
+    };
+    let mut attempts = String::from("null");
+    // The cascade whose order is in question is `auto()`'s, and expansion
+    // routes most arithmetic obligations to it as `lia` (plus `arr` with no
+    // array model attached). The matrix follows the route, not the label:
+    // explicit certificate tactics (bit/set/sep/cong/cost) run no search.
+    let to_auto = matches!(ob.kind, Tactic::Auto | Tactic::Lia)
+        || (ob.kind == Tactic::Arr && ob.arr.is_none());
+    if to_auto && ob.goal.product.is_none() && ob.goal.monoid.is_none() {
+        let mut budget = Budget::new(ob.budget_steps);
+        let t = std::time::Instant::now();
+        let decide_out = match decide(&ob.goal, &mut budget) {
+            LiaResult::Proved(cert) => {
+                if certify(ob, cert).is_proved() {
+                    "proved"
+                } else {
+                    "fail"
+                }
+            }
+            LiaResult::Counterexample(_) => "ce",
+            LiaResult::Rejected(_) => "fail",
+        };
+        let decide_steps = budget.used;
+        let decide_ns = t.elapsed().as_nanos() as u64;
+        let t = std::time::Instant::now();
+        let bit_out = match prove_bit(&ob.goal, &ob.bit.bits) {
+            Ok(cert) => {
+                if certify(ob, cert).is_proved() {
+                    "proved"
+                } else {
+                    "fail"
+                }
+            }
+            Err(_) => "fail",
+        };
+        let bit_steps = ob.bit.bits.len() as u64;
+        let bit_ns = t.elapsed().as_nanos() as u64;
+        let mut budget2 = Budget::new(ob.budget_steps);
+        let t = std::time::Instant::now();
+        let unroll_out = match unroll(&ob.goal, &ob.bit, &mut budget2) {
+            Ok(cert) => {
+                if certify(ob, cert).is_proved() {
+                    "proved"
+                } else {
+                    "fail"
+                }
+            }
+            Err(_) => "fail",
+        };
+        let unroll_steps = budget2.used;
+        let unroll_ns = t.elapsed().as_nanos() as u64;
+        attempts = format!(
+            "{{\"decide\":[\"{decide_out}\",{decide_steps},{decide_ns}],\"bit\":[\"{bit_out}\",{bit_steps},{bit_ns}],\"unroll\":[\"{unroll_out}\",{unroll_steps},{unroll_ns}]}}"
+        );
+    }
+    let feats: Vec<String> = goal_features(ob).iter().map(u64::to_string).collect();
+    let line = format!(
+        "{{\"v\":1,\"tactic\":\"{}\",\"proved\":{},\"product\":{},\"budget\":{},\"key\":\"{}\",\"f\":[{}],\"attempts\":{attempts}}}\n",
+        ob.kind.name(),
+        outcome.is_proved(),
+        ob.goal.product.is_some(),
+        ob.budget_steps,
+        goal_key(ob),
+        feats.join(","),
+    );
+    if let Ok(mut writer) = log.lock() {
+        let _ = writer.write_all(line.as_bytes());
     }
 }
 

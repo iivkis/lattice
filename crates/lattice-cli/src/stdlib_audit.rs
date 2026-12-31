@@ -1,8 +1,9 @@
 //! §12.4 conformance of the standard library, as `lat audit-repo` measures it.
 //!
 //! Conformance (suite 26, §16) asks three things of every public `core`/`std`
-//! item: a signature reachable by `GET_SIGNATURE`, an `#[example]` program, and
-//! `cost`/`eff` numbers that are *validated* rather than merely declared. The
+//! item: a signature reachable by `GET_SIGNATURE`, an example program under
+//! `examples/` (D-131), and `cost`/`eff` numbers that are *validated* rather
+//! than merely declared. The
 //! first is the index's job (`lattice_tool::stdlib_index`), and this module adds
 //! the other two.
 //!
@@ -37,6 +38,9 @@ use lattice_tool::stdlib_index::{Entry, Index};
 use crate::pipeline::{self, Options};
 
 /// Every §12.4 check `lat audit-repo` makes about `stdlib/core` and `stdlib/std`.
+///
+/// Examples are files under `examples/` beside `stdlib/` (D-131), so the
+/// checks take that directory from the library root.
 pub fn checks(stdlib: &Path) -> Vec<Check> {
     let index = match lattice_tool::stdlib_index::build(stdlib) {
         Ok(index) => index,
@@ -49,6 +53,7 @@ pub fn checks(stdlib: &Path) -> Vec<Check> {
             }]
         }
     };
+    let examples_dir = stdlib.parent().unwrap_or(stdlib).join("examples");
     let functions: Vec<&Entry> = index
         .entries
         .iter()
@@ -56,11 +61,125 @@ pub fn checks(stdlib: &Path) -> Vec<Check> {
         .collect();
     vec![
         example_coverage(&functions),
-        examples_check(stdlib, &index),
+        examples_check(&examples_dir, &index),
         clause_declarations(&functions),
         contract_vacuity(stdlib),
+        proof_debt(stdlib),
         cost_and_eff(stdlib, &functions),
     ]
+}
+
+/// Every public function has an example file — the §12.4 half that makes
+/// `GET_EXAMPLE` answer for the surface a program actually calls.
+fn example_coverage(functions: &[&Entry]) -> Check {
+    let missing: Vec<String> = functions
+        .iter()
+        .filter(|e| e.example.is_none())
+        .map(|e| e.path())
+        .collect();
+    Check {
+        id: "stdlib-examples",
+        claim: "every public `core`/`std` function has an example file under `examples/` (§12.4)"
+            .into(),
+        ok: missing.is_empty(),
+        detail: if !missing.is_empty() {
+            format!(
+                "{} of {} functions have no example file: {}",
+                missing.len(),
+                functions.len(),
+                list(&missing)
+            )
+        } else {
+            format!("{} functions, each with an example file", functions.len())
+        },
+    }
+}
+
+/// Run one example the way a user would: check it, then execute `main` in the
+/// VM and return the integer it produces. Shared with `lat example`, so the
+/// audit and the command cannot disagree about what "runs" means.
+pub(crate) fn evaluate_example(path: &str, program: &str) -> Result<i128, String> {
+    let analyzed = pipeline::analyze(path, program, &Options::default());
+    if let Some(d) = analyzed.diagnostics.first() {
+        return Err(d.message.clone());
+    }
+    let (lir, _) = crate::erase_checked_for_execution(&analyzed).map_err(|d| d.message)?;
+    let mut machine = lattice_vm::machine::Machine::new(&lir);
+    let outcome = machine.run("main", Vec::new()).map_err(|d| d.message)?;
+    match outcome.rets.as_slice() {
+        [lattice_vm::value::Value::Int(n)] => Ok(*n),
+        other => Err(format!(
+            "`main` returned {} value(s), not the single integer an example answers with",
+            other.len()
+        )),
+    }
+}
+
+/// Each example is a complete program that checks, runs, and returns the answer
+/// its header declares. An example that does not check is worse than none: it
+/// teaches the wrong thing and `GET_EXAMPLE` would hand it out. One that checks
+/// but returns another value is a false claim about the library (D-131 L2).
+fn examples_check(examples_dir: &Path, index: &Index) -> Check {
+    // Each example is an independent analysis and run (~100 of them, D-138).
+    // Run them in bounded parallel chunks; results are collected in chunk order
+    // so the diagnostic list stays deterministic.
+    let examples: Vec<&Entry> = index
+        .entries
+        .iter()
+        .filter(|e| e.example.is_some())
+        .collect();
+    let count = examples.len();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 8);
+    let chunk_size = count.div_ceil(workers).max(1);
+    let mut chunks: Vec<Vec<String>> = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for group in examples.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut bad = Vec::new();
+                for entry in group {
+                    let item = entry.path();
+                    let file = lattice_tool::examples::file_for(examples_dir, &item);
+                    let expected = match lattice_tool::examples::check_header(examples_dir, &item) {
+                        Ok(expected) => expected,
+                        Err(e) => {
+                            bad.push(e);
+                            continue;
+                        }
+                    };
+                    let program = entry.example.clone().unwrap_or_default();
+                    match evaluate_example(&file.display().to_string(), &program) {
+                        Ok(answer) if answer == expected => {}
+                        Ok(answer) => bad.push(format!(
+                            "{item}: `main` returns {answer}, the header says `expect: exit {expected}`"
+                        )),
+                        Err(message) => bad.push(format!("{item}: {message}")),
+                    }
+                }
+                bad
+            }));
+        }
+        for handle in handles {
+            chunks.push(handle.join().expect("example check thread"));
+        }
+    });
+    let bad: Vec<String> = chunks.into_iter().flatten().collect();
+    Check {
+        id: "stdlib-example-checks",
+        claim: "every example file checks, runs, and returns the answer its header declares (§13, D-131)"
+            .into(),
+        ok: bad.is_empty() && count > 0,
+        detail: if !bad.is_empty() {
+            format!("{} of {} examples fail: {}", bad.len(), count, list(&bad))
+        } else if count == 0 {
+            "no example files in the library at all".into()
+        } else {
+            format!("{count} examples, each checked, run, and answering as declared")
+        },
+    }
 }
 
 /// Runtime entries that hand out memory. A `mem = 0` claim must not reach one:
@@ -79,129 +198,45 @@ const ALLOCATING_BUILTINS: &[&str] = &[
     "__lat_str_concat",
 ];
 
-/// Functions whose `#[example]` cannot exist yet, each with the open deviation
-/// that blocks it. An exemption is *named* and counted in the check's detail, so
-/// it stays visible: this is not a whitelist of "do not care".
-const EXAMPLE_BLOCKED: &[(&str, &str)] = &[
-    ("std::search::linear_search", "D-30"),
-    ("std::search::binary_search", "D-30"),
-    ("std::sort::swap_at", "D-30"),
-    ("std::sort::argmin", "D-30"),
-    ("std::sort::selection_sort", "D-30"),
-    // A digest is an `Arr[u8, 32]`, and the length of a returned array does not
-    // survive the call (D-30) while a multi-value return has no cross-module ABI
-    // (D-55): `sha256` is the byte form, `sha256_word` is what a program reads.
-    ("core::hash::sha256", "D-30/D-55"),
-];
+// The six functions that used to be exempt here (the `Arr[u32, n]`
+// search/sort five and `core::hash::sha256`) carry examples since D-30
+// closed: the implicit const generic is substituted at the call site, so a
+// program calling them checks. There is no exemption list any more — a
+// missing example is a missing example.
 
-/// Every public function has an `#[example]` — the §12.4 half that makes
-/// `GET_EXAMPLE` answer for the surface a program actually calls.
-fn example_coverage(functions: &[&Entry]) -> Check {
-    let mut missing: Vec<String> = Vec::new();
-    let mut blocked: Vec<String> = Vec::new();
-    for entry in functions.iter().filter(|e| e.example.is_none()) {
-        let path = entry.path();
-        match EXAMPLE_BLOCKED.iter().find(|(p, _)| *p == path) {
-            // `Arr[u32, n]` cannot be instantiated at a call site (D-30), so a
-            // program that calls this function does not check: the example that
-            // §12.4 wants cannot be written until the const generic is
-            // substituted.
-            Some((_, why)) => blocked.push(format!("{path} ({why})")),
-            None => missing.push(path),
-        }
-    }
-    Check {
-        id: "stdlib-examples",
-        claim: "every public `core`/`std` function carries an `#[example]` program (§12.4)".into(),
-        ok: missing.is_empty(),
-        detail: if !missing.is_empty() {
-            format!(
-                "{} of {} functions have no `#[example]`: {}",
-                missing.len(),
-                functions.len(),
-                list(&missing)
-            )
-        } else if blocked.is_empty() {
-            format!("{} functions, each with an example", functions.len())
-        } else {
-            format!(
-                "{} of {} functions have an example; {} cannot have one yet: {}",
-                functions.len() - blocked.len(),
-                functions.len(),
-                blocked.len(),
-                list(&blocked)
-            )
-        },
-    }
-}
-
-/// Each example is a complete program the checker accepts. An example that does
-/// not compile is worse than none: it teaches the wrong thing and `GET_EXAMPLE`
-/// would hand it out.
-fn examples_check(stdlib: &Path, index: &Index) -> Check {
-    let mut bad = Vec::new();
-    let mut count = 0usize;
-    for entry in index.entries.iter().filter(|e| e.example.is_some()) {
-        count += 1;
-        let program = entry.example.clone().unwrap_or_default();
-        let path = format!("{}::{} #[example]", entry.module, entry.name);
-        let analyzed = pipeline::analyze(&path, &program, &Options::default());
-        if let Some(d) = analyzed.diagnostics.first() {
-            bad.push(format!("{}: {}", entry.path(), d.message));
-        }
-    }
-    let _ = stdlib;
-    Check {
-        id: "stdlib-example-checks",
-        claim: "every `#[example]` program parses and checks (§13: `audit-repo` validates them)"
-            .into(),
-        ok: bad.is_empty() && count > 0,
-        detail: if !bad.is_empty() {
-            format!(
-                "{} of {} examples do not check: {}",
-                bad.len(),
-                count,
-                list(&bad)
-            )
-        } else if count == 0 {
-            "no `#[example]` in the library at all".into()
-        } else {
-            format!("{count} examples, each accepted by `lat check`")
-        },
-    }
-}
-
-/// `eff(...)` and all three `cost` dimensions are declared. A missing dimension
-/// is a hole in the contract, not a default: §4.7 gives no meaning to an
-/// omitted one.
+/// `eff(...)` is declared, and every cost dimension resolves — explicitly,
+/// or by synthesis (COST-AUTO §4): a missing dimension or a written
+/// `time <= auto` is a derivation the checker owes, not a hole. Whether the
+/// derivation exists is `lat check`'s question (E4008 at a `pub` lib
+/// boundary); this audit, which reads one file at a time, can only count
+/// how much of the library the synthesiser carries, and print the number.
 fn clause_declarations(functions: &[&Entry]) -> Check {
     let mut bad = Vec::new();
+    let mut synthesised = 0usize;
     for entry in functions {
         let mut problems = Vec::new();
         if entry.eff.is_none() {
             problems.push("no `eff(...)`");
         }
         for dim in ["time", "work", "mem"] {
-            if !entry.cost.iter().any(|(d, _)| d == dim) {
-                problems.push(match dim {
-                    "time" => "no `time` bound",
-                    "work" => "no `work` bound",
-                    _ => "no `mem` bound",
-                });
+            match entry.cost.iter().find(|(d, _)| d == dim) {
+                Some((_, text)) if text.trim() == "auto" => synthesised += 1,
+                Some(_) => {}
+                None => synthesised += 1,
             }
         }
         if !problems.is_empty() {
             bad.push(format!("{}: {}", entry.path(), problems.join(", ")));
         }
     }
+    let total = functions.len();
     Check {
         id: "stdlib-clauses",
-        claim: "every public function declares `eff` and `cost(time, work, mem)` (§4.7)".into(),
+        claim: "every public function declares `eff` and resolves `cost(time, work, mem)` — explicitly or by synthesis (§4.7, COST-AUTO §4)".into(),
         ok: bad.is_empty(),
         detail: if bad.is_empty() {
             format!(
-                "{} functions, all with an effect set and a cost triple",
-                functions.len()
+                "{total} functions, all with an effect set and a resolved cost triple ({synthesised} dimensions synthesised)"
             )
         } else {
             format!(
@@ -215,9 +250,10 @@ fn clause_declarations(functions: &[&Entry]) -> Check {
 
 /// How much of the written contract surface says `true`.
 ///
-/// `lat fmt --contracts` materialises the clauses a function left out as `true`
-/// — never stronger than their absence — so the number of clauses says nothing
-/// on its own: a library of 199 `requires true` enforces nothing. This check
+/// `lat fmt --contracts` drops clauses written as `true` — their absence means
+/// the same — so what this counts is what authors actually wrote, and the number
+/// of clauses says nothing on its own: a library of 199 `requires true`
+/// enforces nothing. This check
 /// publishes the share, because that share is the thing to watch while
 /// contracts are being written: it is a *metric with a verdict of "measured"*,
 /// not a policy (no threshold is declared, so none is invented here).
@@ -272,6 +308,139 @@ fn contract_vacuity(stdlib: &Path) -> Check {
     }
 }
 
+/// The verification-debt registry of TESTING.md §5 (D-128 T0), as far as the
+/// audit can measure it today.
+///
+/// Five statuses classify a library's obligations: *proved*, *synthesised*,
+/// *vacuous*, *taken on faith* and *property-tested*. This check publishes the
+/// ones it can count from the parsed library, and says which it cannot:
+///
+/// * taken on faith — `extern` items, `unsafe` functions and `#[bind]`/
+///   `#[foreign]` functions: nothing checks their bodies, so their contracts are
+///   trusted, and a debt that the library must cover with tests.
+/// * vacuous — `requires`/`ensures` written as `true` (the same count as
+///   `contract-vacuity`, which is not a debt by itself but must not be read as
+///   proof).
+/// * property-tested — `#[test]` functions.
+/// * synthesised — published by `stdlib-clauses`, which resolves the cost
+///   dimensions this registry does not repeat.
+/// * proved — **not published**: the judge's per-clause status is not exposed to
+///   the audit yet, so this check does not claim a proved count.
+///
+/// The check passes when every file parses, so the counts are measurements. It
+/// has no threshold: a debt is recorded, not policed (TESTING.md §5, metric
+/// before gate).
+fn proof_debt(stdlib: &Path) -> Check {
+    let mut files = Vec::new();
+    collect_lat(stdlib, &mut files);
+    files.sort();
+    let mut debt = Debt::default();
+    let mut unreadable = Vec::new();
+    for path in &files {
+        let Ok(src) = std::fs::read_to_string(path) else {
+            unreadable.push(format!("{}: unreadable", path.display()));
+            continue;
+        };
+        let out = lattice_parser::parse_program(0, &src);
+        if let Some(d) = out.diagnostics.first() {
+            unreadable.push(format!("{}: {}", path.display(), d.message));
+            continue;
+        }
+        debt.scan(&out.program.items);
+    }
+    let vacuous = debt.requires.1 + debt.ensures.1;
+    let clauses = debt.requires.0 + debt.ensures.0;
+    Check {
+        id: "proof-debt",
+        claim: "the verification-debt registry (TESTING.md §5, D-128 T0) publishes what is taken on faith, vacuous and property-tested; `proved` is not yet measured"
+            .into(),
+        ok: unreadable.is_empty(),
+        detail: if !unreadable.is_empty() {
+            format!(
+                "{} files do not parse, so the registry is not measurable: {}",
+                unreadable.len(),
+                list(&unreadable)
+            )
+        } else {
+            format!(
+                "taken on faith: {} extern items, {} unsafe functions, {} `#[bind]`/`#[foreign]` functions; vacuous: {vacuous} of {clauses} clauses; property-tested: {} `#[test]` functions; proved: not published yet (the judge's per-clause status is not exposed to the audit)",
+                debt.extern_items, debt.unsafe_fns, debt.bound_fns, debt.tests
+            )
+        },
+    }
+}
+
+/// The counts `proof_debt` reports, gathered over every item of a library file.
+#[derive(Default)]
+struct Debt {
+    extern_items: usize,
+    unsafe_fns: usize,
+    bound_fns: usize,
+    tests: usize,
+    /// `(total, true)` for `requires` and `ensures`, as `count_clauses` counts them.
+    requires: (usize, usize),
+    ensures: (usize, usize),
+}
+
+impl Debt {
+    fn scan(&mut self, items: &[lattice_ast::surface::Item]) {
+        use lattice_ast::surface::{ImplItem, ItemKind, TraitItem};
+        for item in items {
+            match &item.kind {
+                ItemKind::Fn(f) => {
+                    self.free_function(item, f);
+                }
+                ItemKind::Extern(block) => self.extern_items += block.items.len(),
+                ItemKind::Mod(m) => {
+                    if let Some(items) = &m.items {
+                        self.scan(items);
+                    }
+                }
+                ItemKind::Trait(t) => {
+                    for it in &t.items {
+                        if let TraitItem::Fn(f) = it {
+                            self.clauses(&f.clauses);
+                        }
+                    }
+                }
+                ItemKind::Impl(i) => {
+                    for it in &i.items {
+                        if let ImplItem::Fn(f) = it {
+                            self.clauses(&f.clauses);
+                            self.unsafe_fns += usize::from(f.is_unsafe);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A free function carries its `unsafe` and its attributes on the item.
+    fn free_function(
+        &mut self,
+        item: &lattice_ast::surface::Item,
+        f: &lattice_ast::surface::FnDecl,
+    ) {
+        self.clauses(&f.clauses);
+        self.unsafe_fns += usize::from(f.is_unsafe);
+        if item
+            .attrs
+            .iter()
+            .any(|a| matches!(a.name(), "bind" | "foreign"))
+        {
+            self.bound_fns += 1;
+        }
+        if item.attrs.iter().any(|a| a.name() == "test") {
+            self.tests += 1;
+        }
+    }
+
+    fn clauses(&mut self, clauses: &lattice_ast::surface::Clauses) {
+        count_fn_clauses(clauses, &mut self.requires, &mut self.ensures);
+    }
+}
+
 /// Every `.lat` under `dir`, recursively.
 fn collect_lat(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -287,6 +456,29 @@ fn collect_lat(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
+/// Count one function's `requires`/`ensures`: total, and those written `true`.
+fn count_fn_clauses(
+    clauses: &lattice_ast::surface::Clauses,
+    r: &mut (usize, usize),
+    e: &mut (usize, usize),
+) {
+    use lattice_ast::surface::{ExprKind, Lit};
+    let is_true =
+        |x: &lattice_ast::surface::Expr| matches!(&x.kind, ExprKind::Lit(Lit::Bool(true)));
+    for clause in &clauses.requires {
+        r.0 += 1;
+        if is_true(clause) {
+            r.1 += 1;
+        }
+    }
+    for clause in &clauses.ensures {
+        e.0 += 1;
+        if is_true(clause) {
+            e.1 += 1;
+        }
+    }
+}
+
 /// `(total, `true`)` for `requires` and `ensures`, over every function the items
 /// declare — private ones too: a vacuous contract is vacuous wherever it is.
 fn count_clauses(
@@ -294,30 +486,11 @@ fn count_clauses(
     requires: &mut (usize, usize),
     ensures: &mut (usize, usize),
 ) {
-    use lattice_ast::surface::{ExprKind, ImplItem, ItemKind, Lit, TraitItem};
-    fn add(
-        clauses: &lattice_ast::surface::Clauses,
-        r: &mut (usize, usize),
-        e: &mut (usize, usize),
-    ) {
-        let is_true =
-            |x: &lattice_ast::surface::Expr| matches!(&x.kind, ExprKind::Lit(Lit::Bool(true)));
-        for clause in &clauses.requires {
-            r.0 += 1;
-            if is_true(clause) {
-                r.1 += 1;
-            }
-        }
-        for clause in &clauses.ensures {
-            e.0 += 1;
-            if is_true(clause) {
-                e.1 += 1;
-            }
-        }
-    }
+    use lattice_ast::surface::{ImplItem, ItemKind, TraitItem};
+
     for item in items {
         match &item.kind {
-            ItemKind::Fn(f) => add(&f.clauses, requires, ensures),
+            ItemKind::Fn(f) => count_fn_clauses(&f.clauses, requires, ensures),
             ItemKind::Mod(m) => {
                 if let Some(items) = &m.items {
                     count_clauses(items, requires, ensures);
@@ -326,14 +499,14 @@ fn count_clauses(
             ItemKind::Trait(t) => {
                 for it in &t.items {
                     if let TraitItem::Fn(f) = it {
-                        add(&f.clauses, requires, ensures);
+                        count_fn_clauses(&f.clauses, requires, ensures);
                     }
                 }
             }
             ItemKind::Impl(i) => {
                 for it in &i.items {
                     if let ImplItem::Fn(f) = it {
-                        add(&f.clauses, requires, ensures);
+                        count_fn_clauses(&f.clauses, requires, ensures);
                     }
                 }
             }
@@ -377,31 +550,56 @@ fn cost_and_eff(stdlib: &Path, functions: &[&Entry]) -> Check {
     let mut violated: Vec<String> = Vec::new();
     let mut seen = 0usize;
     let mut template: Vec<String> = Vec::new();
-    let mut core_by_file: BTreeMap<String, Vec<CoreFn>> = BTreeMap::new();
+    // A nested module (`std/ser/json`) lives inside its parent's file, so the
+    // path is shortened until a file exists: `std/ser/json.lat`, then
+    // `std/ser.lat`. Lower each distinct file once, in parallel (the derivation
+    // loop below stays serial and deterministic, D-138).
+    let mut files: Vec<String> = Vec::new();
     for entry in functions {
-        // A nested module (`std/ser/json`) lives inside its parent's file, so the
-        // path is shortened until a file exists: `std/ser/json.lat`, then
-        // `std/ser.lat`.
+        if let Some(file) = lat_file(stdlib, &entry.module) {
+            let key = file.to_string_lossy().to_string();
+            if !files.contains(&key) {
+                files.push(key);
+            }
+        }
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 8);
+    let chunk_size = files.len().div_ceil(workers).max(1);
+    let mut core_by_file: BTreeMap<String, Vec<CoreFn>> = BTreeMap::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for group in files.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut out = Vec::new();
+                for key in group {
+                    let Ok(src) = std::fs::read_to_string(key) else {
+                        continue;
+                    };
+                    let analyzed = pipeline::analyze(key, &src, &Options::default());
+                    let fns = if analyzed.diagnostics.is_empty() {
+                        analyzed.core.functions
+                    } else {
+                        Vec::new()
+                    };
+                    out.push((key.clone(), fns));
+                }
+                out
+            }));
+        }
+        for handle in handles {
+            for (key, fns) in handle.join().expect("stdlib lower thread") {
+                core_by_file.insert(key, fns);
+            }
+        }
+    });
+    for entry in functions {
         let Some(file) = lat_file(stdlib, &entry.module) else {
             continue;
         };
         let key = file.to_string_lossy().to_string();
-        if !core_by_file.contains_key(&key) {
-            let Ok(src) = std::fs::read_to_string(&file) else {
-                continue;
-            };
-            let analyzed = pipeline::analyze(
-                file.to_str().unwrap_or("<stdlib>"),
-                &src,
-                &Options::default(),
-            );
-            let fns = if analyzed.diagnostics.is_empty() {
-                analyzed.core.functions
-            } else {
-                Vec::new()
-            };
-            core_by_file.insert(key.clone(), fns);
-        }
         let Some(cores) = core_by_file.get(&key) else {
             continue;
         };
@@ -651,17 +849,16 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("lat-stdlib-audit-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("core")).unwrap();
-        dir
+        // The library lives in `<dir>/stdlib`, its examples beside it in
+        // `<dir>/examples`, so parallel tests never share an example file.
+        std::fs::create_dir_all(dir.join("stdlib/core")).unwrap();
+        dir.join("stdlib")
     }
 
+    /// The library item the fixtures define, without an example attribute: an
+    /// example is a file beside the library, never part of it (D-131).
     const GOOD: &str = r##"
 /// Whether `n` is even.
-#[example(r#"use core::numeric::is_even;
-pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 8, work <= 8, mem <= 8) {
-  if is_even(4u64) { 0 } else { 1 }
-}
-"#)]
 pub fn is_even(n: u64) -> bool
   requires n <= 1000
   eff() cost(time <= 2, work <= 2, mem = 0)
@@ -670,26 +867,34 @@ pub fn is_even(n: u64) -> bool
 }
 "##;
 
+    /// The example file that answers for `is_even`, with its two header lines.
+    const EXAMPLE: &str = "//! example: core::numeric::is_even\n//! expect: exit 0\nuse core::numeric::is_even;\n\
+pub fn main() -> i64 eff() cost(time <= 8, work <= 8, mem <= 8) {\n  if is_even(4u64) { 0 } else { 1 }\n}\n";
+
+    /// Write the example file for `core::numeric::is_even` beside `root`.
+    fn write_example(root: &Path, text: &str) {
+        let file = root
+            .parent()
+            .unwrap()
+            .join("examples/core/numeric/is_even.lat");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+
     #[test]
     fn a_complete_function_passes_every_check() {
         let root = scratch("good");
         std::fs::write(root.join("core/numeric.lat"), GOOD).unwrap();
+        write_example(&root, EXAMPLE);
         for check in checks(&root) {
             assert!(check.ok, "{}: {}", check.id, check.detail);
         }
     }
 
     #[test]
-    fn a_missing_example_is_named() {
+    fn a_missing_example_file_is_named() {
         let root = scratch("no-example");
-        // Drop the attribute and its program entirely: a half-removed one would be
-        // a parse error, and the check would then fail for the wrong reason.
-        let start = GOOD.find("#[example(").expect("the fixture has an example");
-        let end = GOOD.find("\"#)]").expect("the fixture's example ends") + "\"#)]".len();
-        let mut src = String::new();
-        src.push_str(&GOOD[..start]);
-        src.push_str(&GOOD[end..]);
-        std::fs::write(root.join("core/numeric.lat"), src).unwrap();
+        std::fs::write(root.join("core/numeric.lat"), GOOD).unwrap();
         let checks = checks(&root);
         let examples = find(&checks, "stdlib-examples");
         assert!(
@@ -714,11 +919,54 @@ pub fn is_even(n: u64) -> bool
     #[test]
     fn an_example_that_does_not_check_is_a_failure() {
         let root = scratch("bad-example");
-        let src = GOOD.replace("is_even(4u64)", "is_even(4u64, 1u64)");
-        std::fs::write(root.join("core/numeric.lat"), src).unwrap();
+        std::fs::write(root.join("core/numeric.lat"), GOOD).unwrap();
+        write_example(
+            &root,
+            &EXAMPLE.replace("is_even(4u64)", "is_even(4u64, 1u64)"),
+        );
         let checks = checks(&root);
         let examples = find(&checks, "stdlib-example-checks");
         assert!(!examples.ok, "{}", examples.detail);
+    }
+
+    #[test]
+    fn an_example_that_runs_to_another_answer_is_a_false_claim() {
+        // The program checks and runs, but `main` returns 1 where the header says
+        // 0: the library's documented answer is false, and the audit must say so.
+        let root = scratch("wrong-answer");
+        std::fs::write(root.join("core/numeric.lat"), GOOD).unwrap();
+        write_example(
+            &root,
+            &EXAMPLE.replace("{ 0 } else { 1 }", "{ 1 } else { 0 }"),
+        );
+        let checks = checks(&root);
+        let examples = find(&checks, "stdlib-example-checks");
+        assert!(
+            !examples.ok
+                && examples.detail.contains("returns 1")
+                && examples.detail.contains("expect: exit 0"),
+            "{}",
+            examples.detail
+        );
+    }
+
+    #[test]
+    fn an_inline_example_is_refused_by_the_language() {
+        // D-131 Ф3: the attribute is not part of the language any more. The
+        // library fails to index, and the message says where the program goes.
+        let root = scratch("inline");
+        let inline = GOOD.replace(
+            "/// Whether `n` is even.\n",
+            "#[example(r#\"pub fn main() -> i64 { 0 }\"#)]\n",
+        );
+        std::fs::write(root.join("core/numeric.lat"), inline).unwrap();
+        let checks = checks(&root);
+        let index = find(&checks, "stdlib-index");
+        assert!(
+            !index.ok && index.detail.contains("examples/"),
+            "{}",
+            index.detail
+        );
     }
 
     #[test]
@@ -728,7 +976,7 @@ pub fn is_even(n: u64) -> bool
         // derivation must catch it instead of passing the claim through.
         let src = r#"
 pub fn boxed(n: u64) -> u64
-  eff() cost(time <= 4, work <= 4, mem = 0)
+  eff() cost(time <= 7, work <= 7, mem = 0)
 {
   let b: own Box[u64] = Box::new(n);
   let v = b.take();
@@ -756,7 +1004,7 @@ pub fn slow(n: u64) -> u64
 }
 
 pub fn fast(n: u64) -> u64
-  eff() cost(time <= 1, work <= 1, mem = 0)
+  eff() cost(time <= 50, work <= 50, mem = 0)
 {
   slow(n) + 1u64
 }

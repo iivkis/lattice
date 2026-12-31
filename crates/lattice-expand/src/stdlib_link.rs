@@ -26,7 +26,9 @@
 
 use crate::walk::{visit_block, visit_blocks};
 use lattice_ast::span::Span;
-use lattice_ast::surface::{ExprKind, Ident, Item, ItemKind, ModDecl, Stmt, TypeKind, Vis};
+use lattice_ast::surface::{
+    ExprKind, Ident, ImplItem, Item, ItemKind, ModDecl, Stmt, TypeKind, Vis,
+};
 use std::collections::BTreeSet;
 
 /// The library sources, by module path. `lat check stdlib/…` and this table
@@ -52,6 +54,8 @@ pub const MODULES: &[(&str, &str)] = &[
         include_str!("../../../stdlib/core/traits.lat"),
     ),
     ("std::fmt", include_str!("../../../stdlib/std/fmt.lat")),
+    ("std::http", include_str!("../../../stdlib/std/http.lat")),
+    ("std::net", include_str!("../../../stdlib/std/net.lat")),
     (
         "std::numeric",
         include_str!("../../../stdlib/std/numeric.lat"),
@@ -136,6 +140,17 @@ fn find_item(items: &[Item], path: &[String]) -> Option<Item> {
         .cloned()
 }
 
+/// If `path` is `<mods…>::<Type>::<method>` for an inherent impl, the module
+/// path inside the file and the type name: `Fnv1a64::new` in `core::hash`
+/// gives `([], "Fnv1a64")`. Only a two-segment tail can be an inherent
+/// method; anything else is a free function or a trait method.
+fn inherent_owner(path: &[String]) -> Option<(Vec<String>, String)> {
+    let (method, rest) = path.split_last()?;
+    let _ = method;
+    let (owner, mods) = rest.split_last()?;
+    Some((mods.to_vec(), owner.clone()))
+}
+
 /// Whether `path` names a trait method of this module (`Display::fmt`,
 /// `clock::Clock::now_nanos`).
 ///
@@ -165,6 +180,44 @@ fn declares_trait(items: &[Item], path: &[String]) -> bool {
         .any(|item| matches!(&item.kind, ItemKind::Trait(t) if t.name.name == *trait_name))
 }
 
+/// Whether `path` names an inherent method this module defines
+/// (`Fnv1a64::new`, `Virtual::advance`): an `impl` block with no trait whose
+/// self type is the owner and which carries a function of the method's name.
+///
+/// The linker resolves such a key by landing the owner's declaration together
+/// with its sibling impls; this is the existence check that resolution is
+/// entitled to, so a stale key is reported missing instead of landing a
+/// struct that does not have the method.
+fn declares_inherent_method(items: &[Item], path: &[String]) -> bool {
+    let Some(method) = path.last() else {
+        return false;
+    };
+    let Some((mods, owner)) = inherent_owner(path) else {
+        return false;
+    };
+    let mut scope = items;
+    for step in &mods {
+        let Some(next) = scope.iter().find_map(|item| match &item.kind {
+            ItemKind::Mod(m) if &m.name.name == step => m.items.as_deref(),
+            _ => None,
+        }) else {
+            return false;
+        };
+        scope = next;
+    }
+    scope.iter().any(|item| {
+        let ItemKind::Impl(im) = &item.kind else {
+            return false;
+        };
+        im.trait_ref.is_none()
+            && impl_self_name(item).as_deref() == Some(owner.as_str())
+            && im.items.iter().any(|it| match it {
+                ImplItem::Fn(f) => f.name.name == *method,
+                _ => false,
+            })
+    })
+}
+
 /// Insert `item` at `path`, creating the `pub mod` blocks it needs.
 ///
 /// Returns `false` when the program already owns a name on the way: a `mod
@@ -177,10 +230,16 @@ fn insert(items: &mut Vec<Item>, path: &[String], item: Item) -> bool {
         return true;
     };
     if rest.is_empty() {
-        if items
-            .iter()
-            .any(|existing| existing.name().as_deref() == Some(first.as_str()))
-        {
+        // An `impl` item "names" its self type (`impl Fs for Mem` answers to
+        // "Mem"), but it is anonymous behaviour, not the declaration: a
+        // landed impl must never block the struct it belongs to when the
+        // declaration is spliced afterwards (trait landing can put the impl
+        // first — that silently dropped `Mem` and its derived `Free` impl).
+        // Only a same-named declaration dedups.
+        if items.iter().any(|existing| {
+            existing.name().as_deref() == Some(first.as_str())
+                && !matches!(existing.kind, ItemKind::Impl(_))
+        }) {
             return true; // already linked: splicing twice is not an error
         }
         items.push(item);
@@ -188,7 +247,7 @@ fn insert(items: &mut Vec<Item>, path: &[String], item: Item) -> bool {
     }
     if let Some(existing) = items
         .iter_mut()
-        .find(|existing| existing.name().as_deref() == Some(first.as_str()))
+        .find(|existing| matches!(&existing.kind, ItemKind::Mod(m) if m.name.name == *first))
     {
         let ItemKind::Mod(module) = &mut existing.kind else {
             return false;
@@ -245,6 +304,22 @@ pub fn splice(items: &mut Vec<Item>, keys: &BTreeSet<String>) -> Vec<String> {
             // its symbol is not a function this pass can emit.
             if declares_trait(file, &path) {
                 continue;
+            }
+            // An inherent method (`core::hash::Fnv1a64::new`) has no item of
+            // its own either: it lives in an `impl` block next to its struct.
+            // Landing the struct through the sibling splice brings that impl
+            // (and the trait impls beside it) down with the declaration.
+            if let Some((mods, owner)) = inherent_owner(&path) {
+                if declares_inherent_method(file, &path) {
+                    let mut decl_path = mods.clone();
+                    decl_path.push(owner);
+                    if let Some(decl) = find_item(file, &decl_path) {
+                        if !splice_with_siblings(items, module, file, decl_path, decl) {
+                            missing.push(key.clone());
+                        }
+                        continue;
+                    }
+                }
             }
             missing.push(key.clone());
             continue;
@@ -530,8 +605,61 @@ fn splice_with_siblings(
                 pending.push(trait_decl);
             }
         }
+        // A trait carries its behaviour in impls too, and for the compiler's
+        // own types (`impl Hash for u64`) there is no struct declaration to
+        // pull them through: naming the trait is the only handle a program
+        // has. Landing the trait therefore lands every impl of it declared
+        // beside it, plus the nominal types those impls spell (an
+        // `impl Hash for Option[T]` needs `Option`'s declaration to type).
+        if let ItemKind::Trait(tr) = &next.kind {
+            let trait_name = tr.name.name.clone();
+            let scope = &segments[..segments.len().saturating_sub(1)];
+            let file_scope = at[..at.len().saturating_sub(1)].to_vec();
+            for im in impls_of_trait(file, &file_scope, &trait_name) {
+                for named in named_type_paths(&im) {
+                    if let Some((found, decl)) = find_scoped(file, &file_scope, &named) {
+                        if matches!(
+                            decl.kind,
+                            ItemKind::TypeAlias(_) | ItemKind::Struct(_) | ItemKind::Enum(_)
+                        ) {
+                            pending.push((found, decl));
+                        }
+                    }
+                }
+                land_anonymous(items, scope, im);
+            }
+        }
     }
     root_landed
+}
+
+/// Every `impl <trait> for …` declared in the module at `scope` inside the
+/// file (the trait's own module, per the same-depth rule `impls_for`
+/// follows).
+fn impls_of_trait(file: &[Item], scope: &[String], trait_name: &str) -> Vec<Item> {
+    let mut items = file;
+    for step in scope {
+        let Some(next) = items.iter().find_map(|item| match &item.kind {
+            ItemKind::Mod(m) if m.name.name == *step => m.items.as_deref(),
+            _ => None,
+        }) else {
+            return Vec::new();
+        };
+        items = next;
+    }
+    items
+        .iter()
+        .filter(|item| match &item.kind {
+            ItemKind::Impl(im) => match &im.trait_ref {
+                Some((path, _, _)) => {
+                    path.segments.last().map(|i| i.name.as_str()) == Some(trait_name)
+                }
+                None => false,
+            },
+            _ => false,
+        })
+        .cloned()
+        .collect()
 }
 
 /// Single-segment type names the item's types mention, in source order.
@@ -548,18 +676,20 @@ fn named_type_paths(item: &Item) -> Vec<Vec<String>> {
             TypeKind::Own(inner) | TypeKind::Slice(inner) => walk(inner, out),
             TypeKind::Borrow { inner, .. } => walk(inner, out),
             TypeKind::Tuple(ts) => ts.iter().for_each(|t| walk(t, out)),
-            TypeKind::Impl(bounds) => {
-                for b in bounds {
-                    for arg in &b.args {
-                        if let TypeArg::Type(t) = arg {
-                            walk(t, out);
-                        }
+            TypeKind::Some(bound) | TypeKind::Any(bound) => {
+                for arg in &bound.args {
+                    if let TypeArg::Type(t) = arg {
+                        walk(t, out);
                     }
                 }
-            }
-            TypeKind::Exists { ty, body, .. } => {
-                walk(ty, out);
-                walk(body, out);
+                if let Some((args, ret)) = &bound.fn_sugar {
+                    for t in args {
+                        walk(t, out);
+                    }
+                    if let Some(t) = ret {
+                        walk(t, out);
+                    }
+                }
             }
             TypeKind::Path { path, args } => {
                 if args.is_empty() && path.segments.len() == 1 {
@@ -734,6 +864,7 @@ mod tests {
             );
             if find_item(&file.program.items, &path).is_none()
                 && !declares_trait(&file.program.items, &path)
+                && !declares_inherent_method(&file.program.items, &path)
             {
                 missing.push(symbol.clone());
             }

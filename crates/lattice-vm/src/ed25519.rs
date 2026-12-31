@@ -1,4 +1,4 @@
-//! Ed25519 verify (and sign, for tests and `lat pack`) — hand-rolled, no crates
+//! Ed25519 verify (and sign, for tests) — hand-rolled, no crates
 //! (SPEC §2.4, §11.4).
 //!
 //! The `.latb` bundle signature is `Ed25519(DOMAIN_SIG ‖ payload)` over every byte

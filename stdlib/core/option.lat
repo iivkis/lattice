@@ -10,24 +10,9 @@ pub enum Option[T] {
 }
 
 /// The value if present, otherwise `fallback`.
-#[example(r#"use core::option::Option;
-use core::option::unwrap_or;
-
-pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
-{
-  let v: Option[u64] = Option::Some(7u64);
-  let n = unwrap_or(v, 0u64);
-  if n == 7u64 { 0 } else { 1 }
-}
-"#)]
-pub fn unwrap_or[T](v: Option[T], fallback: T) -> T
-  requires true
-  ensures true
-  eff() cost(time <= 1, work <= 1, mem = 0)
-{
-  match v {
-    Option::Some(x) => x,
-    Option::None => fallback,
-  }
+pub fn unwrap_or[T](v: Option[T], fallback: T) -> T eff() cost(time <= 4, work <= 4, mem = 0) {
+    match v {
+        Option::Some(x) => x,
+        Option::None => fallback,
+    }
 }

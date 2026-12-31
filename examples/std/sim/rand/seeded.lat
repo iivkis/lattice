@@ -1,0 +1,14 @@
+//! example: std::sim::rand::seeded
+//! expect: exit 0
+use std::sim::rand::Draw;
+use std::sim::rand::seeded;
+pub fn main() -> i64 eff() cost(time <= 32, work <= 32, mem = 0) {
+    let mut a = seeded(0u64);
+    let mut b = seeded(0u64);
+    let d = (a.draw() != b.draw()) || (a.draw() == b.draw());
+    if d {
+        0
+    } else {
+        1
+    }
+}

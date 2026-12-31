@@ -35,7 +35,7 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "GET_EXAMPLE",
-        "the `#[example]` program of an item under `root`; an error when it has none",
+        "the example program of an item under `root` (its file in `examples/`); an error when it has none",
     ),
     (
         "EXPLAIN",
@@ -229,7 +229,7 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
                     ("path", Json::Str(e.path())),
                     ("example", Json::Str(code.clone())),
                 ])),
-                None => Err(format!("no #[example] for `{path}`")),
+                None => Err(format!("no example file for `{path}`")),
             }
         }
         ("EXPLAIN", _) => explain_json(args),
@@ -240,7 +240,7 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
 /// `EXPLAIN`: the published meaning of a code, or the whole table.
 ///
 /// The knowledge is `lattice_tool::explain::TABLE` — the same table
-/// `docs/DIAGNOSTICS.md` is generated from — so an agent asking here and a
+/// `docs/tools/DIAGNOSTICS.md` is generated from — so an agent asking here and a
 /// person reading the document cannot get different answers.
 fn explain_json(args: Option<&Json>) -> Result<Json, String> {
     let asked = args
@@ -385,7 +385,7 @@ mod tests {
         );
     }
 
-    /// `EXPLAIN` answers from the same table `docs/DIAGNOSTICS.md` is generated
+    /// `EXPLAIN` answers from the same table `docs/tools/DIAGNOSTICS.md` is generated
     /// from, so an agent and a reader cannot be told different things.
     #[test]
     fn explain_answers_with_the_published_meaning() {
@@ -488,7 +488,7 @@ mod tests {
     #[test]
     fn get_example_without_an_example_attribute_is_an_error_not_data() {
         let r = call("GET_EXAMPLE", r#""path":"Clone""#);
-        assert!(r.contains("-32602") && r.contains("no #[example]"), "{r}");
+        assert!(r.contains("-32602") && r.contains("no example file"), "{r}");
     }
 
     /// A throwaway stdlib tree: `files` are `(relative path, source)` pairs.
@@ -591,7 +591,7 @@ pub mod inner {
             .collect();
         assert!(
             !examples.is_empty(),
-            "no #[example] in stdlib: GET_EXAMPLE would answer nothing"
+            "no example files in stdlib: GET_EXAMPLE would answer nothing"
         );
         for entry in examples {
             let program = entry.example.clone().unwrap();

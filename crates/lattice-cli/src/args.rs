@@ -72,6 +72,7 @@ const BOOL_FLAGS: &[&str] = &[
     "derived",
     "contracts",
     "types",
+    "sizes",
     "deterministic",
     "freestanding",
     "surface",
@@ -177,7 +178,18 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "format",
         category: "Tooling & IDE",
         summary: "canonical surface/SSMF formatting",
-        flags: &["--surface", "--ssmf"],
+        flags: &[
+            "--surface",
+            "--ssmf",
+            "--sizes",
+            "--derived",
+            "--contracts",
+            "--types",
+            "--check",
+            "--write",
+            "--json",
+            "--first",
+        ],
     },
     CommandSpec {
         name: "view",
@@ -221,7 +233,7 @@ pub const JSON_WHITELIST: &[&str] = &[
     "--help",
 ];
 
-/// Implementation-local extra flags, kept visible in `docs/cli-inventory.md`
+/// Implementation-local extra flags, kept visible in `docs/tools/cli-inventory.md`
 /// rather than hidden or silently accepted as normative.
 const EXTRA_FLAGS: &[(&str, &[&str])] = &[
     ("check", &["--first"]),
@@ -241,6 +253,7 @@ const EXTRA_FLAGS: &[(&str, &[&str])] = &[
             "--derived",
             "--contracts",
             "--types",
+            "--sizes",
         ],
     ),
     ("help", &[]),

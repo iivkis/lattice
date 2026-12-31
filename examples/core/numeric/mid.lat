@@ -1,0 +1,10 @@
+//! example: core::numeric::mid
+//! expect: exit 0
+use core::numeric::mid;
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 16, work <= 16, mem <= 8) {
+    if mid(2, 10) == 6 {
+        0
+    } else {
+        1
+    }
+}

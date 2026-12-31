@@ -10,8 +10,8 @@
 // The answer is a sum over the written elements, so a store that landed on the
 // wrong lane shows up as a wrong number rather than as a fast one.
 //
-// 200 000 elements is the same ceiling as `vec` (docs/BENCH.md §4): the VM's
-// 8 MiB bump arena and its step budget.
+// 200 000 elements is the same ceiling as `vec` (docs/perf/BENCH.md §4): the VM's
+// 8 Mi bump arena and its step budget.
 //
 //   scripts/bench/run.sh --only vecset
 //   scripts/bench/jit.sh --only vecset

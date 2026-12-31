@@ -1,95 +1,63 @@
 //! `core::ser` — data-model token sink/source contracts (§12.1).
-
-pub enum SerErrorKind { BufferFull, InvalidValue, DepthLimit }
+pub enum SerErrorKind {
+    BufferFull,
+    InvalidValue,
+    DepthLimit
+}
 pub enum DeErrorKind {
-    MissingField, DuplicateField, UnknownVariant, InvalidType,
-    InvalidValue, UnexpectedEnd, TrailingBytes, DepthLimit,
+    MissingField,
+    DuplicateField,
+    UnknownVariant,
+    InvalidType,
+    InvalidValue,
+    UnexpectedEnd,
+    TrailingBytes,
+    DepthLimit,
 }
-
 pub trait Serialize {
-    fn serialize[F: Serializer](&self, out: &mut F) -> Result[(), F::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
+    fn serialize[F: Serializer](&self, out: &mut F) -> Result[(), F::Error] eff() cost(time <= 1, work <= 1, mem = 0);
 }
-
 pub trait Deserialize {
-    fn deserialize[F: Deserializer](src: &mut F) -> Result[own Self, F::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
+    fn deserialize[F: Deserializer](src: &mut F) -> Result[own Self, F::Error] eff() cost(time <= 1, work <= 1, mem = 0);
 }
-
 pub trait Serializer {
     type Error;
-    fn begin_struct(self: &mut Self, name: &str, fields: u64) -> Result[(), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn end_struct(self: &mut Self) -> Result[(), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn field_name(self: &mut Self, name: &str) -> Result[(), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn begin_seq(self: &mut Self, len: u64) -> Result[(), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn end_seq(self: &mut Self) -> Result[(), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn variant(self: &mut Self, name: &str, index: u64) -> Result[(), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn begin_map(self: &mut Self, len: u64) -> Result[(), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn end_map(self: &mut Self) -> Result[(), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn value_bool(self: &mut Self, v: bool) -> Result[(), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn value_u64(self: &mut Self, v: u64) -> Result[(), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn value_i64(self: &mut Self, v: i64) -> Result[(), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn value_f64(self: &mut Self, v: f64) -> Result[(), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn value_str(self: &mut Self, v: &str) -> Result[(), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn value_bytes(self: &mut Self, v: &[u8]) -> Result[(), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn value_none(self: &mut Self) -> Result[(), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn value_some(self: &mut Self) -> Result[(), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn ser_error(self: &mut Self, kind: SerErrorKind) -> Self::Error
-        eff() cost(time <= 1, work <= 1, mem = 0);
+    fn begin_struct(self: &mut Self, name: &str, fields: u64) -> Result[(), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn end_struct(self: &mut Self) -> Result[(), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn field_name(self: &mut Self, name: &str) -> Result[(), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn begin_seq(self: &mut Self, len: u64) -> Result[(), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn end_seq(self: &mut Self) -> Result[(), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn variant(self: &mut Self, name: &str, index: u64) -> Result[(), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn begin_map(self: &mut Self, len: u64) -> Result[(), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn end_map(self: &mut Self) -> Result[(), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn value_bool(self: &mut Self, v: bool) -> Result[(), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn value_u64(self: &mut Self, v: u64) -> Result[(), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn value_i64(self: &mut Self, v: i64) -> Result[(), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn value_f64(self: &mut Self, v: f64) -> Result[(), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn value_str(self: &mut Self, v: &str) -> Result[(), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn value_bytes(self: &mut Self, v: &[u8]) -> Result[(), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn value_none(self: &mut Self) -> Result[(), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn value_some(self: &mut Self) -> Result[(), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn ser_error(self: &mut Self, kind: SerErrorKind) -> Self::Error eff() cost(time <= 1, work <= 1, mem = 0);
 }
-
 pub trait Deserializer {
     type Error;
-    fn begin_struct(self: &mut Self, name: &str) -> Result[(), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn end_struct(self: &mut Self) -> Result[(), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn next_field(self: &mut Self) -> Result[Option[String], Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn begin_seq(self: &mut Self) -> Result[u64, Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn next_in_seq[T: Deserialize](self: &mut Self) -> Result[Option[own T], Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn begin_map(self: &mut Self) -> Result[u64, Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn next_in_map[K: Deserialize, V: Deserialize](self: &mut Self) -> Result[Option[(own K, own V)], Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn variant(self: &mut Self) -> Result[(String, u64), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn take_bool(self: &mut Self) -> Result[bool, Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn take_u64(self: &mut Self) -> Result[u64, Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn take_i64(self: &mut Self) -> Result[i64, Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn take_f64(self: &mut Self) -> Result[f64, Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn take_str(self: &mut Self) -> Result[own String, Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn take_bytes(self: &mut Self) -> Result[own Vec[u8], Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn take_some(self: &mut Self) -> Result[bool, Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn skip_value(self: &mut Self) -> Result[(), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn finish(self: &mut Self) -> Result[(), Self::Error]
-        eff() cost(time <= 1, work <= 1, mem = 0);
-    fn de_error(self: &mut Self, kind: DeErrorKind) -> Self::Error
-        eff() cost(time <= 1, work <= 1, mem = 0);
+    fn begin_struct(self: &mut Self, name: &str) -> Result[(), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn end_struct(self: &mut Self) -> Result[(), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn next_field(self: &mut Self) -> Result[Option[String], Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn begin_seq(self: &mut Self) -> Result[u64, Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn next_in_seq[T: Deserialize](self: &mut Self) -> Result[Option[own T], Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn begin_map(self: &mut Self) -> Result[u64, Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn next_in_map[K: Deserialize, V: Deserialize](self: &mut Self) -> Result[Option[(own K, own V)], Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn variant(self: &mut Self) -> Result[(String, u64), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn take_bool(self: &mut Self) -> Result[bool, Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn take_u64(self: &mut Self) -> Result[u64, Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn take_i64(self: &mut Self) -> Result[i64, Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn take_f64(self: &mut Self) -> Result[f64, Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn take_str(self: &mut Self) -> Result[own String, Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn take_bytes(self: &mut Self) -> Result[own Vec[u8], Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn take_some(self: &mut Self) -> Result[bool, Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn skip_value(self: &mut Self) -> Result[(), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn finish(self: &mut Self) -> Result[(), Self::Error] eff() cost(time <= 1, work <= 1, mem = 0);
+    fn de_error(self: &mut Self, kind: DeErrorKind) -> Self::Error eff() cost(time <= 1, work <= 1, mem = 0);
 }

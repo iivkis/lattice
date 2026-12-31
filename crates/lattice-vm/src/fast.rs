@@ -1,10 +1,10 @@
-//! Unboxed integer chains — the interpreter half of the JIT plan (`docs/JIT.md`).
+//! Unboxed integer chains — the interpreter half of the JIT plan (`docs/perf/JIT.md`).
 //!
 //! The measured shape of an interpreted instruction is *not* dispatch (`≈1 нс` of
-//! `≈20 нс`, `docs/SPECIALISATION.md` §4): it is the slot (`Value` is 32 bytes,
+//! `≈20 нс`, `docs/design/SPECIALISATION.md` §4): it is the slot (`Value` is 32 bytes,
 //! two operand reads and one write, with drop-glue on the overwrite) and the box
 //! (`Value::Int(i128)` for a `u64`). A decoded step alone was measured at
-//! **0.989** (`docs/BENCH.md` §2.11) precisely because it kept both.
+//! **0.989** (`docs/perf/BENCH.md` §2.11) precisely because it kept both.
 //!
 //! So this module plans a *chain* of regions whose values are all 64-bit
 //! integers, and `Machine` executes that chain with the values in an `i128`
@@ -101,7 +101,7 @@ impl IntOp {
     /// `ordinal` below numbers them.
     ///
     /// This is the table the equivalence claim is quantified over: `vm == jit` is a
-    /// lemma per row (`docs/JIT.md` §7.3), not a property of whole programs. The
+    /// lemma per row (`docs/perf/JIT.md` §7.3), not a property of whole programs. The
     /// table is complete *by construction* — `ordinal` matches `IntOp` with no `_`
     /// arm, so a new operation does not compile until it is numbered there, and the
     /// test `all_names_every_operation` then fails until it is listed here.
@@ -247,7 +247,7 @@ pub(crate) enum FastOp {
     /// A plain function call whose arguments and result are `u64`. Only the
     /// second executor runs a region with one of these: the interpreted chain has
     /// no call path, so such a plan is left to the interpreter unless `LAT_JIT`
-    /// asked for it (`docs/JIT.md` J3).
+    /// asked for it (`docs/perf/JIT.md` J3).
     Call {
         dst: u32,
         /// Index into `FastPlan::calls`.
@@ -315,7 +315,7 @@ impl FastPlan {
     /// uses something the generator does not emit (shifts today). Every op is a
     /// translation, not a decision: the plan is already resolved, typed and
     /// checked, which is why the JIT does not look at LIR at all
-    /// (`docs/JIT.md` §5).
+    /// (`docs/perf/JIT.md` §5).
     pub(crate) fn jit_region(&self, id: u32) -> Option<lattice_jit::Region> {
         use lattice_jit as j;
         let mut ops = Vec::with_capacity(self.ops.len());
@@ -432,9 +432,11 @@ impl FastPlan {
     }
 }
 
-/// The generator's spelling of an operation. Shifts answer `None`: their three
-/// cases (in range, past the width, past 128) are not emitted yet, so a region
-/// with one is interpreted.
+/// The generator's spelling of an operation.
+///
+/// Every operation has one: the shifts were the last two, and they are emitted
+/// with the interpreter's three cases (in the lane, past it, past 128) rather than
+/// with the machine's six-bit-masked count (`docs/perf/JIT.md` §7.2, D-100).
 fn jit_kind(kind: IntOp) -> Option<lattice_jit::BinKind> {
     use lattice_jit::BinKind;
     Some(match kind {
@@ -449,7 +451,8 @@ fn jit_kind(kind: IntOp) -> Option<lattice_jit::BinKind> {
         IntOp::And => BinKind::And,
         IntOp::Or => BinKind::Or,
         IntOp::Xor => BinKind::Xor,
-        IntOp::Shl | IntOp::Shr => return None,
+        IntOp::Shl => BinKind::Shl,
+        IntOp::Shr => BinKind::Shr,
     })
 }
 
@@ -508,7 +511,7 @@ pub(crate) fn plan_function(f: &LirFn, width: usize) -> Planned {
     // entire loop; a loop that leaks into a region this planner does not compile
     // (a print, a call whose answer is not one word) cannot be a body, because
     // then every iteration leaves it and comes back through the interpreter — one
-    // entry per iteration, which costs more than interpreting (`docs/BENCH.md`
+    // entry per iteration, which costs more than interpreting (`docs/perf/BENCH.md`
     // §2.23) and, worse, means every value the loop carries crosses the boundary
     // twice per iteration. That is not a shape to guess at: with it the walk
     // stopped advancing its own counter. So: the component over all regions, and
@@ -597,7 +600,7 @@ pub(crate) enum Lane {
 /// Whether a value of this type is one 64-bit lane the register file can hold.
 ///
 /// A pointer is: it is an arena offset, and the code never dereferences it — a
-/// memory access is a call into the runtime (`docs/JIT.md` §6.1), so the lane is
+/// memory access is a call into the runtime (`docs/perf/JIT.md` §6.1), so the lane is
 /// opaque until the value leaves the region, where it is turned back into a
 /// `Value::Ptr`.
 pub(crate) fn is_lane(ty: &LirTy) -> bool {
@@ -673,7 +676,9 @@ fn lir_successors(term: &LirTerm) -> Vec<u32> {
             else_region,
             ..
         } => vec![*then_region, *else_region],
-        LirTerm::Jmp { target, .. } => vec![*target],
+        LirTerm::Jmp { target, .. }
+        | LirTerm::Suspend { target, .. }
+        | LirTerm::Yield { target, .. } => vec![*target],
         LirTerm::Ret(..) | LirTerm::PollPending(..) | LirTerm::Unreachable => Vec::new(),
     }
 }
@@ -709,7 +714,7 @@ fn plan_region(f: &LirFn, r: &LirRegion, seeds: &BTreeSet<u32>) -> Option<Body> 
         // *builds* a document can never be a body: `push` is `()`-returning, so
         // every region of the builder was refused and the whole loop stayed
         // interpreted while the walk next to it ran in machine code
-        // (`docs/BENCH.md` §2.23).
+        // (`docs/perf/BENCH.md` §2.23).
         if let LirInstr::Call {
             target,
             args: call_args,
@@ -866,7 +871,7 @@ fn plan_region(f: &LirFn, r: &LirRegion, seeds: &BTreeSet<u32>) -> Option<Body> 
                 aggregate,
             } => {
                 // A packed-lane read is a load, not a call: with the element in
-                // the arena (`docs/BENCH.md` §2.24) `at` and `len` are two words
+                // the arena (`docs/perf/BENCH.md` §2.24) `at` and `len` are two words
                 // at known offsets, so they become ops the generator emits as
                 // machine instructions. Every other call keeps the callback, and
                 // so does a read whose handle is not a `Ptr` lane (a `Vec[u8]`,
@@ -1191,7 +1196,7 @@ mod tests {
         // J3: a call *is* planned when its answer is a single `u64` — the region
         // carries it in a register and the callback runs the interpreter's own arm
         // for the instruction, so the semantics are the interpreter's by
-        // construction (`docs/JIT.md` §9).
+        // construction (`docs/perf/JIT.md` §9).
         let Planned { plans, enter, .. } = plan_function(&with_call, 8);
         let plan = plans[1]
             .as_ref()

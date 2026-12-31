@@ -1,0 +1,128 @@
+//! `std::net` — the reference segmented connection workers over the
+//! reactor (REACTOR.md §8, R4).
+//!
+//! The runtime supplies only C mechanics (epoll/io_uring, slot pools,
+//! wakeups); *policy* is Lattice, and this module is the policy made
+//! reusable: a one-shot echo worker, a keep-alive HTTP/1.1 worker
+//! with the §3 framing discipline (borrow a slot for at most one
+//! segment, evict into the connection accumulator, parse zero-copy
+//! views with `std::http`). The accept loop that spawns one worker
+//! strand per connection is short enough to write at the call site
+//! (scope bodies are the segmented entries, §8); the workers here
+//! are the part worth sharing. Spawn targets segment, so a worker
+//! parks on `recv`/`send` without holding a thread, and a certified
+//! slice cut bounds how long a connection's parse-and-respond
+//! segment can delay the others (§5).
+//!
+//! The bound on every worker is stated, not hidden: `serve_http`
+//! stops after `max_requests` answered requests (its cost clause is
+//! symbolic in that bound), a head that outgrows the connection
+//! accumulator's free space is answered `431` and the connection is
+//! closed, and a malformed request line is answered `400`. Passing
+//! a large bound makes a long-lived worker; the accept loops pass
+//! theirs through.
+
+/// Echo one arrival back at its sender and report the byte count
+/// sent (0 when the connection is already at end-of-stream). The
+/// minimal spawn target: one `recv`, one `send`, one `release`.
+pub fn echo_once(conn: Conn) -> u64 eff() cost(time <= 8Ki, work <= 8Ki, mem <= 4Ki) {
+    match conn.recv() {
+        Some(slot) => {
+            let n = conn.slot_len(slot);
+            let view = conn.slot_at(slot, 0u64, n);
+            let sent = match conn.send(view) {
+                Some(m) => m,
+                None => 0u64
+            };
+            conn.release(slot);
+            sent
+        }
+        None => 0u64,
+    }
+}
+
+/// The keep-alive HTTP worker: answer up to `max_requests` requests
+/// on one connection, then close it. Each iteration parses the
+/// accumulator zero-copy; an incomplete head (or a head whose body
+/// has not fully arrived) parks on `recv` and evicts the new slot,
+/// a complete request is answered with a 200 head for its body
+/// length followed by the body view itself, and the consumed prefix
+/// is dropped before the next request. Returns the total byte count
+/// sent (heads and bodies).
+pub fn serve_http(conn: Conn, max_requests: u64) -> u64 eff() cost(time <= max_requests * 1Mi + 1Mi, work <= max_requests * 1Mi + 1Mi, mem <= 16Ki) {
+    let mut total: u64 = 0u64;
+    let mut done_req: u64 = 0u64;
+    let mut live = true;
+    while live {
+        if done_req >= max_requests {
+            live = false;
+        } else {
+            let held = conn.acc_len();
+            let h = std::http::parse_head(conn.acc_at(0u64, held));
+            if h.ok && held >= h.head_len + h.content_length {
+                let reply = std::http::head_for(h.content_length);
+                match conn.send(reply.as_bytes()) {
+                    Some(m) => {
+                        total + = m;
+                    },
+                    None => {
+                        live = false;
+                    },
+                }
+                if live {
+                    let body = conn.acc_at(h.head_len, h.content_length);
+                    match conn.send(body) {
+                        Some(m) => {
+                            total + = m;
+                        },
+                        None => {
+                            live = false;
+                        },
+                    }
+                }
+                if live {
+                    conn.acc_drop(h.head_len + h.content_length);
+                    done_req + = 1u64;
+                }
+            } else if h.head_len > 0u64 && !h.ok {
+                match conn.send(std::http::bad_request_head().as_bytes()) {
+                    Some(m) => {
+                        total + = m;
+                    },
+                    None => {},
+                }
+                live = false;
+            } else {
+                match conn.recv() {
+                    Some(slot) => {
+                        let n = conn.slot_len(slot);
+                        if n > conn.acc_free() {
+                            match conn.send(r"HTTP/1.1 431 Request Header Fields Too Large
+content-length: 0
+
+") {
+                                Some(m) => {
+                                    total + = m;
+                                },
+                                None => {},
+                            }
+                            conn.release(slot);
+                            live = false;
+                        } else {
+                            let _e = conn.evict(slot, 0u64, n);
+                        }
+                    }
+                    None => {
+                        live = false;
+                    },
+                }
+            }
+        }
+    }
+    // The docstring above promised "then close it": the worker releases the
+    // connection it was given, so the index is free for the next accept and a
+    // second connection on the same slot is a new generation rather than a
+    // leak of a live one (D-122).
+    conn.close();
+    total
+}

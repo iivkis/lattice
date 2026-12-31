@@ -37,7 +37,11 @@ pub struct MonomorphisedProgram {
 
 /// Close generic functions for execution and collect unresolved enum payload
 /// operations for a separate fail-closed layout check.
-pub fn monomorphise_for_execution(functions: &[CoreFn], types: &TypeTable) -> MonomorphisedProgram {
+pub fn monomorphise_for_execution(
+    functions: &[CoreFn],
+    types: &TypeTable,
+    some_solved: &BTreeMap<String, Type>,
+) -> MonomorphisedProgram {
     let mut templates = BTreeMap::new();
     for function in functions {
         let Some(signature) = signature_for(types, &function.name) else {
@@ -75,6 +79,13 @@ pub fn monomorphise_for_execution(functions: &[CoreFn], types: &TypeTable) -> Mo
         .values()
         .flat_map(|template| template.generics.iter().cloned())
         .collect();
+    // Solved `some` results (D-118): the hidden result parameter's one
+    // concrete type. Names are program-unique, so the map substitutes
+    // safely everywhere the name occurs.
+    let some_solved_args: BTreeMap<String, TypeArg> = some_solved
+        .iter()
+        .map(|(name, ty)| (name.clone(), TypeArg::Type(ty.clone())))
+        .collect();
     let mut mono = Monomorphiser {
         templates,
         generic_names,
@@ -83,6 +94,7 @@ pub fn monomorphise_for_execution(functions: &[CoreFn], types: &TypeTable) -> Mo
         instance_functions: BTreeMap::new(),
         instance_order: Vec::new(),
         instantiated_templates: BTreeSet::new(),
+        some_solved: some_solved_args,
     };
     let mut out = Vec::new();
     for function in functions {
@@ -229,8 +241,14 @@ fn type_mentions_name(ty: &Type, name: &str) -> bool {
         TypeKind::Own(inner) | TypeKind::Slice(inner) => type_mentions_name(inner, name),
         TypeKind::Borrow { inner, .. } => type_mentions_name(inner, name),
         TypeKind::Tuple(types) => types.iter().any(|ty| type_mentions_name(ty, name)),
-        TypeKind::Exists { ty, body, .. } => {
-            type_mentions_name(ty, name) || type_mentions_name(body, name)
+        TypeKind::Some(bound) | TypeKind::Any(bound) => {
+            bound.args.iter().any(|a| match a {
+                TypeArg::Type(t) => type_mentions_name(t, name),
+                _ => false,
+            }) || bound.fn_sugar.as_ref().is_some_and(|(args, ret)| {
+                args.iter().any(|t| type_mentions_name(t, name))
+                    || ret.as_ref().is_some_and(|t| type_mentions_name(t, name))
+            })
         }
         _ => false,
     }
@@ -271,6 +289,9 @@ fn identifier_in_text(text: &str, name: &str) -> bool {
 struct Monomorphiser {
     templates: BTreeMap<String, Template>,
     generic_names: BTreeSet<String>,
+    /// Hidden `some` result parameters and their solved concrete
+    /// types, as substitution arguments (D-118).
+    some_solved: BTreeMap<String, TypeArg>,
     derive_declarations: Vec<lattice_ast::surface::Item>,
     instance_names: BTreeMap<String, String>,
     instance_functions: BTreeMap<String, CoreFn>,
@@ -279,6 +300,33 @@ struct Monomorphiser {
 }
 
 impl Monomorphiser {
+    /// The template a call target names: exact first, then the unique
+    /// qualified name ending in `::{target}`.
+    ///
+    /// A trait method on a parameter receiver is emitted short
+    /// (`T::hash`, rewritten to `u64::hash` when the caller closes)
+    /// while the impl template lives qualified
+    /// (`core::hash::u64::hash`): the eraser resolves short targets for
+    /// concrete functions, but a template is emitted only when
+    /// instantiated, so the short form must demand here. Ambiguous
+    /// short names stay unresolved.
+    fn template_for(&self, target: &str) -> Option<(String, Template)> {
+        if let Some(template) = self.templates.get(target) {
+            return Some((target.to_string(), template.clone()));
+        }
+        let suffix = format!("::{target}");
+        let mut found: Option<(String, Template)> = None;
+        for (name, template) in &self.templates {
+            if name.ends_with(&suffix) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((name.clone(), template.clone()));
+            }
+        }
+        found
+    }
+
     fn rewrite_calls(&mut self, function: &mut CoreFn) {
         for region in &mut function.regions {
             for ins in &mut region.instrs {
@@ -292,7 +340,41 @@ impl Monomorphiser {
                 let Some(target) = target else {
                     continue;
                 };
-                let Some(template) = self.templates.get(&target).cloned() else {
+                // D-118: a solved `some` result substitutes everywhere
+                // its program-unique name occurs — this call's result
+                // and signature types, and the generic arguments that
+                // mention it (a method call on a `some` value records
+                // the hidden name until here).
+                if !self.some_solved.is_empty() {
+                    // A method call on a `some` value is emitted on the
+                    // hidden name (`__some0::read`); the solved head is
+                    // the concrete type whose impl owns the body.
+                    if let Op::Call {
+                        target: CallTarget::Builtin(name),
+                        ..
+                    } = &mut ins.op
+                    {
+                        if let Some((head, rest)) = name.split_once("::") {
+                            if let Some(TypeArg::Type(solved)) = self.some_solved.get(head) {
+                                *name = format!("{}::{rest}", head_name(solved));
+                            }
+                        }
+                    }
+                    if let Some(ty) = &mut ins.result_ty {
+                        *ty = substitute(ty, &self.some_solved);
+                    }
+                    if let Some(sig) = &mut ins.signature {
+                        for t in sig.params.iter_mut().chain(sig.rets.iter_mut()) {
+                            *t = substitute(t, &self.some_solved);
+                        }
+                        for arg in sig.generic_args.values_mut() {
+                            if let TypeArg::Type(t) = arg {
+                                *t = substitute(t, &self.some_solved);
+                            }
+                        }
+                    }
+                }
+                let Some((template_name, template)) = self.template_for(&target) else {
                     continue;
                 };
                 let Some(signature) = ins.signature.clone() else {
@@ -310,10 +392,17 @@ impl Monomorphiser {
                             .next()
                             .is_some_and(|owner| template.generics.iter().any(|g| g == owner))
                 });
+                // A `some` result parameter is never inferred from
+                // arguments; the solved concrete type is authoritative.
+                for (name, arg) in &self.some_solved {
+                    if template.generics.contains(name) {
+                        args.insert(name.clone(), arg.clone());
+                    }
+                }
                 if !self.args_are_closed(&template, &args) {
                     continue;
                 }
-                if let Some(instance) = self.instantiate(&target, &args) {
+                if let Some(instance) = self.instantiate(&template_name, &args) {
                     if let Op::Call {
                         target: CallTarget::Builtin(target),
                         ..
@@ -446,7 +535,23 @@ fn arg_mentions_generic(arg: &TypeArg, names: &BTreeSet<String>) -> bool {
 
 fn substitute_arg(arg: &TypeArg, map: &BTreeMap<String, TypeArg>) -> TypeArg {
     match arg {
-        TypeArg::Type(ty) => TypeArg::Type(substitute(ty, map)),
+        // A const generic spelled as a bare type (`Type(Path(n))`, the
+        // parser's form inside a signature recorded for a generic caller)
+        // bound to a constant must flip to the const form (D-30): nested
+        // instantiation — `selection_sort` calling `swap_at` — otherwise
+        // keeps `n` open in the recorded generic arguments even though
+        // every parameter type substituted to a closed `4`, and the inner
+        // call is never rewritten to its instance.
+        TypeArg::Type(ty) => {
+            if let TypeKind::Path { path, args } = &ty.kind {
+                if args.is_empty() && path.segments.len() == 1 {
+                    if let Some(TypeArg::Const(replacement)) = map.get(&path.segments[0].name) {
+                        return TypeArg::Const(substitute_const_expr(replacement, map));
+                    }
+                }
+            }
+            TypeArg::Type(substitute(ty, map))
+        }
         TypeArg::Const(expr) => TypeArg::Const(substitute_const_expr(expr, map)),
         TypeArg::Range(lo, hi) => TypeArg::Range(
             substitute_const_expr(lo, map),

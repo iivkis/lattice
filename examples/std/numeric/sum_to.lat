@@ -1,0 +1,10 @@
+//! example: std::numeric::sum_to
+//! expect: exit 0
+use std::numeric::sum_to;
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 8, work <= 8, mem <= 8) {
+    if sum_to(4u32) == 6u64 {
+        0
+    } else {
+        1
+    }
+}

@@ -41,7 +41,7 @@ fn text(o: &Output) -> String {
 const EDGES: &str = r#"use std::numeric::{bitlen, clz, ctz, popcount, pow2};
 
 pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 64, work <= 64, mem <= 16)
+  eff(stdio) cost(time <= 128, work <= 128, mem <= 16)
 {
   // 64 is the u64 width: the three count functions must agree with it at both
   // ends, and a 0 bit or a 0 count is the case a loop body usually forgets.

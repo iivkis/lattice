@@ -1,4 +1,4 @@
-//! The benchmark programs of `scripts/bench/` (docs/BENCH.md).
+//! The benchmark programs of `scripts/bench/` (docs/perf/BENCH.md).
 //!
 //! A benchmark is a claim with a number attached, so the programs are kept
 //! honest the same way the fixtures are: each one runs in the VM *and* as a

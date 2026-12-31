@@ -17,6 +17,7 @@
 
 pub mod erase;
 pub mod exports;
+pub mod fnptr;
 pub mod layout;
 pub mod lir;
 pub mod payload;

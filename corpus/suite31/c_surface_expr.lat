@@ -1,0 +1,9 @@
+// §3.1 (c) recognises an expression-level invocation, and it expands (D-25).
+surface twice {
+    ($e: expr) => {
+        $e + $e
+    };
+}
+pub fn f(n: u64) -> u64 eff() cost(time <= 8, work <= 8, mem = 0) {
+    twice!(n)
+}

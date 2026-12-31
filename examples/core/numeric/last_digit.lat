@@ -1,0 +1,10 @@
+//! example: core::numeric::last_digit
+//! expect: exit 0
+use core::numeric::last_digit;
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 8, work <= 8, mem <= 8) {
+    if last_digit(1234u64) == 4u64 {
+        0
+    } else {
+        1
+    }
+}

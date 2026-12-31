@@ -1,5 +1,5 @@
-//! The binary payload that carries a checked LIR program (`docs/BENCH.md` §2.16,
-//! `docs/DIRECTION.md` §11).
+//! The binary payload that carries a checked LIR program (`docs/perf/BENCH.md` §2.16,
+//! `docs/design/DIRECTION.md` §11).
 //!
 //! A `.latb` payload is defined by its producer (§11.4 fixes only the version
 //! prefix). Two forms exist and they are the same container:
@@ -15,7 +15,7 @@
 //! table, and everything derived from the bytes — each function's content address,
 //! the call list, the surface types behind the aggregate table — is recomputed at
 //! load instead of transported. A tampered body therefore changes its derived
-//! address, and the container's `lir_hash` claim stops matching (`docs/BENCH.md`
+//! address, and the container's `lir_hash` claim stops matching (`docs/perf/BENCH.md`
 //! §2.17 measures what this is worth).
 //!
 //! The anchor moves from "recompute `erase(core)`" to "validate what arrived", so
@@ -40,15 +40,44 @@
 //! to trust: it may only deliver programs whose local invariants hold, which is
 //! the same guarantee a wasm validator gives.
 
-use crate::lir::{Agg, LirField, LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy, LirValue};
-use lattice_ast::core::{Decay, LitVal, ReduceOrder, RegionId};
+use crate::lir::{
+    Agg, FfiParamMode, LirField, LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy, LirValue,
+};
+use lattice_ast::core::{Decay, FloatTy, LitVal, ReduceOrder, RegionId};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The payload prefix of the LIR form. Distinct from `FORMAT_VERSION=3`, so a
-/// loader never has to guess which form it holds.
-pub const MAGIC: &[u8] = b"LATTICE_LIR=2\n";
+/// loader never has to guess which form it holds. Version 3 encodes a float
+/// type by its format (`FloatTy`), not by width: version 2's width byte could
+/// not tell binary16 from bfloat16 apart (D-13), so a v2 body is refused
+/// rather than guessed at. Version 4 appends an `address` flag to `Field`
+/// (opcode 18): whether the result is the field's address (a borrow) or
+/// its stored value — v3 spelled the two identically (D-31 successor fix,
+/// 2026-12-30), so a v3 body is refused rather than guessed at. Version 5
+/// adds the `Suspend` terminator (tag 5, D-104 phase 2): a v4 body cannot
+/// spell a segment cut, so it is refused rather than guessed at.
+pub const MAGIC: &[u8] = b"LATTICE_LIR=5\n";
+
+fn float_tag(kind: FloatTy) -> u8 {
+    match kind {
+        FloatTy::F16 => 0,
+        FloatTy::BF16 => 1,
+        FloatTy::F32 => 2,
+        FloatTy::F64 => 3,
+    }
+}
+
+fn float_kind(tag: u8) -> Result<FloatTy, Diagnostic> {
+    Ok(match tag {
+        0 => FloatTy::F16,
+        1 => FloatTy::BF16,
+        2 => FloatTy::F32,
+        3 => FloatTy::F64,
+        other => return Err(unknown(other, "float kind")),
+    })
+}
 
 fn bad(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(ErrorCode::Bundle, Span::dummy(), message.into()).with_subcode("PAYLOAD")
@@ -74,7 +103,7 @@ fn unknown(tag: u8, what: &str) -> Diagnostic {
 /// into a table and every occurrence becomes an index. Instruction names
 /// (`addNocheck`), region labels (`y1`), types' struct names and call targets are
 /// the same few dozen strings over and over, so this is where most of the payload
-/// used to go (`docs/BENCH.md` §2.17).
+/// used to go (`docs/perf/BENCH.md` §2.17).
 ///
 /// The table is in first-seen order, which is a property of the traversal and not
 /// of a hash map: re-encoding a decoded program visits the same fields in the same
@@ -164,9 +193,9 @@ impl W {
                 self.u8(*bits);
                 self.bool(*signed);
             }
-            LirTy::Float { bits } => {
+            LirTy::Float { kind } => {
                 self.u8(3);
-                self.u8(*bits);
+                self.u8(float_tag(*kind));
             }
             LirTy::Ptr { to, mutable } => {
                 self.u8(4);
@@ -273,6 +302,25 @@ impl W {
     }
     fn instr(&mut self, ins: &LirInstr) -> Result<(), Diagnostic> {
         match ins {
+            // Indirect calls (D-93). The callee is a word whose meaning is the
+            // program's function table, so the encoding carries the symbol and
+            // the signature, and `verify` checks the whole-program agreement rule
+            // (`fnptr::check_agreement`) over the decoded program — the payload is
+            // checked as a program, not instruction by instruction.
+            LirInstr::FnAddr { symbol, ty } => {
+                self.u8(30);
+                self.str(symbol);
+                self.ty(ty)?;
+            }
+            LirInstr::CallValue { callee, args, rets } => {
+                self.u8(31);
+                self.u32(*callee);
+                self.slots(args)?;
+                self.u32(rets.len() as u32);
+                for ty in rets {
+                    self.ty(ty)?;
+                }
+            }
             LirInstr::Const(lit, ty) => {
                 self.u8(0);
                 self.lit(lit);
@@ -438,12 +486,14 @@ impl W {
                 index,
                 ty,
                 offset,
+                address,
             } => {
                 self.u8(18);
                 self.u32(*base);
                 self.u32(*index);
                 self.ty(ty)?;
                 self.u32(*offset);
+                self.bool(*address);
             }
             LirInstr::FieldStore {
                 base,
@@ -474,6 +524,11 @@ impl W {
                 }
                 self.bool(*aggregate);
             }
+            LirInstr::CopyArr { src, ty } => {
+                self.u8(29);
+                self.u32(*src);
+                self.ty(ty)?;
+            }
             LirInstr::Zeroize(v) => {
                 self.u8(21);
                 self.u32(*v);
@@ -497,6 +552,53 @@ impl W {
                 self.u8(23);
                 self.str(primitive);
                 self.values(args);
+            }
+            LirInstr::FfiCall {
+                symbol,
+                lib,
+                cap,
+                replayable,
+                args,
+                params,
+                modes,
+                rets,
+                outs,
+                passes,
+            } => {
+                self.u8(28);
+                self.str(symbol);
+                self.str(lib);
+                self.bool(cap.is_some());
+                if let Some(cap) = cap {
+                    self.str(cap);
+                }
+                self.bool(*replayable);
+                self.values(args);
+                self.u32(params.len() as u32);
+                for ty in params {
+                    self.ty(ty)?;
+                }
+                self.u32(modes.len() as u32);
+                for mode in modes {
+                    self.u8(match mode {
+                        FfiParamMode::Value => 0,
+                        FfiParamMode::RefCell => 1,
+                        FfiParamMode::PtrDirect => 2,
+                        FfiParamMode::HandleDeref => 3,
+                    });
+                }
+                self.u32(rets.len() as u32);
+                for ty in rets {
+                    self.ty(ty)?;
+                }
+                self.u32(outs.len() as u32);
+                for i in outs {
+                    self.u32(*i);
+                }
+                self.u32(passes.len() as u32);
+                for i in passes {
+                    self.u32(*i);
+                }
             }
             LirInstr::FoldBegin { decay, state_slots } => {
                 self.u8(24);
@@ -563,6 +665,21 @@ impl W {
                 self.u8(3);
                 self.u32(*state);
             }
+            LirTerm::Suspend { target, args } => {
+                self.u8(5);
+                self.u32(*target);
+                self.values(args);
+            }
+            LirTerm::Yield {
+                values,
+                target,
+                args,
+            } => {
+                self.u8(6);
+                self.values(values);
+                self.u32(*target);
+                self.values(args);
+            }
             LirTerm::Unreachable => self.u8(4),
         }
         Ok(())
@@ -594,7 +711,7 @@ impl W {
     /// regions: all three are functions of the bytes below, so carrying them is
     /// carrying the same information twice. The addresses are two of the largest
     /// fields in a function — 64 bytes — which is why leaving them out is most of
-    /// the size win (`docs/BENCH.md` §2.17).
+    /// the size win (`docs/perf/BENCH.md` §2.17).
     fn function(&mut self, f: &LirFn) -> Result<(), Diagnostic> {
         self.str(&f.name);
         self.slots(&f.params)?;
@@ -793,7 +910,9 @@ impl<'a> R<'a> {
                 bits: self.u8()?,
                 signed: self.bool()?,
             },
-            3 => LirTy::Float { bits: self.u8()? },
+            3 => LirTy::Float {
+                kind: float_kind(self.u8()?)?,
+            },
             4 => {
                 let to = Box::new(self.ty()?);
                 LirTy::Ptr {
@@ -965,6 +1084,7 @@ impl<'a> R<'a> {
                 index: self.u32()?,
                 ty: self.ty()?,
                 offset: self.u32()?,
+                address: self.bool()?,
             },
             19 => LirInstr::FieldStore {
                 base: self.u32()?,
@@ -991,6 +1111,27 @@ impl<'a> R<'a> {
                     aggregate: self.bool()?,
                 }
             }
+            30 => LirInstr::FnAddr {
+                symbol: self.str()?,
+                ty: self.ty()?,
+            },
+            31 => {
+                let callee = self.u32()?;
+                let args = self.slots()?;
+                let n = self.u32()? as usize;
+                if n > self.b.len() {
+                    return Err(truncated());
+                }
+                let mut rets = Vec::with_capacity(n);
+                for _ in 0..n {
+                    rets.push(self.ty()?);
+                }
+                LirInstr::CallValue { callee, args, rets }
+            }
+            29 => LirInstr::CopyArr {
+                src: self.u32()?,
+                ty: self.ty()?,
+            },
             21 => LirInstr::Zeroize(self.u32()?),
             22 => {
                 let op = self.str()?;
@@ -1011,6 +1152,60 @@ impl<'a> R<'a> {
                 primitive: self.str()?,
                 args: self.values()?,
             },
+            28 => {
+                let symbol = self.str()?;
+                let lib = self.str()?;
+                let cap = if self.bool()? {
+                    Some(self.str()?)
+                } else {
+                    None
+                };
+                let replayable = self.bool()?;
+                let args = self.values()?;
+                let nparams = self.u32()? as usize;
+                let mut params = Vec::with_capacity(nparams);
+                for _ in 0..nparams {
+                    params.push(self.ty()?);
+                }
+                let nmodes = self.u32()? as usize;
+                let mut modes = Vec::with_capacity(nmodes);
+                for _ in 0..nmodes {
+                    modes.push(match self.u8()? {
+                        0 => FfiParamMode::Value,
+                        1 => FfiParamMode::RefCell,
+                        2 => FfiParamMode::PtrDirect,
+                        3 => FfiParamMode::HandleDeref,
+                        other => return Err(unknown(other, "ffi parameter mode")),
+                    });
+                }
+                let nrets = self.u32()? as usize;
+                let mut rets = Vec::with_capacity(nrets);
+                for _ in 0..nrets {
+                    rets.push(self.ty()?);
+                }
+                let nouts = self.u32()? as usize;
+                let mut outs = Vec::with_capacity(nouts);
+                for _ in 0..nouts {
+                    outs.push(self.u32()?);
+                }
+                let npasses = self.u32()? as usize;
+                let mut passes = Vec::with_capacity(npasses);
+                for _ in 0..npasses {
+                    passes.push(self.u32()?);
+                }
+                LirInstr::FfiCall {
+                    symbol,
+                    lib,
+                    cap,
+                    replayable,
+                    args,
+                    params,
+                    modes,
+                    rets,
+                    outs,
+                    passes,
+                }
+            }
             24 => {
                 let decay = match self.u8()? {
                     0 => Decay::Linear,
@@ -1064,6 +1259,15 @@ impl<'a> R<'a> {
             }
             3 => LirTerm::PollPending(self.u32()?),
             4 => LirTerm::Unreachable,
+            5 => LirTerm::Suspend {
+                target: self.u32()?,
+                args: self.values()?,
+            },
+            6 => LirTerm::Yield {
+                values: self.values()?,
+                target: self.u32()?,
+                args: self.values()?,
+            },
             other => return Err(unknown(other, "terminator")),
         })
     }
@@ -1318,6 +1522,19 @@ where
                         }
                         tys(rets, f)?;
                     }
+                    LirInstr::FnAddr { ty: t, .. } => walk(t, f)?,
+                    LirInstr::CallValue { callee, args, rets } => {
+                        let _ = callee;
+                        for (_, t) in args {
+                            walk(t, f)?;
+                        }
+                        tys(rets, f)?;
+                    }
+                    LirInstr::FfiCall { params, rets, .. } => {
+                        tys(params, f)?;
+                        tys(rets, f)?;
+                    }
+                    LirInstr::CopyArr { ty: t, .. } => walk(t, f)?,
                     LirInstr::Reduce { ty: t, .. } => walk(t, f)?,
                     LirInstr::ValuedParJoin { ty: t, fields, .. } => {
                         if let Some(t) = t {
@@ -1429,7 +1646,7 @@ fn check_types_sized(program: &LirProgram) -> Result<(), Diagnostic> {
                     }
                     Ok(())
                 }
-                LirTy::Int { bits, .. } | LirTy::Float { bits } => {
+                LirTy::Int { bits, .. } => {
                     if *bits == 0 || *bits % 8 != 0 {
                         return Err(bad(format!("scalar width {bits} is not a whole byte"))
                             .with_subcode("PAYLOAD_TYPE"));
@@ -1566,6 +1783,15 @@ fn check_flow(program: &LirProgram) -> Result<(), Diagnostic> {
                     edge(*else_region, else_args, "else edge")?;
                 }
                 LirTerm::Jmp { target, args } => edge(*target, args, "jump")?,
+                LirTerm::Suspend { target, args } => edge(*target, args, "suspend")?,
+                LirTerm::Yield {
+                    values,
+                    target,
+                    args,
+                } => {
+                    term_reads(values, "yield")?;
+                    edge(*target, args, "yield edge")?;
+                }
                 LirTerm::Ret(values, out_params) => {
                     term_reads(values, "return")?;
                     for (index, value) in out_params {
@@ -1578,8 +1804,8 @@ fn check_flow(program: &LirProgram) -> Result<(), Diagnostic> {
                         }
                         term_reads(std::slice::from_ref(value), "returned parameter")?;
                     }
-                    // A generated poll function exposes an encoded-state ABI, so its
-                    // region returns are deliberately not the signature.
+                    // A generated poll function keeps the original result types
+                    // (Ret is Ready); its region returns are the signature.
                     if !f.is_poll && values.len() != f.rets.len() {
                         return Err(bad(format!(
                             "function `{}` region R{} returns {} value(s), the signature declares {}",
@@ -1616,6 +1842,9 @@ pub fn verify(bytes: &[u8], program: &LirProgram) -> Result<(), Diagnostic> {
     check_types_sized(program)?;
     check_aggregates(program)?;
     check_flow(program)?;
+    // D-93: a decoded program that calls through a word must name its callees
+    // and agree with them, exactly as native requires of a fresh one.
+    crate::fnptr::check_agreement(program)?;
     // The definition-before-use pass lives with the erasure that produces the same
     // shape, so both a fresh program and a decoded one answer to one rule.
     crate::erase::validate_program(program).map_err(|d| {
