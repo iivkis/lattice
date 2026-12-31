@@ -1151,8 +1151,6 @@ mod tests {
             rets: vec![ty.clone()],
             entry: 1,
             regions: vec![region],
-            is_poll: false,
-            state_slots: Vec::new(),
             calls: Vec::new(),
         };
         let arithmetic = f(region(
@@ -1263,8 +1261,6 @@ mod tests {
             rets: vec![ptr.clone(), LirTy::Bool],
             entry: 1,
             regions: vec![region],
-            is_poll: false,
-            state_slots: Vec::new(),
             calls: Vec::new(),
         };
         let Planned {

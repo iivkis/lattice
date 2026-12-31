@@ -298,6 +298,11 @@ pub enum CallTarget {
     Builtin(String),
     /// extern "C" bind symbol
     Bind(String),
+    /// Indirect call through a `FnPtr` value: operand 0 is the closure value,
+    /// the remaining operands are the visible arguments (DEVIATIONS D-93).
+    /// The signature travels on the instruction (`CoreInstr::signature`), so
+    /// erasure needs no name to resolve.
+    Indirect,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -391,7 +396,6 @@ pub enum Op {
     },
     SliceView,
     CopySlice,
-    ArrLenSet,
     // --- tensor reduction ---
     //
     // `Reduce` is the one tensor operation the pipeline executes: lowering does
@@ -485,9 +489,6 @@ pub enum Op {
         index: u32,
         variants: u32,
     },
-    Inject {
-        variant: u32,
-    },
     Tuple(u32),
     Pack,
     Unpack,
@@ -495,6 +496,13 @@ pub enum Op {
     Call {
         target: CallTarget,
         nargs: u32,
+    },
+    /// Build a `FnPtr` value for the closure function `target` (DEVIATIONS
+    /// D-93): the operands are the captured values, in capture order, and the
+    /// result is typed `FnPtr[ret]`. A named function used as a value is the
+    /// zero-capture case. The visible signature travels on the instruction.
+    MakeClosure {
+        target: String,
     },
     FoldBegin {
         decay: Decay,
@@ -507,13 +515,6 @@ pub enum Op {
     ParJoin {
         lanes: u32,
     },
-    FutureNew {
-        target: CallTarget,
-    },
-    Poll,
-    Spawn,
-    Join,
-    Cancel,
     Send {
         src: String,
         dst: String,
@@ -588,7 +589,6 @@ impl Op {
             Slice { .. } => "slice",
             SliceAt { .. } => "slice_at",
             CopySlice => "copy_slice",
-            ArrLenSet => "arr_len_set",
             Reduce { .. } => "reduce",
             PtrLoad { .. } => "ptr_load",
             PtrStore { .. } => "ptr_store",
@@ -613,20 +613,15 @@ impl Op {
             Field { .. } => "field",
             FieldSet { .. } => "field_set",
             Project { .. } => "project",
-            Inject { .. } => "inject",
             Tuple(_) => "tuple",
             Pack => "pack",
             Unpack => "unpack",
             Call { .. } => "call",
+            MakeClosure { .. } => "closure",
             FoldBegin { .. } => "fold",
             FoldNext { .. } => "fold_next",
             FoldDone => "fold_done",
             ParJoin { .. } => "par_join",
-            FutureNew { .. } => "future_new",
-            Poll => "poll",
-            Spawn => "spawn",
-            Join => "join",
-            Cancel => "cancel",
             Send { .. } => "send",
             SendTag { .. } => "send_tag",
             FfiCall { .. } => "ffi_call",
@@ -690,8 +685,6 @@ pub enum Terminator {
     FoldBrk(RegionId),
     /// `par.join R`
     ParJoin(RegionId),
-    /// `suspend R`
-    Suspend(RegionId),
     Yield(Vec<ValueId>),
     Stop(Vec<ValueId>),
     Unreachable,
@@ -706,7 +699,7 @@ impl Terminator {
                 ..
             } => vec![*then_region, *else_region],
             Terminator::Jmp { target, .. } => vec![*target],
-            Terminator::FoldBrk(r) | Terminator::ParJoin(r) | Terminator::Suspend(r) => vec![*r],
+            Terminator::FoldBrk(r) | Terminator::ParJoin(r) => vec![*r],
             _ => vec![],
         }
     }
@@ -718,7 +711,6 @@ impl Terminator {
             Terminator::Ret(..) => "ret",
             Terminator::FoldBrk(_) => "fold.brk",
             Terminator::ParJoin(_) => "par.join",
-            Terminator::Suspend(_) => "suspend",
             Terminator::Yield(_) => "yield",
             Terminator::Stop(_) => "stop",
             Terminator::Unreachable => "unreachable",
@@ -758,7 +750,6 @@ pub struct CoreRegion {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FnKind {
     Sync,
-    Async,
     Stream,
     Chor,
     Extern,
@@ -850,7 +841,6 @@ impl fmt::Display for CoreFn {
                 )?,
                 Terminator::FoldBrk(r) => writeln!(f, "    fold.brk y{}", r)?,
                 Terminator::ParJoin(r) => writeln!(f, "    par.join y{}", r)?,
-                Terminator::Suspend(r) => writeln!(f, "    suspend y{}", r)?,
                 Terminator::Yield(vs) => writeln!(
                     f,
                     "    yield {}",
@@ -1050,21 +1040,6 @@ pub const OPCODE_FAMILIES: &[OpcodeFamilyInfo] = &[
         family: "par_join",
         obligations: "disjoint footprints, residual equality",
         llvm: "join (threads/tasks/sequential)",
-    },
-    OpcodeFamilyInfo {
-        family: "future_new",
-        obligations: "capture certs only (no execution)",
-        llvm: "state struct construction",
-    },
-    OpcodeFamilyInfo {
-        family: "poll",
-        obligations: "segment totality",
-        llvm: "state machine dispatch",
-    },
-    OpcodeFamilyInfo {
-        family: "spawn",
-        obligations: "StrandCert: 'static + Send, token confinement",
-        llvm: "call __lat_spawn",
     },
     OpcodeFamilyInfo {
         family: "send",

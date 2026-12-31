@@ -4,9 +4,10 @@
 //! [`container::verify`] has checked the format version, the canonical hash, the
 //! `erase(core) == lir` claim, the certificate bundle and the capability mask.
 //! Execution itself is LIR interpretation over a 64-byte arena with strict IEEE-754
-//! semantics, driven by `lattice-exec` and traced through `lattice-runtime`.
+//! semantics, traced through `lattice-runtime`.
 #![forbid(unsafe_code)]
 
+pub mod bind;
 pub mod conformance;
 pub mod container;
 pub mod derive;

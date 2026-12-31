@@ -63,6 +63,8 @@ pub const MODULES: &[(&str, &str)] = &[
     ("std::ser", include_str!("../../../stdlib/std/ser.lat")),
     ("std::sim", include_str!("../../../stdlib/std/sim.lat")),
     ("std::sort", include_str!("../../../stdlib/std/sort.lat")),
+    ("std::sys", include_str!("../../../stdlib/std/sys.lat")),
+    ("std::time", include_str!("../../../stdlib/std/time.lat")),
 ];
 
 fn source(module: &str) -> Option<&'static str> {
@@ -130,9 +132,25 @@ fn find_item(items: &[Item], path: &[String]) -> Option<Item> {
             _ => None,
         })?;
     }
-    scope
+    if let Some(item) = scope
         .iter()
         .find(|item| item.name().as_deref() == Some(last.as_str()))
+    {
+        return Some(item.clone());
+    }
+    // A bind function has no item of its own to name: the `extern "C"` block
+    // that declares it is anonymous (`Item::name` is `None`), so the name
+    // lookup above cannot reach it. The block is the item — splicing it is
+    // what makes the body's call resolvable, and `collect_blocks` then
+    // registers every function it declares. This is how a `std::sys` body
+    // reaches the world: the declaration stays in the library file, the
+    // program gains exactly the block its called bodies name.
+    scope
+        .iter()
+        .find(|item| match &item.kind {
+            ItemKind::Extern(block) => block.items.iter().any(|f| f.name.name == *last),
+            _ => false,
+        })
         .cloned()
 }
 
@@ -165,6 +183,66 @@ fn declares_trait(items: &[Item], path: &[String]) -> bool {
         .any(|item| matches!(&item.kind, ItemKind::Trait(t) if t.name.name == *trait_name))
 }
 
+/// `(path of the type's module, impl item)` for a key that names an inherent
+/// method (`std::time::Duration::from_millis` → the `impl Duration` block).
+///
+/// The type and its impl live in the same module — the same rule `impls_for`
+/// follows — so the search starts at the scope the path names and walks down
+/// through nested inline modules. A trait impl is not a hit: its methods are
+/// the trait's declarations, handled by `declares_trait`.
+fn find_impl_method(items: &[Item], path: &[String]) -> Option<(Vec<String>, Item)> {
+    use lattice_ast::surface::ImplItem;
+    let (method, owner_path) = path.split_last()?;
+    let (type_name, dirs) = owner_path.split_last()?;
+    let mut scope = items;
+    for step in dirs {
+        scope = scope.iter().find_map(|item| match &item.kind {
+            ItemKind::Mod(m) if m.name.name == *step => m.items.as_deref(),
+            _ => None,
+        })?;
+    }
+    fn walk(
+        items: &[Item],
+        at: &mut Vec<String>,
+        type_name: &str,
+        method: &str,
+    ) -> Option<(Vec<String>, Item)> {
+        for item in items {
+            match &item.kind {
+                ItemKind::Impl(im) => {
+                    if im.trait_ref.is_none()
+                        && impl_self_name(item).as_deref() == Some(type_name)
+                        && im.items.iter().any(|it| {
+                            matches!(
+                                it,
+                                ImplItem::Fn(f) if f.name.name == method
+                            )
+                        })
+                    {
+                        let mut found = at.clone();
+                        found.push(type_name.to_string());
+                        return Some((found, item.clone()));
+                    }
+                }
+                ItemKind::Mod(m) => {
+                    if let Some(inner) = &m.items {
+                        at.push(m.name.name.clone());
+                        let hit = walk(inner, at, type_name, method);
+                        at.pop();
+                        if hit.is_some() {
+                            return hit;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    let mut at: Vec<String> = dirs.to_vec();
+    walk(scope, &mut at, type_name, method)
+}
+
 /// Insert `item` at `path`, creating the `pub mod` blocks it needs.
 ///
 /// Returns `false` when the program already owns a name on the way: a `mod
@@ -182,6 +260,18 @@ fn insert(items: &mut Vec<Item>, path: &[String], item: Item) -> bool {
             .any(|existing| existing.name().as_deref() == Some(first.as_str()))
         {
             return true; // already linked: splicing twice is not an error
+        }
+        // An anonymous bind block is keyed by the functions it declares, not
+        // by a name: two spliced bodies in one module that call into the same
+        // block (`std::sys::clock::now_nanos` and `now_sec` both read
+        // `clock_gettime`) must land it once, or the program holds two
+        // anonymous extern blocks and expansion refuses the duplicate.
+        if matches!(item.kind, ItemKind::Extern(_))
+            && items
+                .iter()
+                .any(|existing| same_bind_block(existing, &item))
+        {
+            return true;
         }
         items.push(item);
         return true;
@@ -244,6 +334,38 @@ pub fn splice(items: &mut Vec<Item>, keys: &BTreeSet<String>) -> Vec<String> {
             // (`core::fmt::Display::fmt`): there is no library body to link, and
             // its symbol is not a function this pass can emit.
             if declares_trait(file, &path) {
+                continue;
+            }
+            // An inherent method key (`std::time::Duration::from_millis`): the
+            // body lives in an impl block, which has no name `find_item` can
+            // reach. The impl is landed whole — its methods call each other
+            // through values, so a method-at-a-time splice would strand the
+            // siblings — and the closure over its own calls is chased the
+            // same way as for any spliced body.
+            if let Some((type_at, impl_item)) = find_impl_method(file, &path) {
+                let prefix = module_segments(module);
+                let mut segments = prefix.clone();
+                segments.extend(type_at.iter().cloned());
+                land_anonymous(items, &segments, impl_item.clone());
+                let scope = type_at[..type_at.len().saturating_sub(1)].to_vec();
+                let mut pending: Vec<(Vec<String>, Item)> = Vec::new();
+                for callee in called_paths(&impl_item) {
+                    if let Some(found) = find_scoped(file, &scope, &callee) {
+                        pending.push(found);
+                    }
+                }
+                for named in named_type_paths(&impl_item) {
+                    if let Some((found, decl)) = find_scoped(file, &scope, &named) {
+                        if matches!(
+                            decl.kind,
+                            ItemKind::TypeAlias(_) | ItemKind::Struct(_) | ItemKind::Enum(_)
+                        ) {
+                            pending.push((found, decl));
+                        }
+                    }
+                }
+                let mut spliced = BTreeSet::new();
+                splice_pending(items, &prefix, file, &mut pending, &mut spliced);
                 continue;
             }
             missing.push(key.clone());
@@ -426,6 +548,24 @@ fn land_anonymous(items: &mut Vec<Item>, prefix: &[String], item: Item) {
     land_anonymous(inner, rest, item);
 }
 
+/// Whether two items are the same bind block: the same library and the same
+/// declared functions. The library is read off the block's own `#[bind(...)]`
+/// attributes (the block may carry the attribute, its functions may, or both —
+/// `bind::block_of` chains them at analysis time; here the union of spelled
+/// names is identity enough, because the same source block spliced twice
+/// spells identically).
+fn same_bind_block(a: &Item, b: &Item) -> bool {
+    fn declared(item: &Item) -> Option<Vec<String>> {
+        let ItemKind::Extern(block) = &item.kind else {
+            return None;
+        };
+        let mut names: Vec<String> = block.items.iter().map(|f| f.name.name.clone()).collect();
+        names.sort();
+        Some(names)
+    }
+    matches!((declared(a), declared(b)), (Some(x), Some(y)) if x == y)
+}
+
 /// Whether two items are the same `impl`: the trait it implements and the type
 /// it implements it for. Splicing is idempotent — the same `impl` reached from
 /// two keys is one declaration, not `E1004` twice.
@@ -461,6 +601,20 @@ fn splice_with_siblings(
     let prefix = module_segments(module);
     let mut spliced: BTreeSet<Vec<String>> = BTreeSet::new();
     let mut pending: Vec<(Vec<String>, Item)> = vec![(path, item)];
+    splice_pending(items, &prefix, file, &mut pending, &mut spliced)
+}
+
+/// The pending loop of `splice_with_siblings`, shared with the inherent-method
+/// landing in `splice`: both splice an item and then chase, transitively, the
+/// same-file siblings its body names. Returns whether the first pending item
+/// landed (the caller's `missing` case when it did not).
+fn splice_pending(
+    items: &mut Vec<Item>,
+    prefix: &[String],
+    file: &[Item],
+    pending: &mut Vec<(Vec<String>, Item)>,
+    spliced: &mut BTreeSet<Vec<String>>,
+) -> bool {
     let mut root_landed = true;
     let mut first = true;
     while let Some((at, next)) = pending.pop() {
@@ -468,7 +622,7 @@ fn splice_with_siblings(
             first = false;
             continue;
         }
-        let mut segments = prefix.clone();
+        let mut segments: Vec<String> = prefix.to_vec();
         segments.extend(at.iter().cloned());
         let landed = insert(items, &segments, next.clone());
         if first {
@@ -660,22 +814,35 @@ fn named_type_paths(item: &Item) -> Vec<Vec<String>> {
 /// which is what `find_item` would have to resolve, and no library body calls a
 /// sibling that way today.
 fn called_paths(item: &Item) -> Vec<Vec<String>> {
+    use lattice_ast::surface::{Block, ImplItem};
+    fn in_block(body: &Block, out: &mut Vec<Vec<String>>) {
+        visit_block(body, &mut |e| {
+            let ExprKind::Call { callee, .. } = &e.kind else {
+                return;
+            };
+            let ExprKind::Path { path, .. } = &callee.kind else {
+                return;
+            };
+            let segments: Vec<String> = path.segments.iter().map(|s| s.name.clone()).collect();
+            if !segments.is_empty() && !out.contains(&segments) {
+                out.push(segments);
+            }
+        });
+    }
     let mut out = Vec::new();
-    let ItemKind::Fn(f) = &item.kind else {
-        return out;
-    };
-    visit_block(&f.body, &mut |e| {
-        let ExprKind::Call { callee, .. } = &e.kind else {
-            return;
-        };
-        let ExprKind::Path { path, .. } = &callee.kind else {
-            return;
-        };
-        let segments: Vec<String> = path.segments.iter().map(|s| s.name.clone()).collect();
-        if !segments.is_empty() && !out.contains(&segments) {
-            out.push(segments);
+    match &item.kind {
+        ItemKind::Fn(f) => in_block(&f.body, &mut out),
+        // An impl landed whole (an inherent-method key) calls siblings from
+        // its methods' bodies exactly as a spliced function does.
+        ItemKind::Impl(im) => {
+            for it in &im.items {
+                if let ImplItem::Fn(f) = it {
+                    in_block(&f.body, &mut out);
+                }
+            }
         }
-    });
+        _ => {}
+    }
     out
 }
 
@@ -690,6 +857,8 @@ mod tests {
     /// The sweep is over *symbols*, not keys: the table also answers under bare
     /// names (`is_even`) and trait paths (`Display::fmt_display`), and a trait
     /// method is a declaration the impl supplies rather than a body to link.
+    /// An inherent method's body is its impl block, landed whole by the same
+    /// fallback `splice` applies to its symbol (`find_impl_method`).
     /// A signature that names a `type` alias links the alias with the function:
     /// `-> OptionU64` cannot be typed without the declaration of the name, and an
     /// alias brings no body and no layout (unlike a struct, which would drag a
@@ -734,6 +903,7 @@ mod tests {
             );
             if find_item(&file.program.items, &path).is_none()
                 && !declares_trait(&file.program.items, &path)
+                && find_impl_method(&file.program.items, &path).is_none()
             {
                 missing.push(symbol.clone());
             }

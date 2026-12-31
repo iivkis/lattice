@@ -8,8 +8,7 @@
 //! callee's own canonical hash so mutual recursion needs no index convention.
 
 use crate::core::{
-    CallTarget, CoreFn, CoreInstr, CoreRegion, FnKind, LitVal, Op, Terminator, DOMAIN_CANON,
-    DOMAIN_WIRE,
+    CallTarget, CoreFn, CoreRegion, FnKind, LitVal, Op, Terminator, DOMAIN_CANON, DOMAIN_WIRE,
 };
 use crate::surface::{Mode, Type, TypeArg, TypeKind};
 use std::fmt;
@@ -361,10 +360,13 @@ fn encode_op(e: &mut Encoder, op: &Op) {
                     e.tag(3);
                     e.str(b);
                 }
+                CallTarget::Indirect => {
+                    e.tag(4);
+                }
             }
             e.u32(*nargs);
         }
-        Op::FutureNew { target } | Op::Grad { target } => match target {
+        Op::Grad { target } => match target {
             CallTarget::Hash(h) => {
                 e.tag(1);
                 e.str(h);
@@ -376,6 +378,9 @@ fn encode_op(e: &mut Encoder, op: &Op) {
             CallTarget::Bind(b) => {
                 e.tag(3);
                 e.str(b);
+            }
+            CallTarget::Indirect => {
+                e.tag(4);
             }
         },
         _ => {
@@ -390,9 +395,10 @@ pub fn canonical_fn(f: &CoreFn) -> Hash {
     let mut e = Encoder::new();
     e.tag(0x40); // corefn
     e.str(&f.name);
+    // Slot 1 was `Async`, removed with the async model (§4.6.3); the other
+    // slots keep their numbers so existing hashes do not move.
     e.u8(match f.kind {
         FnKind::Sync => 0,
-        FnKind::Async => 1,
         FnKind::Stream => 2,
         FnKind::Chor => 3,
         FnKind::Extern => 4,
@@ -532,10 +538,6 @@ pub fn canonical_fn(f: &CoreFn) -> Hash {
                 e.tag(4);
                 e.u32(idx(*r));
             }
-            Terminator::Suspend(r) => {
-                e.tag(5);
-                e.u32(idx(*r));
-            }
             Terminator::Yield(vs) => {
                 e.tag(6);
                 for v in vs {
@@ -554,25 +556,10 @@ pub fn canonical_fn(f: &CoreFn) -> Hash {
     e.finish_hash()
 }
 
-/// Canonical hash over an arbitrary instruction list (used by the tool layer for
-/// skeleton hashing, §8 `E7006`).
-pub fn skeleton_hash(instrs: &[CoreInstr]) -> Hash {
-    let mut e = Encoder::new();
-    e.tag(0x41);
-    for i in instrs {
-        e.str(i.op.family());
-        // Trap and non-trap instructions have different runtime semantics;
-        // do not collapse them in the skeleton used by policy checks.
-        e.bool(i.trap);
-        e.u32(i.operands.len() as u32);
-        e.u32(i.lits.len() as u32);
-    }
-    e.finish_hash()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::CoreInstr;
 
     #[test]
     fn sha256_known_vectors() {
@@ -640,14 +627,10 @@ mod tests {
     }
 
     #[test]
-    fn trap_markers_change_canonical_and_skeleton_hashes() {
+    fn trap_markers_change_the_canonical_hash() {
         assert_ne!(
             canonical_fn(&trap_function(false)),
             canonical_fn(&trap_function(true))
-        );
-        assert_ne!(
-            skeleton_hash(&[trap_instruction(false)]),
-            skeleton_hash(&[trap_instruction(true)])
         );
     }
 }

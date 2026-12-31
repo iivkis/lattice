@@ -1021,6 +1021,12 @@ pub struct FnSig {
     pub ret: Option<RetTy>,
     pub clauses: Clauses,
     pub body: Option<Block>,
+    /// `async fn` in a trait declaration (§4.6.3). Kept so the checker can
+    /// refuse it by name (D-121) instead of dispatching it as sync code.
+    pub is_async: bool,
+    /// `unsafe fn` in a trait declaration (§7.1): same refusal as a free
+    /// `unsafe fn` (D-87), now reachable because the flag is stored.
+    pub is_unsafe: bool,
     pub span: Span,
 }
 

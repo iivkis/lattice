@@ -59,8 +59,6 @@ fn add42() -> LirFn {
             vec![Some(1)],
             LirTerm::Ret(vec![1], Vec::new()),
         )],
-        is_poll: false,
-        state_slots: Vec::new(),
         calls: Vec::new(),
     }
 }
@@ -129,14 +127,13 @@ fn main_fn() -> LirFn {
                 LirTerm::Ret(vec![5], Vec::new()),
             ),
         ],
-        is_poll: false,
-        state_slots: Vec::new(),
         calls: Vec::new(),
     }
 }
 
 fn program() -> LirProgram {
     LirProgram {
+        binds: Default::default(),
         functions: vec![add42(), main_fn()],
         ..LirProgram::default()
     }
@@ -218,8 +215,6 @@ fn down() -> LirFn {
                 },
             ),
         ],
-        is_poll: false,
-        state_slots: Vec::new(),
         calls: Vec::new(),
     }
 }
@@ -249,14 +244,13 @@ fn main_calls_down() -> LirFn {
             vec![Some(1), Some(2)],
             LirTerm::Ret(vec![2], Vec::new()),
         )],
-        is_poll: false,
-        state_slots: Vec::new(),
         calls: Vec::new(),
     }
 }
 
 fn call_program() -> LirProgram {
     LirProgram {
+        binds: Default::default(),
         functions: vec![down(), main_calls_down()],
         ..LirProgram::default()
     }
@@ -400,11 +394,10 @@ fn a_loop_that_leaks_into_an_uncompiled_region_is_not_entered() {
                 LirTerm::Ret(vec![8], Vec::new()),
             ),
         ],
-        is_poll: false,
-        state_slots: Vec::new(),
         calls: Vec::new(),
     };
     let program = LirProgram {
+        binds: Default::default(),
         functions: vec![f],
         ..LirProgram::default()
     };
@@ -500,11 +493,10 @@ fn a_trap_inside_machine_code_reports_the_interpreters_trap() {
                 LirTerm::Ret(vec![7], Vec::new()),
             ),
         ],
-        is_poll: false,
-        state_slots: Vec::new(),
         calls: Vec::new(),
     };
     let program = LirProgram {
+        binds: Default::default(),
         functions: vec![f],
         ..LirProgram::default()
     };

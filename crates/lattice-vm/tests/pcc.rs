@@ -192,11 +192,10 @@ fn the_vm_refuses_a_capability_call_it_was_not_granted() {
             results: vec![None],
             term: LirTerm::Ret(vec![], Vec::new()),
         }],
-        is_poll: false,
-        state_slots: Vec::new(),
         calls: vec!["sql".into()],
     };
     let program = LirProgram {
+        binds: Default::default(),
         functions: vec![f],
         exports: Default::default(),
         layouts: Default::default(),
@@ -239,11 +238,10 @@ fn primitives_go_through_the_runtime() {
             results: vec![Some(1)],
             term: LirTerm::Ret(vec![1], Vec::new()),
         }],
-        is_poll: false,
-        state_slots: Vec::new(),
         calls: Vec::new(),
     };
     let program = LirProgram {
+        binds: Default::default(),
         functions: vec![f],
         exports: Default::default(),
         layouts: Default::default(),

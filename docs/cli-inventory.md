@@ -36,9 +36,9 @@
 | `doc <file\|std/> -o <dir>` | **частично** | только один `.lat` файл; каталог (`std/`) как аргумент не поддержан (`doc stdlib/std` → 1 `E1001/IO`); `-o` необязателен (без него — markdown в stdout); успешный `--json` не меняет markdown, а `--json`/`--first` влияют только на диагностики | `doc f.lat -o /tmp/d` → 0, `wrote …`; `doc f.lat --json` → markdown; `doc stdlib/std` → 1 `E1001/IO` |
 | `mcp` / `mcp --mask <file\|surface>` / `mcp --stats <file>` | **частично** | JSON-RPC: `CHECK`, `GET_MASK`, `LIST_STDLIB`, `LIST_TRAITS`, `GET_SIGNATURE`, `GET_EXAMPLE`; индекс только по написанному `stdlib/`; `GET_EXAMPLE` возвращает ошибку, если `#[example]` нет. Valued one-shot формы: `mcp --mask surface`, `mcp --mask <file>` и `mcp --stats <file>` → JSON. Bare `--mask`, bare `--stats` и combined `--mask --stats` → exit 2; masks/statistics не являются LL(1) conflict table | `mcp --mask surface` → JSON; `mcp --stats <file>` → JSON; `tools/list` → 6 инструментов |
 | `lsp` | **частично** | JSON-RPC framing, initialize, full-sync didOpen/didChange, publishDiagnostics, shutdown/exit; hover/completion и другие LSP-возможности не анонсируются | `lsp` → 0 на EOF; framed initialize/didOpen → diagnostics |
-| `replay <file.lat> <file.latr> [--entry] [--arg]` | **частично** | `--entry` и типизированные `--arg` используют тот же разбор аргументов, что и `run`; framing/число/плотность записей проверяются для v2 и v3, записи и длина сравниваются до вердикта `E8003` для старой версии. Трассы можно писать через implementation-local `run --trace <path>`; VM записывает `CapCheck` и `Schedule` для valued `par`, но не все events покрыты. Позитивный one-record replay для `par:1`/`par:2` и отказ на изменённом payload проверены | `replay f.lat t.latr` → 0 для пустой трассы; `replay f.lat t.latr --arg 41` → 0 для entry с одним `u64`; без нужного аргумента → 2; v2 → 0 с `E8003`; мусор/расхождение → 1 `E8001`/`REPLAY` |
-| `format <file> [--surface\|--ssmf]` | **частично** | surface — режим по умолчанию, `--ssmf` печатает Core; форматирование SSMF не редактирует исходник | `format f.lat --surface` → 0; `format f.lat --ssmf` → 0 |
-| `view <file> [--human\|--skel\|--core\|--lir]` | **есть** | `--ssmf` перенесён в `format` и здесь отвергается; `--skel` показывает SSMF, `--core` — lowered Core с регионами, `--lir` — сигнатуры LIR | `view f.lat --human` → 0; `--skel` → 0; `--core` → 0 и region graph; `--ssmf` → 2 |
+| `replay <file.lat> <file.latr> [--entry] [--arg]` | **частично** | `--entry` и типизированные `--arg` используют тот же разбор аргументов, что и `run`; framing/число/плотность записей проверяются в v4 (v2/v3 — verify-only с `E8003`); bind-вызовы повторяются из payload записи без хост-библиотеки (D-105). Трассы можно писать через implementation-local `run --trace <path>`; VM записывает `CapCheck` и `Schedule` для valued `par`, но не все events покрыты. Позитивный one-record replay для `par:1`/`par:2` и отказ на изменённом payload проверены | `replay f.lat t.latr` → 0 для пустой трассы; `replay f.lat t.latr --arg 41` → 0 для entry с одним `u64`; без нужного аргумента → 2; v2 → 0 с `E8003`; мусор/расхождение → 1 `E8001`/`REPLAY` |
+| `format <file> [--surface]` | **частично** | surface — режим по умолчанию и единственный; `--ssmf` (3.0.1-написание) удалён и возвращает 2 | `format f.lat --surface` → 0; `format f.lat --ssmf` → 2 |
+| `view <file> [--human\|--skel\|--core\|--lir]` | **есть** | `--ssmf` не существует и здесь отвергается; `--skel` показывает SSMF, `--core` — lowered Core с регионами, `--lir` — сигнатуры LIR | `view f.lat --human` → 0; `--skel` → 0; `--core` → 0 и region graph; `--ssmf` → 2 |
 | `hash <file>` / `--domain constants` / `--regression <prev>` | **есть** | `#H` по функциям (§2.4), константы, проверка регрессии (exit 1) | `hash --domain bogus` → 2 |
 
 **Команды — это разбиение, а не пересечение категорий.** 16 команд §15.2,
@@ -63,9 +63,9 @@
 
 ## Флаги §15.2
 
-В измеряемой таблице `tests/cli_inventory.rs` — **34** исходные пары
-«команда + флаг»: **есть 30**, **заглушка 0**, **нет 4**;
-сумма 34. Это не полный whitelist текущего CLI: дополнительные и отдельно
+В измеряемой таблице `tests/cli_inventory.rs` — **33** исходные пары
+«команда + флаг»: **есть 29**, **заглушка 0**, **нет 4**;
+сумма 33. Это не полный whitelist текущего CLI: дополнительные и отдельно
 учитываемые флаги перечислены ниже; полный список — `lat --help --json`.
 
 Четыре флага в столбце «Нет» не принимаются — ни как inert compatibility, ни
@@ -75,10 +75,9 @@
 без подсказки оставил бы рабочий скрипт без пути вперёд. Это соответствует общей
 формулировке help «a flag a command does not read is a usage error». `build --emit-header`,
 `test --caps` и оба `--…-dir` флагов audit имеют проверяемые эффекты.
-`format --surface` эквивалентен режиму по умолчанию; `format --ssmf` и
-`replay --entry` реализованы.
+`format --surface` эквивалентен режиму по умолчанию, а `replay --entry` реализован.
 
-Отдельно, не входя в эти 34: у `build --target` есть **значение** `lbc`, которое
+Отдельно, не входя в эти 33: у `build --target` есть **значение** `lbc`, которое
 пишет контейнер `.latb` (D-07); `doc -o` существует, но необязателен. Ни то, ни
 другое не считается отдельным флагом.
 
@@ -95,20 +94,20 @@
 | `doc` | `-o` (необязателен) | — | — |
 | `mcp` | `--mask`, `--stats` | — | — |
 | `replay` | `--entry` | — | — |
-| `format` | `--surface`, `--ssmf` | — | — |
+| `format` | `--surface` | — | — |
 | `view` | `--human`, `--skel` | — | — |
 | `hash` | `--domain`, `--regression` | — | — |
 
 | | Сколько |
 |---|---|
-| есть | **30** |
+| есть | **29** |
 | заглушка | **0** |
 | нет | **4** (`run --fp-mode`, `run --trusted-pubkey`, `build --sign-key`, `build --fp-mode`) |
-| **сумма** | **34** |
+| **сумма** | **33** |
 
 ## Дополнительные и отдельно учитываемые флаги
 
-Это не часть 34 исходных пар выше. Полный текущий whitelist — `lat --help --json`;
+Это не часть 33 исходных пар выше. Полный текущий whitelist — `lat --help --json`;
 его не следует смешивать с историческим измерением.
 
 | Поверхность | Что делает сейчас |
@@ -116,7 +115,7 @@
 | `stats`, `mask` | инструментальные команды §13; не входят в 16 команд §15.2 |
 | `--help [--json]`, `--version` | мета-флаги §15.2, а не команды; `lat --version` печатает версию workspace (`3.0.6`), но уровень conformance L1/L2/L3 ещё не заявляется |
 | `audit-repo --root <dir>` | расширение; позволяет выбрать корень репозитория |
-| `--json` у `doc`, `format` | расширения; они влияют на формат диагностик, но не превращают успешный вывод `doc`/`format` в JSON; `--json` у `conformance`, `audit-repo`, `mod` и `test` также есть в текущем whitelist, но не входил в 34 пары; `test --json` печатает один suite object (§15.2) с полями `suite`, `backend`, `passed`, `failed`, `failures` и возвращает 0 только без failed tests |
+| `--json` у `doc`, `format` | расширения; они влияют на формат диагностик, но не превращают успешный вывод `doc`/`format` в JSON; `--json` у `conformance`, `audit-repo`, `mod` и `test` также есть в текущем whitelist, но не входил в 33 пары; `test --json` печатает один suite object (§15.2) с полями `suite`, `backend`, `passed`, `failed`, `failures` и возвращает 0 только без failed tests |
 | `--mod cache\|vendor` у `check`, `build`, `run`, `test`; `mod --offline` | принимаются текущим CLI; `--mod` проверяет lock/источники, `--offline` управляет пакетным fetch |
 | `format --check`, `--write` | расширения; проверка/запись surface-формата |
 | `format --types` | расширение 2026-12-29 (D-118, `docs/TYPES.md` §3 B/C): проверка нормальной формы типа — композитный тип, написанный в модуле больше одного раза, и тип длиннее бюджета 24 токена; атомарные формы (`&T`, `[T]`, `Arr`, `Vec`, `String`, `Fin`/`Nat`, handle-типы) не считаются. С `--write` повтор именуется (`pub type X = …;`), имя выводится из типа; алиас раскрывается до проверок (`lattice-expand/src/alias.rs`), поэтому SSMF после записи тот же — это проверяется до записи, и при расхождении файл не меняется. Неалиасибельны типы с `Self`/параметром типа. `--check` возвращает 1 только на то, что режим готов записать | `format f.lat --types --check` → 0 или 1 |
@@ -127,7 +126,7 @@
 | `help`, `version` | старые команды не поддерживаются; используйте мета-флаги `--help` и `--version` |
 | `view --core`, `--lir` | `--core` печатает lowered Core с регионами и операциями; `--lir` печатает сигнатуры LIR-функций |
 | `run --json` | был, не читался; удалён в #16 |
-| `view --ssmf` | перенесён в `format --ssmf`; `view --ssmf` возвращает 2 |
+| `--ssmf` | устаревший алиас `view --core` (3.0.1); удалён, возвращает 2 на любой команде |
 
 ## Чем это измеряется
 

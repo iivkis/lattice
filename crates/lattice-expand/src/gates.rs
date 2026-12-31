@@ -93,7 +93,7 @@ impl Finding {
         }
     }
 
-    pub fn into_diagnostic(self) -> Diagnostic {
+    fn into_diagnostic(self) -> Diagnostic {
         Diagnostic::new(self.code, self.span, self.message).with_subcode(self.subcode)
     }
 }
@@ -923,9 +923,12 @@ fn check_layering(items: &[Item], tree: &ModuleTree, shape: &CrateShape, out: &m
     // `eff(c)` must carry `cap = "c"`.
     for item in items {
         if let ItemKind::Extern(b) = &item.kind {
-            let has_cap = b
+            // `#[bind]` may sit on the item or on the block; read both attr
+            // sources, the same chain `bind::block_of` validates (D-105).
+            let has_cap = item
                 .attrs
                 .iter()
+                .chain(b.attrs.iter())
                 .any(|a| matches!(a.name(), "bind") && a.string_arg("cap").is_some());
             let caps_needed: BTreeSet<String> = items
                 .iter()

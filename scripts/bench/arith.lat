@@ -4,7 +4,7 @@
 // calls `lat_trap_add_64_u` (an `llvm.uadd.with.overflow` plus a trap), the VM
 // dispatches the same check in its interpreter loop (SPEC §3.3, DEVIATIONS
 // D-58). No allocation, so neither the arena nor the stack bounds the size; the
-// VM's step budget does (`lattice-exec::STEP_BUDGET`, 10 M): 3 000 000
+// VM's step budget does (the VM step budget, 10 M): 3 000 000
 // iterations are refused, 2 000 000 fit.
 //
 //   scripts/bench/run.sh --only arith

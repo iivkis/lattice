@@ -3,7 +3,7 @@
 //!
 //! Before this module each command worked on a single file and the manifest was
 //! parsed but never read (D-06): `[quality] profile`, `[solver] budget_steps`,
-//! `[runtime] executor`/`deterministic`, `[capabilities] allowed` and
+//! `[runtime] deterministic`, `[capabilities] allowed` and
 //! `[package] kind` had no effect. Now they are resolved once, by the same code,
 //! for every command — a manifest cannot mean one thing to `check` and another
 //! to `run`.
@@ -15,15 +15,15 @@
 //! same manifest.
 //!
 //! **No manifest is not an error.** §1.2's defaults apply
-//! (`Manifest::default_for`): profile `strict`, executor `multi`, deterministic
-//! `false`, capabilities `stdio`/`env`/`clock`, solver budget 20 000 steps.
+//! (`Manifest::default_for`): profile `strict`, deterministic `false`,
+//! capabilities `stdio`/`env`/`clock`, solver budget 20 000 steps.
 //!
 //! **Broken manifest is a diagnostic, never a panic.** The TOML subset parser
 //! and `Manifest::parse` return a `TomlError` with a line and a message; it
 //! becomes `E1002` at that line.
 
 use lattice_ast::diag::{Diagnostic, ErrorCode};
-use lattice_ast::manifest::{pkg_tree_hash, BuildMod, Executor, Lock, Manifest};
+use lattice_ast::manifest::{pkg_tree_hash, BuildMod, Lock, Manifest};
 use lattice_ast::span::Span;
 use std::path::{Path, PathBuf};
 
@@ -38,7 +38,7 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn defaults_for(target: &Path) -> Settings {
+    fn defaults_for(target: &Path) -> Settings {
         Settings {
             manifest: Manifest::default_for(&default_name(target)),
             source: None,
@@ -217,7 +217,6 @@ pub fn check_lock(st: &Settings, mode: Option<BuildMod>) -> Result<(), Diagnosti
 /// scheduling choice.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunSettings {
-    pub executor: Executor,
     pub deterministic: bool,
     pub caps: Vec<String>,
 }
@@ -226,9 +225,8 @@ pub struct RunSettings {
 ///
 /// §4.4: the runtime grant is a *subset* of `[capabilities] allowed` — `--caps`
 /// may narrow it and may not exceed it (`E8002`); without `--caps` exactly the
-/// manifest's allowance is granted. §12.6: `deterministic = true` means a
-/// single-thread schedule, so it implies the `single` executor whether it came
-/// from the manifest or from `--deterministic`.
+/// manifest's allowance is granted. §12.6: `deterministic = true` (manifest or
+/// `--deterministic`) selects single-strand execution with seeded replay.
 pub fn resolve_run(
     st: &Settings,
     caps_flag: Option<&str>,
@@ -260,13 +258,7 @@ pub fn resolve_run(
         return Err(d);
     }
     let deterministic = deterministic_flag || st.manifest.deterministic;
-    let executor = if deterministic {
-        Executor::Single
-    } else {
-        st.manifest.executor
-    };
     Ok(RunSettings {
-        executor,
         deterministic,
         caps,
     })
@@ -301,7 +293,7 @@ mod tests {
         std::fs::write(
             dir.join("proj/lat.toml"),
             "[package]\nname = \"p\"\nedition = \"3.0.6\"\nkind = \"lib\"\n\n[quality]\nprofile = \"standard\"\n\n\
-             [solver]\nbudget_steps = 512\n\n[runtime]\nexecutor = \"single\"\ndeterministic = true\n\n\
+             [solver]\nbudget_steps = 512\n\n[runtime]\ndeterministic = true\n\n\
              [capabilities]\nallowed = [\"sql\"]\n",
         )
         .unwrap();
@@ -341,7 +333,6 @@ mod tests {
         assert_eq!(s.manifest.profile.name(), "standard");
         assert_eq!(s.manifest.kind, lattice_ast::manifest::PackageKind::Lib);
         assert_eq!(s.manifest.budget_steps, 512);
-        assert_eq!(s.manifest.executor.name(), "single");
         assert!(s.manifest.deterministic);
         assert_eq!(s.manifest.capabilities, vec!["sql".to_string()]);
         let _ = std::fs::remove_dir_all(&root);
@@ -353,7 +344,6 @@ mod tests {
         let st = load(&root.join("proj/src/main.lat")).expect("settings");
         let rs = resolve_run(&st, None, false).expect("resolve");
         assert_eq!(rs.caps, vec!["sql".to_string()]);
-        assert_eq!(rs.executor, Executor::Single, "manifest says single");
         assert!(rs.deterministic, "manifest says deterministic");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -370,14 +360,11 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_implies_the_single_executor() {
-        let mut st = Settings::defaults_for(Path::new("x.lat"));
-        st.manifest.executor = Executor::Multi;
+    fn the_deterministic_flag_selects_deterministic_mode() {
+        let st = Settings::defaults_for(Path::new("x.lat"));
         let rs = resolve_run(&st, None, false).expect("resolve");
-        assert_eq!(rs.executor, Executor::Multi);
         assert!(!rs.deterministic);
         let rs = resolve_run(&st, None, true).expect("resolve");
-        assert_eq!(rs.executor, Executor::Single);
         assert!(rs.deterministic);
     }
 
@@ -387,7 +374,6 @@ mod tests {
         assert!(s.source.is_none());
         assert_eq!(s.manifest.profile.name(), "strict");
         assert_eq!(s.manifest.budget_steps, 20_000);
-        assert_eq!(s.manifest.executor.name(), "multi");
         assert!(!s.manifest.deterministic);
     }
 }

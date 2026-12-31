@@ -46,7 +46,7 @@ impl RecordKind {
             RecordKind::Alloc => "alloc",
         }
     }
-    pub fn from_tag(t: &str) -> Option<RecordKind> {
+    fn from_tag(t: &str) -> Option<RecordKind> {
         Some(match t {
             "bind" => RecordKind::Bind,
             "cap" => RecordKind::CapCheck,
@@ -75,6 +75,12 @@ pub struct TraceRecord {
     pub kind: RecordKind,
     /// Hash of the payload, so the trace stays small and replay compares hashes.
     pub payload_hash: String,
+    /// The payload itself, for the kinds replay must *reproduce* rather than
+    /// merely compare — a bind call's decoded arguments, results and
+    /// out-buffers (DEVIATIONS D-105). `None` for every other kind: a hash is
+    /// enough when the event is rebuilt from the program, and a payload is
+    /// needed only when the event happened in the host process.
+    pub payload: Option<String>,
     /// The return value of the operation (0 for non-valued events).
     pub ret: i64,
     /// Out-buffers written by the call, hashed in order.
@@ -91,10 +97,20 @@ impl TraceRecord {
             worker: 0,
             kind,
             payload_hash: payload_hash.into(),
+            payload: None,
             ret: 0,
             out_bufs: Vec::new(),
             synthetic_handle_id: 0,
         }
+    }
+
+    /// Attach the reproducible payload (see [`TraceRecord::payload`]); the
+    /// payload hash is recomputed from it so the two never disagree.
+    pub fn with_payload(mut self, payload: impl Into<String>) -> TraceRecord {
+        let payload = payload.into();
+        self.payload_hash = lattice_ast::hash::hash_str(&payload).to_string();
+        self.payload = Some(payload);
+        self
     }
 
     pub fn with_cap(mut self, cap: impl Into<String>) -> TraceRecord {
@@ -109,19 +125,13 @@ impl TraceRecord {
         self.worker = worker;
         self
     }
-    pub fn with_out_bufs(mut self, bufs: Vec<String>) -> TraceRecord {
-        self.out_bufs = bufs;
-        self
-    }
-    pub fn with_handle(mut self, id: u64) -> TraceRecord {
-        self.synthetic_handle_id = id;
-        self
-    }
 
-    /// The wire form: tab-separated, one line per record.
+    /// The wire form: tab-separated, one line per record. The ninth field is
+    /// the payload (v4); v3 lines carry eight fields and decode with
+    /// `payload: None`.
     pub fn encode(&self) -> String {
         format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             self.seq,
             self.cap.as_deref().unwrap_or("-"),
             self.worker,
@@ -133,7 +143,8 @@ impl TraceRecord {
             } else {
                 self.out_bufs.join(",")
             },
-            self.synthetic_handle_id
+            self.synthetic_handle_id,
+            self.payload.as_deref().unwrap_or("-")
         )
     }
 
@@ -142,7 +153,7 @@ impl TraceRecord {
     pub fn decode(line: &str) -> Option<TraceRecord> {
         let line = line.trim_end_matches(['\n', '\r']);
         let f: Vec<&str> = line.split('\t').collect();
-        if f.len() != 8 {
+        if f.len() != 8 && f.len() != 9 {
             return None;
         }
         Some(TraceRecord {
@@ -155,6 +166,10 @@ impl TraceRecord {
             worker: f[2].parse().ok()?,
             kind: RecordKind::from_tag(f[3])?,
             payload_hash: f[4].to_string(),
+            payload: match f.get(8) {
+                Some(&"-") | None => None,
+                Some(p) => Some((*p).to_string()),
+            },
             ret: f[5].parse().ok()?,
             out_bufs: if f[6] == "-" {
                 Vec::new()
@@ -189,11 +204,11 @@ mod tests {
 
     #[test]
     fn records_round_trip() {
-        let r = TraceRecord::new(7, RecordKind::Bind, "abcd")
+        let mut r = TraceRecord::new(7, RecordKind::Bind, "abcd")
             .with_cap("sql")
-            .with_ret(-1)
-            .with_out_bufs(vec!["h1".into(), "h2".into()])
-            .with_handle(42);
+            .with_ret(-1);
+        r.out_bufs = vec!["h1".into(), "h2".into()];
+        r.synthetic_handle_id = 42;
         let line = r.encode();
         assert_eq!(TraceRecord::decode(&line), Some(r));
     }
@@ -233,6 +248,6 @@ mod tests {
     #[test]
     fn headers_carry_the_version_and_seed() {
         let h = header(9, 3);
-        assert!(h.starts_with("LATR\t3\t9\t3"));
+        assert!(h.starts_with("LATR\t4\t9\t3"));
     }
 }

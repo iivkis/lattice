@@ -31,13 +31,13 @@ impl TomlValue {
             _ => None,
         }
     }
-    pub fn as_array(&self) -> Option<&[TomlValue]> {
+    fn as_array(&self) -> Option<&[TomlValue]> {
         match self {
             TomlValue::Array(a) => Some(a),
             _ => None,
         }
     }
-    pub fn as_table(&self) -> Option<&BTreeMap<String, TomlValue>> {
+    fn as_table(&self) -> Option<&BTreeMap<String, TomlValue>> {
         match self {
             TomlValue::Table(t) => Some(t),
             _ => None,
@@ -181,7 +181,7 @@ impl Toml {
         }
     }
 
-    pub fn bool_val(&self, section: &str, key: &str) -> Option<bool> {
+    fn bool_val(&self, section: &str, key: &str) -> Option<bool> {
         self.get(section, key).and_then(|v| v.as_bool())
     }
 
@@ -388,22 +388,6 @@ impl FpContract {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Executor {
-    #[default]
-    Multi,
-    Single,
-}
-
-impl Executor {
-    pub fn name(self) -> &'static str {
-        match self {
-            Executor::Multi => "multi",
-            Executor::Single => "single",
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum BuildMod {
     #[default]
     Cache,
@@ -438,7 +422,6 @@ pub struct Manifest {
     /// (`docs/TYPES.md` §3 B). A package that raises it is declaring that it
     /// accepts type text a reader has to parse rather than read.
     pub type_budget: usize,
-    pub executor: Executor,
     pub deterministic: bool,
     pub capabilities: Vec<String>,
     pub budget_steps: u64,
@@ -506,7 +489,7 @@ const FIELDS: &[(&str, &[&str])] = &[
     ),
     ("arch", &["role", "layers"]),
     ("quality", &["profile", "fp", "type_budget"]),
-    ("runtime", &["executor", "deterministic"]),
+    ("runtime", &["deterministic"]),
     ("solver", &["budget_steps", "local_context"]),
     ("capabilities", &["allowed"]),
     ("build", &["mod"]),
@@ -595,7 +578,6 @@ impl Manifest {
             profile: QualityProfile::Strict,
             fp: FpContract::Strict,
             type_budget: TYPE_BUDGET,
-            executor: Executor::Multi,
             deterministic: false,
             capabilities: vec![],
             budget_steps: 20_000,
@@ -746,18 +728,6 @@ impl Manifest {
                     return Err(err(
                         0,
                         format!("fp must be strict|fast, found \"{other}\" (MANIFEST_FIELD)"),
-                    ))
-                }
-            };
-        }
-        if let Some(v) = toml.str("runtime", "executor") {
-            m.executor = match v.as_str() {
-                "multi" => Executor::Multi,
-                "single" => Executor::Single,
-                other => {
-                    return Err(err(
-                        0,
-                        format!("executor must be multi|single, found \"{other}\""),
                     ))
                 }
             };
@@ -921,10 +891,6 @@ impl Manifest {
         e.str(self.profile.name());
         e.str(self.fp.name());
         e.u64(self.type_budget as u64);
-        e.u8(match self.executor {
-            Executor::Multi => 0,
-            Executor::Single => 1,
-        });
         e.bool(self.deterministic);
         e.u32(self.capabilities.len() as u32);
         for c in &self.capabilities {
@@ -1216,7 +1182,6 @@ layers  = ["sql", "net"]
 profile = "strict"
 
 [runtime]
-executor = "multi"
 deterministic = false
 
 [solver]

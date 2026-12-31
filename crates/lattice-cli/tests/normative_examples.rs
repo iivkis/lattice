@@ -37,7 +37,6 @@ fn with_corpus_roots(section: &str, body: &str) -> String {
             || line.starts_with("unsafe fn ")
             || line.starts_with("chor fn ")
             || line.starts_with("stream fn ")
-            || line.starts_with("async fn ")
         {
             line = format!("pub {line}");
         }

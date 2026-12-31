@@ -36,7 +36,7 @@ pub enum ReplayVerdict {
     Identical {
         records: usize,
     },
-    Diverged(Divergence),
+    Diverged(Box<Divergence>),
     /// Same records, different lengths: one run stopped early.
     LengthMismatch {
         recorded: usize,
@@ -79,11 +79,11 @@ pub fn check_replay(recorded: &Replay, replayed: &Replay) -> Result<ReplayVerdic
     let n = recorded.len().min(replayed.len());
     for i in 0..n {
         if !recorded.records[i].agrees_with(&replayed.records[i]) {
-            return Ok(ReplayVerdict::Diverged(Divergence {
+            return Ok(ReplayVerdict::Diverged(Box::new(Divergence {
                 index: i,
                 recorded: recorded.records[i].clone(),
                 replayed: replayed.records[i].clone(),
-            }));
+            })));
         }
     }
     if recorded.len() != replayed.len() {
@@ -158,7 +158,7 @@ mod tests {
         let bytes = r.encode();
         let downgraded = String::from_utf8(bytes)
             .expect("utf8")
-            .replacen("LATR\t3\t", "LATR\t2\t", 1)
+            .replacen("LATR\t4\t", "LATR\t2\t", 1)
             .into_bytes();
         let old = Replay::read_v2(&downgraded).expect("v2 reads");
         let fresh = run(1, 1);

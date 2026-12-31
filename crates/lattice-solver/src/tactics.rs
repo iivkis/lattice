@@ -106,11 +106,6 @@ impl Obligation {
         self.budget_steps = steps;
         self
     }
-
-    pub fn with_axiom(mut self, axiom: AxiomApp) -> Obligation {
-        self.axiom = Some(axiom);
-        self
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -119,11 +114,7 @@ pub enum SolveOutcome {
     Rejected(Reject),
 }
 
-impl SolveOutcome {
-    pub fn is_proved(&self) -> bool {
-        matches!(self, SolveOutcome::Proved(_))
-    }
-}
+impl SolveOutcome {}
 
 /// Run one obligation to a verdict.
 pub fn solve(ob: &Obligation) -> SolveOutcome {
@@ -407,7 +398,7 @@ mod tests {
     #[test]
     fn auto_proves_index_bound() {
         let ob = Obligation::new(idx_goal(), Tactic::Auto);
-        assert!(solve(&ob).is_proved());
+        assert!(matches!(solve(&ob), SolveOutcome::Proved(_)));
     }
 
     #[test]
@@ -443,7 +434,8 @@ mod tests {
         let plain = Obligation::new(goal.clone(), Tactic::Auto);
         assert!(matches!(solve(&plain), SolveOutcome::Rejected(_)));
 
-        let mut with_lemma = Obligation::new(goal, Tactic::Auto).with_axiom(AxiomApp {
+        let mut with_lemma = Obligation::new(goal, Tactic::Auto);
+        with_lemma.axiom = Some(AxiomApp {
             lemma: "fadd_assoc".into(),
             args: vec![],
             clause: 0,
@@ -456,7 +448,7 @@ mod tests {
             ensures: vec![],
             monoid_ensures: vec![law],
         });
-        assert!(solve(&with_lemma).is_proved());
+        assert!(matches!(solve(&with_lemma), SolveOutcome::Proved(_)));
     }
 
     #[test]

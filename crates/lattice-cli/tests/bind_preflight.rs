@@ -105,7 +105,7 @@ extern \"C\" {
     fn labs(x: i64) -> i64;
 }
 
-pub fn abs_minus_one(x: i64) -> i64 eff() cost(time <= 8, work <= 8, mem = 0) {
+pub fn abs_minus_one(x: i64, cap: &Cap[ffi]) -> i64 eff(ffi) cost(time <= 8, work <= 8, mem = 0) {
     labs(x) - 1i64
 }
 ";
@@ -118,7 +118,7 @@ extern \"C\" {
     fn printf(x: i64) -> i64;
 }
 
-pub fn shout(n: i64) -> i64 eff() cost(time <= 8, work <= 8, mem = 0) {
+pub fn shout(n: i64, cap: &Cap[ffi]) -> i64 eff(ffi) cost(time <= 8, work <= 8, mem = 0) {
     printf(n) + 1i64
 }
 ";
@@ -129,7 +129,7 @@ extern \"C\" {
     fn labs(x: i64) -> i64;
 }
 
-pub fn abs_minus_one(x: i64) -> i64 eff() cost(time <= 8, work <= 8, mem = 0) {
+pub fn abs_minus_one(x: i64, cap: &Cap[ffi]) -> i64 eff(ffi) cost(time <= 8, work <= 8, mem = 0) {
     labs(x) - 1i64
 }
 ";

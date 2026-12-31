@@ -893,7 +893,7 @@ fn div_rewrite_with_sign(
 
 /// `lin_of` with the division rewrite above; returns the linear form and the
 /// facts that must be assumed alongside it.
-pub fn lin_div(e: &Expr) -> Option<(LinExpr, Vec<LinExpr>)> {
+fn lin_div(e: &Expr) -> Option<(LinExpr, Vec<LinExpr>)> {
     let mut ax = Vec::new();
     let rewritten = div_rewrite(e, &mut ax)?;
     Some((lin_of(&rewritten)?, ax))
@@ -1285,7 +1285,7 @@ fn slice_view_length(e: &Expr) -> Option<LinExpr> {
     hi.checked_sub(&lo)
 }
 
-pub fn lin_of(e: &Expr) -> Option<LinExpr> {
+fn lin_of(e: &Expr) -> Option<LinExpr> {
     match &e.kind {
         ExprKind::Lit(Lit::Int { value, .. }) => Some(LinExpr::constant(*value)),
         ExprKind::Path { path, args } => {
@@ -2711,7 +2711,7 @@ fn proof_tactic(p: Option<&lattice_ast::surface::Proof>) -> String {
     }
 }
 
-pub fn constraints_of(e: &Expr, positive: bool) -> Option<Vec<LinExpr>> {
+fn constraints_of(e: &Expr, positive: bool) -> Option<Vec<LinExpr>> {
     if let ExprKind::Block(block) = &e.kind {
         if block.stmts.is_empty() {
             if let Some(tail) = block.tail.as_deref() {
@@ -2960,7 +2960,7 @@ pub fn method_symbol(owner: &str, name: &str, arg: Option<&str>) -> String {
     }
 }
 
-pub fn ghost_name(name: &str) -> String {
+fn ghost_name(name: &str) -> String {
     name.to_string()
 }
 
@@ -4110,6 +4110,18 @@ pub struct Lowerer<'a> {
     loop_state_args: Vec<ValueId>,
     policy_notes: Vec<(String, String)>,
     par_discards: Vec<(Span, String)>,
+    /// Closure bodies lowered as their own Core functions (D-93): a closure is
+    /// a `FnPtr` value, so its body cannot stay inline in the enclosing
+    /// function. Taken by `lower_one` next to the enclosing function.
+    closure_fns: Vec<CoreFn>,
+    /// Per-enclosing-function closure numbering: `{fn}$closure{n}` is unique
+    /// because the counter belongs to the enclosing function and nested
+    /// closures extend the enclosing closure's name.
+    closure_seq: u32,
+    /// Closure value id → (`target` function name, capture count), so a call
+    /// through a just-created value can still record the visible parameter
+    /// types an unannotated closure parameter was lowered with `"?"` (D-93).
+    closure_targets: BTreeMap<ValueId, (String, usize, Vec<String>)>,
     reqs: Vec<ObligationRequest>,
     /// Operational instructions whose proof was not representable by the
     /// linear solver. They are emitted with an explicit runtime trap.
@@ -4234,6 +4246,9 @@ impl<'a> Lowerer<'a> {
             loop_state_args: Vec::new(),
             policy_notes: Vec::new(),
             par_discards: Vec::new(),
+            closure_fns: Vec::new(),
+            closure_seq: 0,
+            closure_targets: BTreeMap::new(),
             reqs: Vec::new(),
             traps: BTreeSet::new(),
             diags: Vec::new(),
@@ -4294,6 +4309,12 @@ impl<'a> Lowerer<'a> {
     /// Diagnostics accumulated by lowering.
     pub fn take_diags(&mut self) -> Vec<Diagnostic> {
         std::mem::take(&mut self.diags)
+    }
+
+    /// Closure functions lowered while lowering this function (D-93),
+    /// including closures nested inside them.
+    pub fn take_closures(&mut self) -> Vec<CoreFn> {
+        std::mem::take(&mut self.closure_fns)
     }
 
     fn fresh_value(&mut self) -> ValueId {
@@ -4526,6 +4547,33 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Attach a closure's full signature (captures first, then the visible
+    /// parameters) to its `MakeClosure`, without lying about the result: the
+    /// value is a `FnPtr[ret]`, not a `ret`, and `ret` stays one stored result
+    /// (a tuple return is one aggregate, not flattened components) (D-93).
+    fn annotate_closure_value(
+        &mut self,
+        value: ValueId,
+        params: Vec<Type>,
+        ret: Type,
+        fnptr_ty: Type,
+        generic_args: BTreeMap<String, TypeArg>,
+    ) {
+        self.annotate_call(value, params, vec![ret.clone()], generic_args);
+        self.value_ty.insert(value, fnptr_ty.clone());
+        for region in &mut self.regions {
+            for ins in &mut region.instrs {
+                if ins.result == Some(value) {
+                    ins.result_ty = Some(fnptr_ty.clone());
+                    if let Some(sig) = &mut ins.signature {
+                        sig.rets = vec![ret.clone()];
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
     fn annotate_method_call(&mut self, value: ValueId, receiver: &Type, args: &[Type], ret: Type) {
         let mut params = Vec::with_capacity(args.len() + 1);
         params.push(receiver.clone());
@@ -4731,7 +4779,7 @@ impl<'a> Lowerer<'a> {
         };
         let name = match target {
             CallTarget::Builtin(name) | CallTarget::Bind(name) => name.clone(),
-            CallTarget::Hash(_) => return None,
+            CallTarget::Hash(_) | CallTarget::Indirect => return None,
         };
         let signature = self
             .table
@@ -10273,9 +10321,56 @@ impl<'a> Lowerer<'a> {
                     .function(&self.module, path)
                     .or_else(|| self.table.standard_in(&self.module, path))
                 {
+                    // A named function used as a value is a zero-capture
+                    // closure (D-93): `MakeClosure` with no operands, not a
+                    // symbol literal — a symbol has no environment block to
+                    // call through, and erasure would have to guess the
+                    // signature the table already knows.
+                    let names: Vec<String> = sig.generics.iter().map(|g| g.name()).collect();
+                    let mut subs = self.generic_substitutions(sig, args, &[], None);
+                    // `let f: FnPtr[u64] = identity;` and passing `identity`
+                    // where a `FnPtr[u64]` is expected both name the result
+                    // type a generic function value is instantiated at; a
+                    // bare `let f = identity;` leaves it to the first call
+                    // through `f` (patched in `lower_indirect_call`).
+                    if let Some(expected) = self.expected.clone() {
+                        let expected = expected.strip_mode().clone();
+                        if head_name(&expected) == "FnPtr" {
+                            if let Some(TypeArg::Type(exp_ret)) =
+                                type_args(&expected).first().cloned()
+                            {
+                                infer_types(&sig.ret, &exp_ret, &names, &mut subs);
+                            }
+                        }
+                    }
+                    let explicit: Vec<TypeArg> = names
+                        .iter()
+                        .map(|n| {
+                            subs.get(n)
+                                .cloned()
+                                .unwrap_or_else(|| TypeArg::Type(path_type(n, e.span)))
+                        })
+                        .collect();
+                    let (ret, instantiated) = self.instantiate(sig, &explicit, &[], None);
+                    let params: Vec<Type> = instantiated
+                        .into_iter()
+                        .map(|t| t.unwrap_or_else(|| path_type("?", e.span)))
+                        .collect();
+                    let ty = named_type("FnPtr", vec![TypeArg::Type(ret.clone())], e.span);
+                    let v = self.emit_typed(
+                        Op::MakeClosure {
+                            target: sig.symbol.clone(),
+                        },
+                        vec![],
+                        vec![],
+                        ty.clone(),
+                    );
+                    self.annotate_closure_value(v, params, ret, ty.clone(), subs);
+                    self.closure_targets
+                        .insert(v, (sig.symbol.clone(), 0, names));
                     return Ok(Typed {
-                        op: Operand::Lit(LitVal::Sym(sig.symbol.clone())),
-                        ty: named_type("FnPtr", vec![TypeArg::Type(sig.ret.clone())], e.span),
+                        op: Operand::Value(v),
+                        ty,
                         label: Label::Public,
                     });
                 }
@@ -11199,32 +11294,17 @@ impl<'a> Lowerer<'a> {
                     label: t.label,
                 })
             }
-            ExprKind::Await(inner) => {
-                if !self.ctx.contains(&Ctx::Fn) {
-                    return Err(Diagnostic::new(
-                        ErrorCode::Concurrency,
-                        e.span,
-                        "`.await` outside an async context",
-                    )
-                    .with_subcode("AWAIT_CONTEXT"));
-                }
-                // `.await` is a suspension point, and a suspension point needs a
-                // driver. This build has none: `Op::Poll` erases to
-                // `LirTerm::PollPending`, the VM answers `pending` and nobody
-                // polls again (`E3007/VM: future.poll requires the runtime`), so
-                // the program checked clean and refused at run time (D-104).
-                // `check` is where a program that cannot run must be refused.
-                let _ = inner;
-                Err(Diagnostic::new(
-                    ErrorCode::Concurrency,
-                    e.span,
-                    "`.await` needs an executor, and no leg of this build attaches one \
-                     (D-104): the poll erases to `PollPending`, the machine returns `pending`, \
-                     and the next poll never happens. Run the work synchronously, or wait for \
-                     the suspension driver named in `docs/WEB.md` P4",
-                )
-                .with_subcode("SUSPEND_UNEXECUTED"))
-            }
+            // §4.6.3: `.await` is not an operator of this language. There are
+            // no futures and no executor; the surface is refused wherever it
+            // appears rather than lowered to a poll nobody drives.
+            ExprKind::Await(_) => Err(Diagnostic::new(
+                ErrorCode::Concurrency,
+                e.span,
+                "`.await` has no meaning in this language (SPEC §4.6.3): \
+                 there are no futures and no executor. Call the blocking \
+                 form instead (§12.2), or move the work to a thread (§4.6.2)",
+            )
+            .with_subcode("ASYNC_EXPRESSION")),
             ExprKind::MacroCall { name, tokens, .. } => {
                 // The five builtin formatting forms are not user macros: the
                 // parser validates them at the literal (§3.4) and this pass
@@ -16290,6 +16370,165 @@ impl<'a> Lowerer<'a> {
         }))
     }
 
+    /// A call through a `FnPtr` value (D-93): a local closure, a struct field
+    /// `(h.f)(x)`, a `FnPtr` parameter, or `f.call(x)`. The callee is operand
+    /// 0 of an `Indirect` call and erasure keeps the visible signature on the
+    /// instruction, which is all either executor may check a value it cannot
+    /// see the captures of. The result type is the `FnPtr[ret]` argument.
+    fn lower_indirect_call(
+        &mut self,
+        callee_t: Typed,
+        callee_expr: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let mut ret_ty = match &callee_t.ty.strip_mode().kind {
+            TypeKind::Path { args: targs, .. } => targs
+                .last()
+                .and_then(|a| match a {
+                    TypeArg::Type(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| path_type("?", span)),
+            _ => path_type("?", span),
+        };
+        let callee_val = self.materialise(&callee_t);
+        let mut label = callee_t.label;
+        let mut ops = vec![callee_val];
+        let mut actual: Vec<Type> = Vec::new();
+        for a in args {
+            let t = self.lower_call_argument(a, None)?;
+            label = label.join(t.label);
+            actual.push(t.ty.clone());
+            ops.push(self.materialise(&t));
+        }
+        // An unannotated closure parameter was lowered with type `"?"` (the
+        // probe cannot see this call). The actual argument types are the
+        // first evidence there is, so they close those parameters in the
+        // closure function and in its creation signature before either is
+        // handed to erasure. A `FnPtr` parameter from another function has no
+        // creation site here, and its typed parameters already stand.
+        if let Some((target, capture_count, generics)) =
+            self.closure_targets.get(&callee_val).cloned()
+        {
+            // A generic named function taken as a value (`let f = identity;`)
+            // leaves `FnPtr[T]` open until this call: the actual arguments
+            // are the first evidence for `T`, and the result type has to be
+            // closed by them before the caller's own operations on it are
+            // checked (D-93).
+            let mut formals: Vec<Type> = Vec::new();
+            for region in &self.regions {
+                for ins in &region.instrs {
+                    if ins.result == Some(callee_val) {
+                        if let Some(sig) = &ins.signature {
+                            formals = sig
+                                .params
+                                .iter()
+                                .skip(capture_count)
+                                .take(actual.len())
+                                .cloned()
+                                .collect();
+                        }
+                    }
+                }
+            }
+            let mut infer_map: BTreeMap<String, TypeArg> = BTreeMap::new();
+            for (formal, ty) in formals.iter().zip(actual.iter()) {
+                infer_types(formal, ty, &generics, &mut infer_map);
+            }
+            ret_ty = substitute(&ret_ty, &infer_map);
+            if !infer_map.is_empty() {
+                // The value's own type closes with the same substitution, so
+                // a second call through it does not reopen the generic.
+                if let Some(ty) = self.value_ty.get(&callee_val).cloned() {
+                    self.value_ty
+                        .insert(callee_val, substitute(&ty, &infer_map));
+                }
+                for scope in self.env.iter_mut().rev() {
+                    for bind in scope.values_mut() {
+                        if matches!(bind.op, Operand::Value(v) if v == callee_val) {
+                            bind.ty = substitute(&bind.ty, &infer_map);
+                        }
+                    }
+                }
+            }
+            for f in self.closure_fns.iter_mut() {
+                if f.name != target {
+                    continue;
+                }
+                for (i, ty) in actual.iter().enumerate() {
+                    if let Some(p) = f.params.get_mut(capture_count + i) {
+                        if head_name(&p.ty) == "?" || mentions_param(&p.ty, &generics) {
+                            p.ty = ty.clone();
+                        }
+                    }
+                }
+            }
+            for region in self.regions.iter_mut() {
+                for ins in region.instrs.iter_mut() {
+                    if ins.result == Some(callee_val) {
+                        if let Some(ty) = &mut ins.result_ty {
+                            *ty = substitute(ty, &infer_map);
+                        }
+                        if let Some(sig) = &mut ins.signature {
+                            sig.rets = sig.rets.iter().map(|t| substitute(t, &infer_map)).collect();
+                            for (i, ty) in actual.iter().enumerate() {
+                                if let Some(slot) = sig.params.get_mut(capture_count + i) {
+                                    if head_name(slot) == "?" || mentions_param(slot, &generics) {
+                                        *slot = ty.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Indirect,
+                nargs: args.len() as u32,
+            },
+            ops,
+            vec![],
+        );
+        let mut params = vec![callee_t.ty.clone()];
+        params.extend(actual.iter().cloned());
+        self.annotate_call(v, params, vec![ret_ty.clone()], BTreeMap::new());
+        // `FnPtr[ret]` names one stored result: a tuple return is one
+        // aggregate value, so the signature keeps it whole instead of the
+        // flattened components `annotate_call` writes for a direct call
+        // (D-93). Both executors check this shape against the callee.
+        for region in &mut self.regions {
+            for ins in &mut region.instrs {
+                if ins.result == Some(v) {
+                    if let Some(sig) = &mut ins.signature {
+                        sig.rets = vec![ret_ty.clone()];
+                    }
+                }
+            }
+        }
+        let typed = Typed {
+            op: Operand::Value(v),
+            ty: ret_ty,
+            label,
+        };
+        let call_value = Expr::new(
+            ExprKind::Call {
+                callee: Box::new(callee_expr.clone()),
+                args: args.to_vec(),
+            },
+            span,
+        );
+        self.record_call_contract_facts(
+            &Pattern::Wild(span),
+            &call_value,
+            &typed,
+            &BTreeMap::new(),
+        );
+        Ok(typed)
+    }
+
     fn lower_call(
         &mut self,
         callee: &Expr,
@@ -16450,13 +16689,14 @@ impl<'a> Lowerer<'a> {
                             .with_subcode("NOT_CALLABLE"));
                         }
                         // A closure literal is typed `FnPtr`, and a `FnPtr`
-                        // value has no representation in either executor: the
-                        // call used to synthesize `fnptr:{name}`, a symbol
-                        // nothing emits (`E5005/VM: no such function fnptr:f`
-                        // and `undefined value '@lat_fnptr_f'` on the native
-                        // leg). Refusing here is the difference between a
-                        // diagnostic and a crash (D-93, D-108).
-                        return Err(fnptr_unexecuted(callee.span, &format!("`{name}`")));
+                        // value is executable now (D-93): the call is an
+                        // indirect call through the value, checked against
+                        // the signature this site can see. It used to
+                        // synthesize `fnptr:{name}`, a symbol nothing emits
+                        // (`E5005/VM: no such function fnptr:f` and
+                        // `undefined value '@lat_fnptr_f'` on the native leg).
+                        let callee_t = self.use_binding(&name, callee.span, false)?;
+                        return self.lower_indirect_call(callee_t, callee, args, span);
                     } else if let Some((en, vn)) = self.variant_of(path) {
                         return self.lower_variant_call(&en, &vn, args, explicit, span);
                     } else if let Some(sig) = self.table.function(&self.module, path) {
@@ -16561,10 +16801,7 @@ impl<'a> Lowerer<'a> {
                     .with_subcode("NOT_CALLABLE"));
                 }
                 if head_name(&t.ty) == "FnPtr" {
-                    return Err(fnptr_unexecuted(
-                        callee.span,
-                        &format!("`{}`", expr_text(callee)),
-                    ));
+                    return self.lower_indirect_call(t, callee, args, span);
                 }
                 let base = self.materialise(&t);
                 (
@@ -16590,13 +16827,14 @@ impl<'a> Lowerer<'a> {
                     ErrorCode::Concurrency,
                     span,
                     format!(
-                        "`{}` is a `stream fn`: its body runs only to the first `yield` and no \
-                         driver in this build resumes it (D-104), so the call would return a \
-                         placeholder instead of the value the body computes",
+                        "`{}` is a `stream fn`: calling it directly would run its body \
+                         only to the first `yield` and return a placeholder instead of \
+                         the value the body computes. Drive the stream through its \
+                         step loop (§4.6.6), or compose it through a channel",
                         signature.symbol
                     ),
                 )
-                .with_subcode("SUSPEND_UNEXECUTED"));
+                .with_subcode("STREAM_CALL"));
             }
         }
         // A trait associated function is a declaration, not a runtime symbol.
@@ -17912,6 +18150,12 @@ impl<'a> Lowerer<'a> {
             self.lower_expr(recv)?
         };
         let head = head_name(&r.ty);
+        // `f.call(x)` is the method spelling of the indirect call through a
+        // `FnPtr` value (D-93); every other name on a closure stays an
+        // unknown-method refusal below, where it was one before.
+        if head == "FnPtr" && name == "call" {
+            return self.lower_indirect_call(r, recv, args, span);
+        }
         if let Some(operation) = derived_operation_for_name(name) {
             if let Some(diagnostic) = crate::derive::instantiated_diagnostic(
                 r.ty.strip_mode(),
@@ -21539,17 +21783,62 @@ impl<'a> Lowerer<'a> {
                 .with_subcode("CAPTURE")
             })?;
         self.captures.push((self.fn_name.clone(), cert));
-        let v = self.emit(
-            Op::Ghost {
-                note: format!(
-                    "closure{}{}",
-                    if is_async { " async" } else { "" },
-                    if is_move { " move" } else { "" }
+        // Two capture shapes have no executable closure environment yet, and
+        // both are refused where the closure is written rather than answered
+        // wrongly by one executor (D-93, §10.5):
+        //
+        // * an `async` closure returns a future, and no driver exists here;
+        // * a body that *mutates* a capture needs that mutation to persist in
+        //   the environment across calls. The VM could write it back, native
+        //   code cannot through a by-value scalar parameter, so the two legs
+        //   would disagree. Mutation through a handle (a `Vec` method) mutates
+        //   the shared object and is not in this set only when the analysis
+        //   names the binding itself — conservative by design.
+        if is_async {
+            return Err(fnptr_unexecuted(span, "an `async` closure"));
+        }
+        if !analysis.mutated.is_empty() {
+            // §3.4 outranks the env limitation below: a mutated capture that
+            // is not even `let mut` is an immutable-place assignment (D-90),
+            // whatever body shape it sits in. The body becomes a function
+            // whose parameters are exempt from that rule, so it is named here.
+            for name in &analysis.mutated {
+                if let Some(bind) = self.lookup(name) {
+                    if !bind.mutable && !bind.param {
+                        return Err(Diagnostic::new(
+                            ErrorCode::MutBorrow,
+                            span,
+                            format!(
+                                "`{name}` is not declared `mut`, so it cannot be reassigned \
+                                 (§3.4); declare it as `let mut {name} = …`"
+                            ),
+                        )
+                        .with_subcode("IMMUTABLE_PLACE"));
+                    }
+                }
+            }
+            return Err(Diagnostic::new(
+                ErrorCode::MutBorrow,
+                span,
+                format!(
+                    "this closure mutates captured `{}`: a mutation of a captured value must \
+                     persist in the closure environment across calls, and that environment is \
+                     not written back by both executors yet (DEVIATIONS D-93). Read the capture, \
+                     or return the new value and assign it at the call site",
+                    analysis
+                        .mutated
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("`, `")
                 ),
-            },
-            vec![],
-            vec![LitVal::Sym(analysis.free.join(","))],
-        );
+            )
+            .with_subcode("CAPTURE"));
+        }
+        // The probe only *types* the body, to learn the `FnPtr[ret]` this
+        // value carries. The body is lowered again below as a real function
+        // (D-93), which reports its own diagnostics in its own frame, so the
+        // probe's are discarded.
         let mut probe = Lowerer::new(self.table, self.module.clone(), self.fn_name.clone());
         let entry = probe.new_region("closure.probe");
         probe.cur = probe.index_of(entry);
@@ -21568,14 +21857,190 @@ impl<'a> Lowerer<'a> {
                 probe.diags.push(d);
             }
         }
-        self.diags.append(&mut probe.diags);
         let ret_ty = match result {
             Ok(t) => ret.cloned().unwrap_or(t.ty),
-            Err(d) => {
-                self.diags.push(d);
-                ret.cloned().unwrap_or_else(|| path_type("?", span))
-            }
+            Err(_) => ret.cloned().unwrap_or_else(|| path_type("?", span)),
         };
+        // The body becomes a real Core function (D-93): its parameters are the
+        // captures first (in the analysis's deterministic order — the same
+        // order `MakeClosure` below passes them), then the closure's own
+        // parameters. A non-binding parameter pattern rides in as `__arg{i}`
+        // and is destructured by a prelude `let`, so every pattern the probe
+        // accepted keeps its meaning.
+        let seq = self.closure_seq;
+        self.closure_seq += 1;
+        let target = format!("{}$closure{seq}", self.fn_name);
+        let named_param = |name: String, ty: Type| lattice_ast::surface::Param {
+            attrs: Vec::new(),
+            kind: ParamKind::Named {
+                name: Ident::new(name, span),
+                node: None,
+                ty,
+            },
+            span,
+        };
+        let mut synth_params: Vec<lattice_ast::surface::Param> = Vec::new();
+        let mut capture_tys: Vec<Type> = Vec::new();
+        for name in &analysis.free {
+            let ty = self
+                .lookup(name)
+                .map(|b| b.ty.clone())
+                .unwrap_or_else(|| path_type("?", span));
+            capture_tys.push(ty.clone());
+            synth_params.push(named_param(name.clone(), ty));
+        }
+        let capture_count = synth_params.len();
+        let mut visible_tys: Vec<Type> = Vec::new();
+        let mut prelude: Vec<Stmt> = Vec::new();
+        for (i, p) in params.iter().enumerate() {
+            let pty = p.ty.clone().unwrap_or_else(|| path_type("?", span));
+            visible_tys.push(pty.clone());
+            match &p.pattern {
+                Pattern::Bind(name) | Pattern::Ref(name) | Pattern::Own(name) => {
+                    synth_params.push(named_param(name.name.clone(), pty));
+                }
+                _ => {
+                    let arg = Ident::new(format!("__arg{i}"), span);
+                    synth_params.push(named_param(arg.name.clone(), pty));
+                    prelude.push(Stmt::Let {
+                        pattern: p.pattern.clone(),
+                        ty: None,
+                        value: Expr::new(
+                            ExprKind::Path {
+                                path: Path::new(vec![arg], span),
+                                args: Vec::new(),
+                            },
+                            span,
+                        ),
+                        by: None,
+                        mutable: false,
+                        span,
+                    });
+                }
+            }
+        }
+        let decl = FnDecl {
+            name: Ident::new(format!("closure{seq}"), span),
+            generics: lattice_ast::surface::Generics::default(),
+            params: synth_params,
+            ret: Some(lattice_ast::surface::RetTy {
+                components: vec![lattice_ast::surface::NamedType {
+                    name: None,
+                    ty: ret_ty.clone(),
+                    node: None,
+                }],
+                span,
+            }),
+            clauses: Clauses::default(),
+            body: Block {
+                stmts: prelude,
+                tail: Some(Box::new(body.clone())),
+                span,
+            },
+            is_async: false,
+            is_unsafe: false,
+            is_stream: false,
+            state: Vec::new(),
+            chor: None,
+            derived: false,
+            span,
+        };
+        let mut body_lowerer = Lowerer::new(self.table, self.module.clone(), target.clone());
+        body_lowerer.generic_names = self.generic_names.clone();
+        body_lowerer.generic_bounds = self.generic_bounds.clone();
+        body_lowerer.self_ty = self.self_ty.clone();
+        let closure_fn = body_lowerer.lower_fn(&decl, FnKind::Sync);
+        self.diags.extend(body_lowerer.take_diags());
+        self.reqs.extend(body_lowerer.take_requests());
+        self.captures.extend(body_lowerer.take_captures());
+        let nested = body_lowerer.take_closures();
+        match closure_fn {
+            Some(f) => self.closure_fns.push(f),
+            None => {
+                self.diags.push(
+                    Diagnostic::new(
+                        ErrorCode::Erasure,
+                        span,
+                        format!(
+                            "closure body could not be lowered as a function \
+                             `{target}` (DEVIATIONS D-93)"
+                        ),
+                    )
+                    .with_subcode("FNPTR_UNEXECUTED"),
+                );
+            }
+        }
+        self.closure_fns.extend(nested);
+        // The environment: one operand per capture, in declaration order. A
+        // `move` capture of a linear binding is consumed here, exactly as a
+        // consuming use of the name would be — the closure owns it now.
+        let mut cap_ops = Vec::with_capacity(capture_count);
+        for name in &analysis.free {
+            let bind = self.lookup(name).cloned();
+            match &bind {
+                Some(b) => {
+                    let t = Typed {
+                        op: b.op.clone(),
+                        ty: b.ty.clone(),
+                        label: b.label,
+                    };
+                    cap_ops.push(self.materialise(&t));
+                    if analysis.moved.contains(name) && b.linear {
+                        for scope in self.env.iter_mut().rev() {
+                            if let Some(slot) = scope.get_mut(name) {
+                                slot.moved = true;
+                                slot.live = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    let t = Typed::lit(LitVal::Unit, path_type("?", span));
+                    cap_ops.push(self.materialise(&t));
+                }
+            }
+        }
+        let fnptr_ty = Type::new(
+            TypeKind::Path {
+                path: lattice_ast::surface::Path {
+                    segments: vec![Ident::new("FnPtr", span)],
+                    span,
+                },
+                args: vec![TypeArg::Type(ret_ty.clone())],
+            },
+            span,
+        );
+        let v = self.emit_typed(
+            Op::MakeClosure {
+                target: target.clone(),
+            },
+            cap_ops,
+            vec![],
+            fnptr_ty.clone(),
+        );
+        // The enclosing function's generics, as identities: monomorphisation
+        // substitutes the real arguments when it instantiates this function,
+        // and the closure template is instantiated with the same map (D-93).
+        let generic_args: BTreeMap<String, TypeArg> = self
+            .generic_names
+            .iter()
+            .map(|g| (g.clone(), TypeArg::Type(path_type(g, span))))
+            .collect();
+        // The signature is the closure function's own: captures first (the
+        // operands erasure types each capture from), then the visible
+        // parameters both executors check a call against.
+        let mut full_tys = capture_tys;
+        full_tys.extend(visible_tys);
+        self.annotate_closure_value(v, full_tys, ret_ty.clone(), fnptr_ty, generic_args);
+        self.closure_targets.insert(
+            v,
+            (
+                target,
+                capture_count,
+                self.generic_names.iter().cloned().collect(),
+            ),
+        );
         Ok(Typed {
             op: Operand::Value(v),
             ty: Type::new(
@@ -21868,20 +22333,21 @@ fn builtin_container_head(head: &str) -> bool {
     )
 }
 
-/// A closure is a value the front end can only *inline*, and only where it plans
-/// the call itself (`par_map`/`par_reduce` take named functions). Calling a value
-/// of type `FnPtr` therefore has no executor in this build: the call lowers to a
-/// symbol nothing emits, which `check` used to accept and both backends then
-/// failed on (D-93). The refusal says what to do instead.
+/// The `FnPtr` shapes that still have no executor (D-93): an `async` closure
+/// (its body is a future, and no driver exists here) and a method other than
+/// `call` on a closure value. Ordinary `FnPtr` calls are indirect calls since
+/// D-93; what used to be refused everywhere is refused only here, where
+/// executing it would mean answering a different question than the program
+/// asked.
 fn fnptr_unexecuted(span: Span, what: &str) -> Diagnostic {
     Diagnostic::new(
         ErrorCode::Erasure,
         span,
         format!(
-            "calling {what} has no executor in this build: a closure is a `FnPtr` value, the \
-             call lowers to a symbol no backend emits, and both legs fail at run time (D-93). \
-             Call the closure where it is written, or pass a named function to `par_map` / \
-             `par_reduce`"
+            "{what} has no executor in this build (DEVIATIONS D-93): it is not an \
+             ordinary `FnPtr` call, which both executors run as an indirect call. \
+             Call the closure where it is written, or pass a named function to \
+             `par_map` / `par_reduce`"
         ),
     )
     .with_subcode("FNPTR_UNEXECUTED")

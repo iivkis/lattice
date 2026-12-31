@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 pub const BUDGETS: &[(&str, usize, &str)] = &[
     ("lattice-core", 4000, "§6.1 TCB-Core"),
     ("lattice-runtime", 1200, "§6.1/§12.6"),
-    ("lattice-exec", 3000, "§12.6"),
 ];
 
 /// Flags §15.2 forbids: relaxation must never be expressible on the command line.
@@ -37,8 +36,9 @@ pub const FORBIDDEN_FLAGS: &[&str] = &[
 /// exactly what `STATUS.md` must say out loud instead of claiming coverage.
 pub const NAMES_ONLY: &[&str] = &[
     "E2004", // EXHAUSTIVE — no exhaustiveness rule in `match` checking yet
+    "E3006", // LOCK_ORDER — raised only through the CLI obligation mapping (lattice-cli, which the scanner skips); the only library raise site was lattice-exec's sync module, deleted with the async model
+    "E8004", // LOCK — raised by lattice-cli's package commands, which the scanner skips
     "E3004", // SECRET_LEAK — labels exist, the flow check does not
-    "E3009", // CLEANUP — abortable futures do not exist yet
     "E4006", // SEPARATION — region split/merge not implemented
     "E4008", // COST_UNDERIVABLE — app cost synthesis not implemented
     "E7013", // TRAP_SITE — trap-site strict policy not implemented
@@ -74,14 +74,6 @@ pub fn constants_table() -> Vec<(&'static str, String)> {
             String::from_utf8_lossy(lattice_ast::DOMAIN_LOCK_REQ).to_string(),
         ),
     ]
-}
-
-pub fn constants_doc() -> String {
-    let mut out = String::new();
-    for (k, v) in constants_table() {
-        out.push_str(&format!("{k} = {v}\n"));
-    }
-    out
 }
 
 /// One audit result.
@@ -256,7 +248,7 @@ fn json_object_refs(pairs: Vec<(String, Json)>) -> Json {
 ///
 /// Tests are excluded because they are evidence, not TCB: counting them would
 /// let a crate buy budget by writing more assertions.
-pub fn loc_of(path: &Path) -> usize {
+fn loc_of(path: &Path) -> usize {
     let Ok(text) = std::fs::read_to_string(path) else {
         return 0;
     };
@@ -284,7 +276,7 @@ pub fn loc_of(path: &Path) -> usize {
 }
 
 /// LoC of every `.rs` file under `<root>/crates/<crate>/src`.
-pub fn crate_loc(root: &Path, krate: &str) -> usize {
+fn crate_loc(root: &Path, krate: &str) -> usize {
     let mut total = 0usize;
     let mut stack = vec![root.join("crates").join(krate).join("src")];
     while let Some(dir) = stack.pop() {
@@ -396,10 +388,16 @@ fn mentions_keyword(code: &str, needle: &str) -> bool {
 /// (`docs/DEVIATIONS.md` D-97). A crate is not trusted because it is listed:
 /// it also has to deny `unsafe_op_in_unsafe_fn`, so every one of its `unsafe`
 /// blocks carries the operation it is allowed to perform unchecked.
-const UNSAFE_BY_DESIGN: [(&str, &str); 1] = [(
-    "lattice-jit",
-    "D-97: it maps and calls generated machine code",
-)];
+const UNSAFE_BY_DESIGN: [(&str, &str); 2] = [
+    (
+        "lattice-jit",
+        "D-97: it maps and calls generated machine code",
+    ),
+    (
+        "lattice-bindhost",
+        "D-105: it dlopens host libraries and calls bind symbols through trampolines",
+    ),
+];
 
 /// Whether `krate` is allowed to contain `unsafe`, and why.
 fn unsafe_by_design(krate: &str) -> Option<&'static str> {
@@ -868,7 +866,12 @@ mod tests {
             "crates/lattice-parser/Cargo.toml",
             "[package]\nname = \"lattice-parser\"\n\n[dependencies]\nlattice-ast.workspace = true\n",
         );
-        t.write("docs/constants.md", &constants_doc());
+        let constants_doc: String = constants_table()
+            .iter()
+            .map(|(name, value)| format!("{name} = {value}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        t.write("docs/constants.md", &constants_doc);
         for i in 0..10 {
             t.write(&format!("corpus/min/{i:02}.lat"), "fn f() {}\n");
         }

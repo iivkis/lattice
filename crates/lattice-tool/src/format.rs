@@ -175,11 +175,6 @@ pub fn format_source(src: &str) -> Formatted {
     }
 }
 
-/// `true` when `src` is already canonical.
-pub fn is_canonical(src: &str) -> bool {
-    format_source(src).text == src
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,7 +194,7 @@ mod tests {
         let once = format_source("fn f(x:u32)->u32{ x+1 }").text;
         let twice = format_source(&once).text;
         assert_eq!(once, twice);
-        assert!(is_canonical(&once));
+        assert_eq!(format_source(&once).text, once);
     }
 
     #[test]

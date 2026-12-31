@@ -1,6 +1,6 @@
 //! Replaying a `.latr` trace (§12.6).
 //!
-//! v3 traces replay under the determinism theorem. v2 traces are *readable* — they
+//! v4 traces replay under the determinism theorem. Older traces are *readable* — they
 //! are not corrupt — but their records lack the global sequence, so no determinism
 //! claim is made and the loader reports `E8003` / `LATR_TOO_OLD`.
 
@@ -52,12 +52,6 @@ impl TraceError {
             ),
         };
         Diagnostic::new(code, lattice_ast::Span::dummy(), msg).with_subcode("LATR")
-    }
-
-    /// `E8003` is a *warning-level* outcome: the trace verifies, it just cannot
-    /// support a determinism claim.
-    pub fn is_fatal(&self) -> bool {
-        !matches!(self, TraceError::TooOld(_))
     }
 }
 
@@ -171,9 +165,9 @@ mod tests {
     }
 
     #[test]
-    fn a_v3_trace_parses_and_keeps_order() {
+    fn a_v4_trace_parses_and_keeps_order() {
         let rep = Replay::parse(&trace()).expect("parse");
-        assert_eq!(rep.version, 3);
+        assert_eq!(rep.version, 4);
         assert_eq!(rep.seed, 11);
         assert_eq!(rep.kinds(), vec![RecordKind::Clock, RecordKind::Bind]);
     }
@@ -182,7 +176,7 @@ mod tests {
     fn a_v2_trace_is_readable_but_not_trusted() {
         let mut bytes = trace();
         let text = String::from_utf8(bytes).expect("utf8");
-        let downgraded = text.replacen("LATR\t3\t", "LATR\t2\t", 1);
+        let downgraded = text.replacen("LATR\t4\t", "LATR\t2\t", 1);
         bytes = downgraded.into_bytes();
         match Replay::parse(&bytes) {
             Err(TraceError::TooOld(v)) => assert_eq!(v, 2),
@@ -194,13 +188,12 @@ mod tests {
         let d = TraceError::TooOld(2).diagnostic();
         assert_eq!(d.code, ErrorCode::LatrTooOld);
         assert_eq!(d.code.code(), "E8003");
-        assert!(!TraceError::TooOld(2).is_fatal());
     }
 
     #[test]
     fn old_traces_also_validate_count_and_sequence() {
         let text = String::from_utf8(trace()).expect("utf8");
-        let downgraded = text.replacen("LATR\t3\t", "LATR\t2\t", 1);
+        let downgraded = text.replacen("LATR\t4\t", "LATR\t2\t", 1);
         let bad_count = downgraded.replacen("LATR\t2\t11\t2", "LATR\t2\t11\t3", 1);
         assert!(matches!(
             Replay::read_v2(bad_count.as_bytes()),
@@ -219,7 +212,7 @@ mod tests {
     #[test]
     fn a_future_version_is_refused() {
         let text = String::from_utf8(trace()).expect("utf8");
-        let bumped = text.replacen("LATR\t3\t", "LATR\t99\t", 1);
+        let bumped = text.replacen("LATR\t4\t", "LATR\t99\t", 1);
         assert_eq!(
             Replay::parse(bumped.as_bytes()),
             Err(TraceError::BadVersion(99))
@@ -236,7 +229,7 @@ mod tests {
     #[test]
     fn a_count_mismatch_is_rejected() {
         let text = String::from_utf8(trace()).expect("utf8");
-        let bad = text.replacen("LATR\t3\t11\t2", "LATR\t3\t11\t3", 1);
+        let bad = text.replacen("LATR\t4\t11\t2", "LATR\t4\t11\t3", 1);
         assert!(matches!(
             Replay::parse(bad.as_bytes()),
             Err(TraceError::CountMismatch { .. })

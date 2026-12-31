@@ -68,12 +68,8 @@ impl MacroTable {
         (t, out)
     }
 
-    pub fn is_macro(&self, name: &str) -> bool {
-        self.tokens.contains_key(name)
-    }
-
     /// Expand one invocation to the token stream of its body.
-    pub fn expand_tokens(
+    fn expand_tokens(
         &self,
         name: &str,
         args: &[TokenTree],
@@ -200,6 +196,10 @@ impl MacroTable {
         }
         result
     }
+    #[cfg(test)]
+    fn is_macro(&self, name: &str) -> bool {
+        self.tokens.contains_key(name)
+    }
 }
 
 fn duplicate(name: &str, span: Span) -> Diagnostic {
@@ -245,7 +245,7 @@ fn syntax_rules(s: &lattice_ast::surface::SyntaxDecl) -> MacroRuleSet {
 }
 
 /// Match `pattern` against `input`, capturing `$x:frag` fragments.
-pub fn match_tt(pattern: &TokenTree, input: &[TokenTree]) -> Option<Bindings> {
+fn match_tt(pattern: &TokenTree, input: &[TokenTree]) -> Option<Bindings> {
     let mut binds = Bindings::new();
     let mut pat = inner_of(pattern);
     // A rule's `lhs` is captured as one delimited group holding the pattern.
@@ -575,7 +575,7 @@ fn flatten(ts: Vec<TokenTree>) -> Vec<TokenTree> {
     cur
 }
 
-pub fn count_tokens(ts: &[TokenTree]) -> usize {
+fn count_tokens(ts: &[TokenTree]) -> usize {
     ts.iter()
         .map(|t| match t {
             TokenTree::Leaf(_) => 1,

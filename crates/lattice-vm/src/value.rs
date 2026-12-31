@@ -78,9 +78,6 @@ impl Value {
             _ => None,
         }
     }
-    pub fn is_poison(&self) -> bool {
-        matches!(self, Value::Poison)
-    }
 }
 
 #[cfg(test)]
@@ -116,7 +113,7 @@ mod tests {
 
     #[test]
     fn poison_is_recognisable() {
-        assert!(Value::Poison.is_poison());
-        assert!(!Value::Unit.is_poison());
+        assert!(matches!(Value::Poison, Value::Poison));
+        assert!(!matches!(Value::Unit, Value::Poison));
     }
 }

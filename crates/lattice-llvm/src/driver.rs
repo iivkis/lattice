@@ -35,7 +35,7 @@ pub enum BuildTarget {
 }
 
 impl BuildTarget {
-    pub fn needs_toolchain(self) -> bool {
+    fn needs_toolchain(self) -> bool {
         !matches!(self, BuildTarget::LlvmIr)
     }
     pub fn name(self) -> &'static str {
@@ -961,6 +961,11 @@ pub fn build(
             if let Some(runtime) = &hosted_runtime {
                 cmd.arg(&runtime.path);
             }
+            // Bind libraries (§7.2, D-105) link after the objects that
+            // reference them, which is the order a static linker needs.
+            for lib in &opts.bind_libs {
+                cmd.arg(format!("-l{lib}"));
+            }
             cmd.arg("-o").arg(out);
         }
         BuildTarget::FreestandingObj => {
@@ -980,6 +985,9 @@ pub fn build(
             cmd.arg("-shared").arg(&ll_path);
             if let Some(runtime) = &hosted_runtime {
                 cmd.arg(&runtime.path);
+            }
+            for lib in &opts.bind_libs {
+                cmd.arg(format!("-l{lib}"));
             }
             cmd.arg("-o").arg(out);
         }
@@ -1029,6 +1037,7 @@ mod tests {
 
     fn program() -> LirProgram {
         LirProgram {
+            binds: Default::default(),
             functions: vec![LirFn {
                 name: "answer".into(),
                 core_hash: Hash::zero(),
@@ -1047,8 +1056,6 @@ mod tests {
                     results: vec![Some(1)],
                     term: LirTerm::Ret(vec![1], Vec::new()),
                 }],
-                is_poll: false,
-                state_slots: Vec::new(),
                 calls: Vec::new(),
             }],
             exports: Default::default(),
@@ -1221,6 +1228,7 @@ mod hosted_runtime_tests {
             hash: Hash::zero().hex,
         });
         LirProgram {
+            binds: Default::default(),
             functions: vec![LirFn {
                 name: "main".into(),
                 core_hash: Hash::zero(),
@@ -1236,8 +1244,6 @@ mod hosted_runtime_tests {
                     results,
                     term: LirTerm::Ret(vec![12], Vec::new()),
                 }],
-                is_poll: false,
-                state_slots: Vec::new(),
                 calls: Vec::new(),
             }],
             exports,
@@ -1417,6 +1423,7 @@ mod static_archive_tests {
     fn program() -> LirProgram {
         let ty = LirTy::int(64, true);
         LirProgram {
+            binds: Default::default(),
             functions: vec![LirFn {
                 name: "answer".into(),
                 core_hash: Hash::zero(),
@@ -1432,8 +1439,6 @@ mod static_archive_tests {
                     results: vec![Some(0)],
                     term: LirTerm::Ret(vec![0], Vec::new()),
                 }],
-                is_poll: false,
-                state_slots: vec![],
                 calls: vec![],
             }],
             exports: Default::default(),

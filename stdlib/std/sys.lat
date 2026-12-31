@@ -1,0 +1,88 @@
+//! `std::sys` — the system instantiations of the capability kinds (SPEC
+//! §4.4, §7.2; `docs/TESTABILITY.md` §7).
+//!
+//! A kind `k` has exactly two ways to be served, and they meet at the
+//! provider trait `#[provider(k)]`: the sealed sys handler in this module,
+//! implemented over `#[bind]` primitives, and a user provider (`std::sim`
+//! today) implemented over ordinary values. The seam is declared here first
+//! and substituted later: until the `Cap[k]` elaboration lands (D-119 step
+//! 1), a sys handler is reached through facade functions that take the
+//! `&Cap[k]` borrow the entry injected, and the sys side of a kind is a
+//! function surface, not yet a value type. What is already true and must
+//! stay true: the binds that reach the world live in this module and
+//! nowhere else in `std` — a facade (`std::time`, `std::fs`, …) may call
+//! here, never declare a bind of its own (§12.2, `STD_FACADE_BIND`).
+//!
+//! `#[provider(k)]` traits are declared once per kind, today in `std::sim`
+//! (`sim::clock::Clock`, `sim::rand::Draw`, `sim::fs::Fs`); the sys handler
+//! types that implement them land with the elaboration step, together with
+//! the `eff(k)` those trait methods will then declare. This module is the
+//! executable half that step substitutes: real binds, real costs, recorded
+//! crossings.
+
+/// The system clock: monotonic time from the host C library.
+pub mod clock {
+    /// `struct timespec` from `<time.h>`, as the bind spells it. Private to
+    /// this module: no facade names it, because no facade needs the raw
+    /// pair — `now_nanos`/`now_sec` are the surface.
+    #[repr("C")]
+    struct Timespec { tv_sec: i64, tv_nsec: i64 }
+
+    #[bind(lib = "c", header = "time.h", cap = "clock")]
+    extern "C" {
+        fn clock_gettime(clk: i32, tp: &mut Timespec) -> i32;
+    }
+
+    /// Nanoseconds on the monotonic clock (`CLOCK_MONOTONIC`).
+    ///
+    /// The seam a provider substitutes: `std::sim::clock::Fixed` answers
+    /// the same trait question with a pinned number. A failed read answers
+    /// `0` — the monotonic origin — rather than trapping: the value is a
+    /// duration, and `0` is a duration a caller can reason about, while a
+    /// trap would make every time read a fallible operation.
+    // No `#[example]`: calling this function splices the bind block above,
+    // and a bind boundary that has not passed the header preflight is
+    // refused under default-options analysis (E5003) — the audit's headless
+    // example check cannot validate it (EXAMPLE_BLOCKED, D-119/D-105). The
+    // executing form is `bind_execution::sys_clock_executes_through_the_stdlib_link`.
+    pub fn now_nanos(cap: &Cap[clock]) -> u64
+        requires true
+        ensures true
+        eff(clock) cost(time <= 16, work <= 16, mem <= 16)
+    {
+        let mut ts = Timespec { tv_sec: 0i64, tv_nsec: 0i64 };
+        let rc = clock_gettime(1i32, &mut ts);
+        if rc == 0i32 {
+            (ts.tv_sec as u64) * 1_000_000_000u64 + (ts.tv_nsec as u64)
+        } else {
+            0u64
+        }
+    }
+
+    /// The wall clock (`CLOCK_REALTIME`): whole seconds since the epoch and
+    /// the nanosecond remainder, as one read — the pair `std::time::SystemTime`
+    /// is built from, so the two halves can never disagree. A failed read
+    /// answers the epoch `(0, 0)`, for the same reason `now_nanos` answers `0`.
+    // No `#[example]` for the reason `now_nanos` carries above.
+    pub fn wall_clock(cap: &Cap[clock]) -> (i64, u64)
+        requires true
+        ensures true
+        eff(clock) cost(time <= 16, work <= 16, mem <= 16)
+    {
+        let mut ts = Timespec { tv_sec: 0i64, tv_nsec: 0i64 };
+        let rc = clock_gettime(0i32, &mut ts);
+        if rc == 0i32 { (ts.tv_sec, ts.tv_nsec as u64) } else { (0i64, 0u64) }
+    }
+
+    /// Whole seconds on the monotonic clock, or `-1` when the read failed.
+    // No `#[example]` for the reason `now_nanos` carries above.
+    pub fn now_sec(cap: &Cap[clock]) -> i64
+        requires true
+        ensures true
+        eff(clock) cost(time <= 16, work <= 16, mem <= 16)
+    {
+        let mut ts = Timespec { tv_sec: 0i64, tv_nsec: 0i64 };
+        let rc = clock_gettime(1i32, &mut ts);
+        if rc == 0i32 { ts.tv_sec } else { -1i64 }
+    }
+}

@@ -54,9 +54,9 @@ fn text(o: &Output) -> (String, String) {
 }
 
 #[test]
-fn the_empty_v3_trace_of_a_pure_program_is_identical() {
+fn the_empty_v4_trace_of_a_pure_program_is_identical() {
     let lat = program("empty");
-    let latr = write(&dir("empty"), "t.latr", "LATR\t3\t7\t0\n");
+    let latr = write(&dir("empty"), "t.latr", "LATR\t4\t7\t0\n");
     let o = replay(&lat, Some(&latr));
     let (out, err) = text(&o);
     assert_eq!(o.status.code(), Some(0), "stderr: {err}");
@@ -89,7 +89,7 @@ fn a_trace_with_an_event_the_program_never_made_is_refused() {
     let latr = write(
         &dir("extra"),
         "t.latr",
-        "LATR\t3\t7\t1\n1\tsql\t0\tcap\tabc\t0\t-\t0\n",
+        "LATR\t4\t7\t1\n1\tsql\t0\tcap\tabc\t0\t-\t0\n",
     );
     let o = replay(&lat, Some(&latr));
     let (_, err) = text(&o);
@@ -106,7 +106,7 @@ fn a_record_count_that_disagrees_with_the_body_is_refused() {
     let latr = write(
         &dir("count"),
         "t.latr",
-        "LATR\t3\t7\t2\n1\tsql\t0\tcap\tabc\t0\t-\t0\n",
+        "LATR\t4\t7\t2\n1\tsql\t0\tcap\tabc\t0\t-\t0\n",
     );
     let o = replay(&lat, Some(&latr));
     assert_eq!(o.status.code(), Some(1));
@@ -119,7 +119,7 @@ fn a_sequence_gap_is_refused() {
     let latr = write(
         &dir("gap"),
         "t.latr",
-        "LATR\t3\t7\t1\n2\tsql\t0\tcap\tabc\t0\t-\t0\n",
+        "LATR\t4\t7\t1\n2\tsql\t0\tcap\tabc\t0\t-\t0\n",
     );
     let o = replay(&lat, Some(&latr));
     assert_eq!(o.status.code(), Some(1));
@@ -181,7 +181,7 @@ fn run_trace_records_a_schedule_and_replays_byte_for_byte() {
     assert_eq!(String::from_utf8_lossy(&recorded.stdout).trim(), "42");
     let bytes = std::fs::read(&trace).unwrap();
     let text = String::from_utf8(bytes).unwrap();
-    assert!(text.starts_with("LATR\t3\t0\t1\n"), "{text}");
+    assert!(text.starts_with("LATR\t4\t0\t1\n"), "{text}");
     assert!(text.contains("\tschedule\t"), "{text}");
 
     let replayed = replay(&lat, Some(&trace));
@@ -211,7 +211,7 @@ fn a_parameterized_entry_uses_the_same_typed_arguments_as_run() {
         "p.lat",
         "pub fn main(x: u64) -> u64 {\n    x + 1\n}\n",
     );
-    let latr = write(&dir("args"), "t.latr", "LATR\t3\t7\t0\n");
+    let latr = write(&dir("args"), "t.latr", "LATR\t4\t7\t0\n");
     let o = Command::new(BIN)
         .args(["replay"])
         .arg(&lat)

@@ -427,15 +427,15 @@ impl NbeEnv {
         }
     }
 
-    pub fn eval_int(&self, e: &Ghost, fuel: &mut Fuel) -> Result<i128, NbeError> {
+    fn eval_int(&self, e: &Ghost, fuel: &mut Fuel) -> Result<i128, NbeError> {
         self.eval(e, fuel)?
             .as_int()
             .ok_or_else(|| NbeError::NotConstant("integer".into()))
     }
-
     /// Evaluate an index expression, checking it lies in `[0, bound)` — the
     /// `Fin` obligation of §5.
-    pub fn eval_index(&self, e: &Ghost, bound: u64, fuel: &mut Fuel) -> Result<u64, String> {
+    #[cfg(test)]
+    fn eval_index(&self, e: &Ghost, bound: u64, fuel: &mut Fuel) -> Result<u64, String> {
         let v = self
             .eval_int(e, fuel)
             .map_err(|err| format!("index not constant: {err}"))?;

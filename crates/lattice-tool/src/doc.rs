@@ -68,7 +68,7 @@ fn name_of(item: &Item) -> String {
 /// item that follows a non-ASCII character — which is how `Option` in
 /// `stdlib/core/option.lat` (after an em dash in the module header) lost its
 /// doc comment.
-pub fn docs_before(src: &str, start: usize) -> Vec<String> {
+fn docs_before(src: &str, start: usize) -> Vec<String> {
     // Clamp to a character boundary without walking back into the item.
     let mut upto = start.min(src.len());
     while upto > 0 && !src.is_char_boundary(upto) {

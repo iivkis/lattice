@@ -4,8 +4,8 @@
 > 0 отсутствуют. `lat mod`, `verify-bundle`, `replay`, `lsp` и `conformance`
 > реализованы частично; статический аудит видит 49 из 58 кодов (9 объявлены
 > names-only, `lattice-cli` он не сканирует). Открытых расхождений со спекой —
-> 61 открытая запись `DEVIATIONS.md` (12 «не сделано», 42 «частично», 7 «осознанно»)
-> при 67 закрытых. Классы тихих ошибок **executor'ов** закрыты:
+> 58 открытых записей `DEVIATIONS.md` (10 «не сделано», 41 «частично», 7 «осознанно»)
+> при 71 закрытой. Классы тихих ошибок **executor'ов** закрыты:
 > дифференциальное исполнение, валидация бэкенда, бюджет обязательств и обе
 > половины сдвига (значение — D-75, величина — D-77). Поверхность §7.1 больше
 > не принимается молча: `unsafe`-форма, `unsafe fn` и региональные методы дают
@@ -85,7 +85,7 @@ lat check program.lat              # CEGSS one-liners, exit 1 on rejection
 lat check program.lat --json       # the §13 machine-readable contract
 lat run program.lat --entry main --arg 20 --arg 22
 lat test program.lat               # runs #[test] functions in the VM
-lat format program.lat --ssmf      # stable, unbounded SSA naming
+lat view program.lat --core        # stable, unbounded SSA naming
 lat stats program.lat --json       # developer helper (§13), outside the 16 commands
 lat mask program.lat --stats       # developer helper (§13)
 lat doc program.lat               # single-file Markdown; directory/std input is unsupported
@@ -181,8 +181,7 @@ Without a container runtime or a package manager there is still a way to get a
 C/LLVM compiler: `pip install --user ziglang` ships `zig`, whose `zig cc` is a
 clang driver. The local check in `STATUS.md` used the installed clang-compatible
 driver (in this snapshot `clang 22.1.8`, the `ziglang` bootstrap); `llvm-as` was
-absent and is optional. An older snapshot used `clang 18.1.6`, which is history,
-not a claim about the current host. On the current host, `lat conformance --op-matrix all` compares
+absent and is optional. On the current host, `lat conformance --op-matrix all` compares
 **14161** strict cases with LLVM (`green`, exit 0), and `--fp-mode fast`
 compares **14623** cases, including 36 ordered scalar reduction γ-samples.
 Without clang the required native side is reported as `unchecked` (exit 3).
@@ -195,7 +194,7 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
 | `lattice-ast`, `lattice-parser` | spans and the four-digit diagnostic taxonomy (§15), tokens (§2), Surface AST (§3), Core SSMF (§5), `#H` hashing (§2.4) |
 | `lattice-core`, `lattice-solver` | the TCB: linearity/IFC, NbE, cost algebra, certificate checking; eight certifying tactics |
 | `lattice-expand` | `#[cfg]`, macros, visibility, traits, capture analysis, `§4` checks, lowering to Core, policy gates (§8) |
-| `lattice-lir`, `lattice-runtime`, `lattice-exec`, `lattice-vm` | erasure (§11.1), `.latr` v3 traces, executors and timers, the PCC `.latb` container and its interpreter |
+| `lattice-lir`, `lattice-runtime`, `lattice-vm` | erasure (§11.1), `.latr` v4 traces, the PCC `.latb` container and its interpreter |
 | `lattice-llvm`, `lattice-chor`, `lattice-diff` | LIR → LLVM IR (§11.2), EPP and the §9 laws, VJP and Revolve (§10) |
 | `lattice-tool`, `lattice-cli` | the §13 tooling contract and the `lat` binary (§15.2) |
 
@@ -217,8 +216,9 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   signature, `some`/closed `any` instead of `dyn`, and the three tiers of what
   `lat fmt` may write back (D-118).
 - [`docs/TESTABILITY.md`](docs/TESTABILITY.md) — how a test replaces the world
-  without dependency injection: `eff`/`provides` as dual clauses, providers as a
-  configuration fact with no `dyn`, `std::sim`, and what is still missing.
+  without dependency injection: `Cap[k]` as a handler instance elaborated per
+  root (sys by default, a root-named provider in tests), no `dyn`, `std::sim`,
+  and what is still missing.
 - [`docs/constants.md`](docs/constants.md) — the §2.4 domain constants; the
   binary values are cross-checked by `lat audit-repo`.
 - [`docs/DIAGNOSTICS.md`](docs/DIAGNOSTICS.md) — every error code: what it
@@ -275,7 +275,4 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   actually use (regional template JIT with registers, not copy-and-patch), what
   the literature says in numbers, and the staged plan with kill criteria.
 
-The historical stage-by-stage review log lived in `REVIEW.md`, and the pre-fix
-review evidence in `REVIEW-FINDINGS.md`; both were removed once every defect in
-them had become a closed `D-xx` record with its date and evidence. History is
-`git log`; the current state is `STATUS.md`.
+History is `git log`; the current state is `STATUS.md`.

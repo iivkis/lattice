@@ -1,4 +1,4 @@
-//! `lat view --ssmf` (§5): the projection that names regions `y0, y1, …` and
+//! `lat view --core` (§5): the projection that names regions `y0, y1, …` and
 //! values `x0, x1, …` without bound, so a view never leaks internal SSA ids.
 
 use lattice_ast::core::CoreProgram;
@@ -108,7 +108,6 @@ fn term_text(
         ),
         T::FoldBrk(t) => format!("fold.brk {}", region(t)),
         T::ParJoin(t) => format!("par.join {}", region(t)),
-        T::Suspend(t) => format!("suspend {}", region(t)),
         T::Yield(vs) => format!("yield {}", values(vs)),
         T::Stop(vs) => format!("stop {}", values(vs)),
         T::Unreachable => "unreachable".into(),

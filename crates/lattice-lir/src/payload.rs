@@ -526,6 +526,46 @@ impl W {
                 self.ty_opt(ty)?;
                 self.fields(fields)?;
             }
+            LirInstr::MakeClosure {
+                target,
+                trampoline,
+                sig_params,
+                sig_rets,
+                captures,
+            } => {
+                self.u8(28);
+                self.str(target);
+                self.str(trampoline);
+                self.u32(sig_params.len() as u32);
+                for ty in sig_params {
+                    self.ty(ty)?;
+                }
+                self.u32(sig_rets.len() as u32);
+                for ty in sig_rets {
+                    self.ty(ty)?;
+                }
+                self.slots(captures)?;
+            }
+            LirInstr::CallIndirect {
+                callee,
+                sig_params,
+                sig_rets,
+                args,
+                aggregate,
+            } => {
+                self.u8(29);
+                self.u32(*callee);
+                self.u32(sig_params.len() as u32);
+                for ty in sig_params {
+                    self.ty(ty)?;
+                }
+                self.u32(sig_rets.len() as u32);
+                for ty in sig_rets {
+                    self.ty(ty)?;
+                }
+                self.slots(args)?;
+                self.bool(*aggregate);
+            }
         }
         Ok(())
     }
@@ -603,13 +643,6 @@ impl W {
             self.ty(ty)?;
         }
         self.u32(f.entry);
-        self.bool(f.is_poll);
-        self.u32(f.state_slots.len() as u32);
-        for (name, offset, ty) in &f.state_slots {
-            self.str(name);
-            self.u32(*offset);
-            self.ty(ty)?;
-        }
         self.u32(f.regions.len() as u32);
         for r in &f.regions {
             self.region(r)?;
@@ -637,6 +670,21 @@ pub fn encode(program: &LirProgram) -> Result<Vec<u8>, Diagnostic> {
         w.u32(agg.fields.len() as u32);
         for (offset, ty) in &agg.fields {
             w.u32(*offset);
+            w.ty(ty)?;
+        }
+    }
+    // The bind table (D-105), likewise sorted by name.
+    w.u32(program.binds.len() as u32);
+    for bf in program.binds.values() {
+        w.str(&bf.name);
+        w.str(&bf.symbol);
+        w.str(&bf.lib);
+        w.u32(bf.params.len() as u32);
+        for ty in &bf.params {
+            w.ty(ty)?;
+        }
+        w.u32(bf.rets.len() as u32);
+        for ty in &bf.rets {
             w.ty(ty)?;
         }
     }
@@ -1032,6 +1080,59 @@ impl<'a> R<'a> {
                 ty: self.ty_opt()?,
                 fields: self.fields()?,
             },
+            28 => {
+                let target = self.str()?;
+                let trampoline = self.str()?;
+                let n = self.u32()? as usize;
+                if n > self.b.len() {
+                    return Err(truncated());
+                }
+                let mut sig_params = Vec::with_capacity(n);
+                for _ in 0..n {
+                    sig_params.push(self.ty()?);
+                }
+                let n = self.u32()? as usize;
+                if n > self.b.len() {
+                    return Err(truncated());
+                }
+                let mut sig_rets = Vec::with_capacity(n);
+                for _ in 0..n {
+                    sig_rets.push(self.ty()?);
+                }
+                LirInstr::MakeClosure {
+                    target,
+                    trampoline,
+                    sig_params,
+                    sig_rets,
+                    captures: self.slots()?,
+                }
+            }
+            29 => {
+                let callee = self.u32()?;
+                let n = self.u32()? as usize;
+                if n > self.b.len() {
+                    return Err(truncated());
+                }
+                let mut sig_params = Vec::with_capacity(n);
+                for _ in 0..n {
+                    sig_params.push(self.ty()?);
+                }
+                let n = self.u32()? as usize;
+                if n > self.b.len() {
+                    return Err(truncated());
+                }
+                let mut sig_rets = Vec::with_capacity(n);
+                for _ in 0..n {
+                    sig_rets.push(self.ty()?);
+                }
+                LirInstr::CallIndirect {
+                    callee,
+                    sig_params,
+                    sig_rets,
+                    args: self.slots()?,
+                    aggregate: self.bool()?,
+                }
+            }
             other => return Err(unknown(other, "instruction")),
         })
     }
@@ -1113,18 +1214,6 @@ impl<'a> R<'a> {
             rets.push(self.ty()?);
         }
         let entry = self.u32()?;
-        let is_poll = self.bool()?;
-        let nslots = self.u32()? as usize;
-        if nslots > self.b.len() {
-            return Err(truncated());
-        }
-        let mut state_slots = Vec::with_capacity(nslots);
-        for _ in 0..nslots {
-            let name = self.str()?;
-            let offset = self.u32()?;
-            let ty = self.ty()?;
-            state_slots.push((name, offset, ty));
-        }
         let nregions = self.u32()? as usize;
         if nregions > self.b.len() {
             return Err(truncated());
@@ -1156,8 +1245,6 @@ impl<'a> R<'a> {
             rets,
             entry,
             regions,
-            is_poll,
-            state_slots,
             calls,
         };
         function.compute_hash();
@@ -1216,6 +1303,42 @@ pub fn decode(bytes: &[u8]) -> Result<LirProgram, Diagnostic> {
             return Err(bad("duplicate aggregate in a LIR payload").with_subcode("PAYLOAD_TAG"));
         }
     }
+    let nbinds = r.u32()? as usize;
+    if nbinds > r.b.len() {
+        return Err(truncated());
+    }
+    let mut binds = BTreeMap::new();
+    for _ in 0..nbinds {
+        let name = r.str()?;
+        let symbol = r.str()?;
+        let lib = r.str()?;
+        let mut params = Vec::new();
+        let nparams = r.u32()? as usize;
+        if nparams > r.b.len() {
+            return Err(truncated());
+        }
+        for _ in 0..nparams {
+            params.push(r.ty()?);
+        }
+        let mut rets = Vec::new();
+        let nrets = r.u32()? as usize;
+        if nrets > r.b.len() {
+            return Err(truncated());
+        }
+        for _ in 0..nrets {
+            rets.push(r.ty()?);
+        }
+        let bf = crate::lir::BindFn {
+            name: name.clone(),
+            symbol,
+            lib,
+            params,
+            rets,
+        };
+        if binds.insert(name, bf).is_some() {
+            return Err(bad("duplicate bind in a LIR payload").with_subcode("PAYLOAD_TAG"));
+        }
+    }
     if !r.done() {
         return Err(bad(format!(
             "LIR payload has {} trailing byte(s)",
@@ -1225,6 +1348,7 @@ pub fn decode(bytes: &[u8]) -> Result<LirProgram, Diagnostic> {
     }
     Ok(LirProgram {
         functions,
+        binds,
         exports: Default::default(),
         layouts: Default::default(),
         aggregates,
@@ -1274,9 +1398,6 @@ where
     for func in &program.functions {
         slots(&func.params, f)?;
         tys(&func.rets, f)?;
-        for (_, _, t) in &func.state_slots {
-            walk(t, f)?;
-        }
         for r in &func.regions {
             slots(&r.params, f)?;
             for ins in &r.instrs {
@@ -1317,6 +1438,24 @@ where
                             walk(t, f)?;
                         }
                         tys(rets, f)?;
+                    }
+                    LirInstr::MakeClosure {
+                        sig_params,
+                        sig_rets,
+                        captures,
+                        ..
+                    }
+                    | LirInstr::CallIndirect {
+                        sig_params,
+                        sig_rets,
+                        args: captures,
+                        ..
+                    } => {
+                        tys(sig_params, f)?;
+                        tys(sig_rets, f)?;
+                        for (_, t) in captures {
+                            walk(t, f)?;
+                        }
                     }
                     LirInstr::Reduce { ty: t, .. } => walk(t, f)?,
                     LirInstr::ValuedParJoin { ty: t, fields, .. } => {
@@ -1578,9 +1717,7 @@ fn check_flow(program: &LirProgram) -> Result<(), Diagnostic> {
                         }
                         term_reads(std::slice::from_ref(value), "returned parameter")?;
                     }
-                    // A generated poll function exposes an encoded-state ABI, so its
-                    // region returns are deliberately not the signature.
-                    if !f.is_poll && values.len() != f.rets.len() {
+                    if values.len() != f.rets.len() {
                         return Err(bad(format!(
                             "function `{}` region R{} returns {} value(s), the signature declares {}",
                             f.name,

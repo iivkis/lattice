@@ -13,7 +13,9 @@ use lattice_ast::core::RegionId;
 use lattice_ast::core::{CmpPred, LitVal, ReduceOrder};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
-use lattice_lir::lir::{reduction_plan, LirFn, LirInstr, LirProgram, LirTerm, LirTy, LirValue};
+use lattice_lir::lir::{
+    closure_env_layout, reduction_plan, LirFn, LirInstr, LirProgram, LirTerm, LirTy, LirValue,
+};
 use lattice_runtime::record::{RecordKind, TraceRecord};
 use lattice_runtime::recorder::Recorder;
 use std::collections::BTreeMap;
@@ -195,8 +197,18 @@ impl Arena {
         }
     }
 
+    /// The host address of a live block, for a bind call's pointer argument
+    /// (SPEC §7.2). The caller owns the contract: the address is valid only
+    /// while the machine is inside the call, and no other reference into the
+    /// arena may be held across it. This crate stays `forbid(unsafe_code)`;
+    /// the pointer is only *produced* here, dereferenced by the host.
+    pub(crate) fn host_ptr(&self, ptr: u32) -> Result<*mut u8, Trap> {
+        let _ = self.block_at(ptr)?;
+        Ok(self.data.as_ptr().wrapping_add(ptr as usize) as *mut u8)
+    }
+
     /// Bytes from `ptr` to the end of its block: the length a view has.
-    pub fn len_at(&self, ptr: u32) -> Result<usize, Trap> {
+    pub(crate) fn len_at(&self, ptr: u32) -> Result<usize, Trap> {
         let (start, b) = self.block_at(ptr)?;
         Ok(b.len - (ptr as usize - start as usize))
     }
@@ -269,6 +281,32 @@ impl Arena {
 
 /// The runtime primitives the VM dispatches to (`lattice-runtime` owns the real
 /// ones; the VM only needs the shape).
+/// Convert one crossing result back to a VM value by its erased type
+/// (D-105). Pointer-shaped results are refused: there is no checked owner
+/// for foreign storage, so a C function returning a pointer cannot be bound
+/// until the capability model says who owns what it points at.
+fn bind_ret_value(ret: &crate::bind::BindRet, ty: &LirTy, name: &str) -> Result<Value, Trap> {
+    use crate::bind::BindRet;
+    let unsupported = || {
+        Trap::Unsupported(format!(
+            "bind `{name}`: result does not fit erased type {ty:?}"
+        ))
+    };
+    match (ret, ty) {
+        (BindRet::Unit, LirTy::Unit) => Ok(Value::Unit),
+        (BindRet::Int(i), LirTy::Int { .. }) => Ok(Value::Int(*i as i128)),
+        (BindRet::UInt(u), LirTy::Int { .. }) => Ok(Value::Int(*u as i128)),
+        (BindRet::Int(i), LirTy::Bool) => Ok(Value::Bool(*i != 0)),
+        (BindRet::UInt(u), LirTy::Bool) => Ok(Value::Bool(*u != 0)),
+        (BindRet::Float(f), LirTy::Float { bits }) => Ok(Value::float(if *bits == 32 {
+            (*f as f32) as f64
+        } else {
+            *f
+        })),
+        _ => Err(unsupported()),
+    }
+}
+
 pub trait RuntimeHook {
     fn call(&mut self, primitive: &str, args: &[Value]) -> Result<Value, Trap>;
 }
@@ -648,12 +686,23 @@ enum CallPlan {
     Str,
     /// A schema-driven `__lat_derive_…` operation.
     Derive,
+    /// A bind function (`extern "C"`, SPEC §7.2): an index into the program's
+    /// bind table. The crossing itself is the host's (`crate::bind`).
+    Bind(u32),
     /// A program function, already resolved to its index.
     User(u32),
 }
 
+/// One bind crossing's result: the returned values and the `&mut`
+/// writebacks `(argument index, new value)` for materialised aggregates.
+type BindOutcome = (Vec<Value>, Vec<(usize, Value)>);
+
 /// The plan for one call site, decided in the order the runtime used to decide.
-fn call_plan(target: &str, by_name: &BTreeMap<&str, usize>) -> CallPlan {
+fn call_plan(
+    target: &str,
+    by_name: &BTreeMap<&str, usize>,
+    binds: &BTreeMap<String, usize>,
+) -> CallPlan {
     if target.starts_with("cap:") {
         return CallPlan::Cap;
     }
@@ -668,6 +717,12 @@ fn call_plan(target: &str, by_name: &BTreeMap<&str, usize>) -> CallPlan {
     }
     if target.starts_with("__lat_derive_") {
         return CallPlan::Derive;
+    }
+    // A bind name is not a program function, and must win over the user
+    // lookup: the erasure guarantees the two namespaces are disjoint, and a
+    // name in both would be ambiguous rather than shadowing.
+    if let Some(index) = binds.get(target) {
+        return CallPlan::Bind(*index as u32);
     }
     match by_name.get(target) {
         Some(index) => CallPlan::User(*index as u32),
@@ -834,6 +889,15 @@ pub struct Machine<'p> {
     steps: u64,
     depth: usize,
     runtime: Box<dyn RuntimeHook>,
+    /// The program's bind table, in name order; `CallPlan::Bind` indexes it.
+    bind_fns: Vec<&'p lattice_lir::lir::BindFn>,
+    bind_index: BTreeMap<String, usize>,
+    /// The host side of the C boundary (`crate::bind`), when the caller
+    /// attached one. A bind call with neither a host nor a player traps.
+    bind_host: Option<Box<dyn crate::bind::BindHost>>,
+    /// Recorded bind payloads in call order: replay answers from here and
+    /// never touches the host (DEVIATIONS D-105).
+    bind_player: Option<crate::bind::BindPlayer>,
     caps: Vec<String>,
     /// The trace sink (§12.6): capability checks are recorded when present.
     trace: Option<Arc<Recorder>>,
@@ -871,6 +935,14 @@ pub struct Machine<'p> {
     /// (§12.2 `Vec[T]`). The object header carries the length; the values live
     /// here because an aggregate element has no byte encoding of its own.
     vectors: std::collections::BTreeMap<u32, Vec<Value>>,
+    /// Live closure environments, keyed by the environment block's arena
+    /// address (D-93). The block is a real allocation — a `FnPtr` field in a
+    /// `repr(C)` aggregate stores its address like any other handle — and the
+    /// captures live here for the same reason vector elements do: an
+    /// aggregate capture has no byte encoding in this executor. The target is
+    /// the closure function's index, fixed when the value was built; an
+    /// indirect call resolves through this table, never through a name.
+    closures: std::collections::BTreeMap<u32, ClosureData>,
     /// Bytes a program wrote through the `print!` family (§12.2). The machine
     /// collects them instead of writing to the process streams directly, so a
     /// caller that is itself producing structured output (`--json`, the test
@@ -976,6 +1048,13 @@ impl crate::derive::DerivedHost for Machine<'_> {
     }
 }
 
+/// One live closure environment (D-93): the closure function it calls and the
+/// captured values, in the order that function's leading parameters declare.
+struct ClosureData {
+    target: usize,
+    captures: Vec<Value>,
+}
+
 const MAX_DEPTH: usize = 256;
 
 /// Whether a type fits a 64-bit lane, i.e. whether a compiled body can take it
@@ -1000,6 +1079,15 @@ impl<'p> Machine<'p> {
         for (index, f) in program.functions.iter().enumerate() {
             by_name.entry(f.name.as_str()).or_insert(index);
         }
+        // Indexed by the map key, not `BindFn.name`: a bind in a submodule
+        // is carried under qualified alias keys (`clock::clock_gettime`)
+        // pointing at the same entry (D-105).
+        let mut bind_fns: Vec<&'p lattice_lir::lir::BindFn> = Vec::new();
+        let mut bind_index: BTreeMap<String, usize> = BTreeMap::new();
+        for (key, bf) in &program.binds {
+            bind_index.insert(key.clone(), bind_fns.len());
+            bind_fns.push(bf);
+        }
         // Call plans are built with the name table in hand, one per call site.
         let mut plans: Vec<CallPlan> = Vec::new();
         let tables: Vec<Vec<Option<RegionSlot<'p>>>> = program
@@ -1016,7 +1104,7 @@ impl<'p> Machine<'p> {
                     let base = plans.len() as u32;
                     for ins in &region.instrs {
                         if let LirInstr::Call { target, .. } = ins {
-                            plans.push(call_plan(target, &by_name));
+                            plans.push(call_plan(target, &by_name, &bind_index));
                         }
                     }
                     regions[region.id as usize] = Some(RegionSlot {
@@ -1035,6 +1123,10 @@ impl<'p> Machine<'p> {
             steps: 0,
             depth: 0,
             runtime: Box::new(NoRuntime),
+            bind_fns,
+            bind_index,
+            bind_host: None,
+            bind_player: None,
             caps: Vec::new(),
             trace: None,
             stats: None,
@@ -1049,6 +1141,7 @@ impl<'p> Machine<'p> {
             slots: Vec::new(),
             widths: Vec::new(),
             vectors: std::collections::BTreeMap::new(),
+            closures: std::collections::BTreeMap::new(),
             out: Vec::new(),
             err: Vec::new(),
             text: std::collections::BTreeMap::new(),
@@ -1275,6 +1368,335 @@ impl<'p> Machine<'p> {
         self
     }
 
+    /// Attach the host side of the C boundary (§7.2, D-105). Without one a
+    /// bind call traps rather than silently doing nothing.
+    pub fn with_bind_host(mut self, host: Box<dyn crate::bind::BindHost>) -> Machine<'p> {
+        self.bind_host = Some(host);
+        self
+    }
+
+    /// Replay bind calls from `payloads` (the `Bind` records of a `.latr`
+    /// trace, in order) instead of calling the host (D-105).
+    pub fn with_bind_player(mut self, payloads: Vec<String>) -> Machine<'p> {
+        self.bind_player = Some(crate::bind::BindPlayer::new(payloads));
+        self
+    }
+
+    /// One bind call (§7.2, D-105): convert the decoded arguments by the
+    /// erased signature, cross either live through the host or from the
+    /// recording, and convert the results back. With a recorder attached the
+    /// crossing is recorded with its payload (DEVIATIONS D-105), so a later
+    /// replay reproduces it without the host; pointer-shaped results are
+    /// refused rather than adopted (there is no checked owner for foreign
+    /// storage), as is any argument shape outside the scalar/pointer/`CStr`
+    /// set the conversion below names.
+    fn call_bind(
+        &mut self,
+        index: usize,
+        vals: &[Value],
+        tys: &[LirTy],
+    ) -> Result<BindOutcome, Trap> {
+        use crate::bind::{BindArg, BindRet};
+        let bf = *self.bind_fns.get(index).ok_or_else(|| {
+            Trap::Unsupported(format!("bind index {index} is outside the bind table"))
+        })?;
+        if vals.len() != bf.params.len() {
+            return Err(Trap::Unsupported(format!(
+                "bind `{}` declares {} parameter(s), the call site supplies {}",
+                bf.name,
+                bf.params.len(),
+                vals.len()
+            )));
+        }
+        // Arena-backed pointer arguments, by index: (argument, offset, len).
+        // Their contents are snapshotted for the recording before the call
+        // and re-read after it (the `outs` a replay writes back).
+        let mut arena_args: Vec<(usize, u32, usize)> = Vec::new();
+        // Aggregate arguments the VM carries by value (a `&mut` struct passed
+        // through a wrapper) are materialised into a temporary arena block
+        // for the crossing and read back afterwards (D-105); `(argument,
+        // offset, size, struct name)` per temporary.
+        let mut temps: Vec<(usize, u32, usize, String)> = Vec::new();
+        let mut encoded: Vec<String> = Vec::with_capacity(vals.len());
+        for (i, (v, ty)) in vals.iter().zip(tys.iter()).enumerate() {
+            if let Value::Agg(fields) = v {
+                if let Some((off, size, sname)) = self.materialize_agg(fields, ty, &bf.name)? {
+                    temps.push((i, off, size, sname));
+                    arena_args.push((i, off, size));
+                    let contents = self.arena.read(off, 0, size)?.to_vec();
+                    encoded.push(crate::bind::encode_arg(v, ty, &contents));
+                    continue;
+                }
+            }
+            let span = self.value_span(v, ty)?;
+            let contents = match span {
+                Some((off, len)) => {
+                    arena_args.push((i, off, len));
+                    self.arena.read(off, 0, len)?.to_vec()
+                }
+                None => Vec::new(),
+            };
+            encoded.push(crate::bind::encode_arg(v, ty, &contents));
+        }
+        let args_key = encoded.join(";");
+        let rets_raw: Vec<BindRet> = if let Some(player) = self.bind_player.as_mut() {
+            let rec = player.take(&bf.name, &args_key)?;
+            for (idx, bytes) in &rec.outs {
+                let Some((_, off, _)) = arena_args.iter().find(|(i, _, _)| i == idx) else {
+                    return Err(Trap::Unsupported(format!(
+                        "recorded bind `{}` writes out-buffer {idx}, which the call does not pass",
+                        bf.name
+                    )));
+                };
+                self.arena.write(*off, 0, bytes)?;
+            }
+            // Replay re-records what it played, so the replayed trace is
+            // comparable record-for-record with the recorded one (D-105).
+            if let Some(trace) = &self.trace {
+                let ret0 = match rec.rets.first() {
+                    Some(BindRet::Int(i)) => *i,
+                    Some(BindRet::UInt(u)) => *u as i64,
+                    _ => 0,
+                };
+                trace.record(
+                    lattice_runtime::TraceRecord::new(0, lattice_runtime::RecordKind::Bind, "")
+                        .with_payload(crate::bind::encode_call(&rec))
+                        .with_ret(ret0),
+                );
+            }
+            rec.rets
+        } else {
+            let mut bind_args: Vec<BindArg> = Vec::with_capacity(vals.len());
+            for (i, (v, ty)) in vals.iter().zip(tys.iter()).enumerate() {
+                let temp = temps
+                    .iter()
+                    .find(|(idx, _, _, _)| *idx == i)
+                    .map(|(_, off, _, _)| *off);
+                bind_args.push(self.bind_arg(v, ty, &bf.name, temp)?);
+            }
+            let Some(host) = self.bind_host.as_mut() else {
+                return Err(Trap::Unsupported(format!(
+                    "bind `{}` ({}) called with no bind host attached",
+                    bf.name, bf.symbol
+                )));
+            };
+            let rets = host
+                .call(bf, &bind_args)
+                .map_err(|e| Trap::Runtime(format!("bind `{}`: {e}", bf.name)))?;
+            if let Some(trace) = &self.trace {
+                let outs: Vec<(usize, Vec<u8>)> = arena_args
+                    .iter()
+                    .map(|(i, off, len)| {
+                        (
+                            *i,
+                            self.arena
+                                .read(*off, 0, *len)
+                                .map(|b| b.to_vec())
+                                .unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                let rec = crate::bind::RecordedBind {
+                    name: bf.name.clone(),
+                    args: args_key.clone(),
+                    rets: rets.clone(),
+                    outs,
+                };
+                let ret0 = match rets.first() {
+                    Some(BindRet::Int(i)) => *i,
+                    Some(BindRet::UInt(u)) => *u as i64,
+                    _ => 0,
+                };
+                trace.record(
+                    lattice_runtime::TraceRecord::new(0, lattice_runtime::RecordKind::Bind, "")
+                        .with_payload(crate::bind::encode_call(&rec))
+                        .with_ret(ret0),
+                );
+            }
+            rets
+        };
+        // Read materialised aggregates back before anything can free or
+        // reuse their temporary blocks, on both the live and replay paths
+        // (on replay the recorded out-bytes have just been applied to them).
+        let updates = self.bind_readback(&temps, vals)?;
+        for (_, off, _, _) in &temps {
+            let _ = self.arena.free(*off);
+        }
+        if bf.rets.is_empty() {
+            return Ok((Vec::new(), updates));
+        }
+        if rets_raw.len() != bf.rets.len() {
+            return Err(Trap::Unsupported(format!(
+                "bind `{}` returned {} value(s) for {} declared result(s)",
+                bf.name,
+                rets_raw.len(),
+                bf.rets.len()
+            )));
+        }
+        let mut values = Vec::with_capacity(bf.rets.len());
+        for (ret, ty) in rets_raw.iter().zip(bf.rets.iter()) {
+            values.push(bind_ret_value(ret, ty, &bf.name)?);
+        }
+        Ok((values, updates))
+    }
+
+    /// The arena span behind a pointer-shaped argument, when it has one:
+    /// `(offset, length)`. Owned strings/bytes have no arena home and report
+    /// `None` (their conversion copies).
+    fn value_span(&self, v: &Value, ty: &LirTy) -> Result<Option<(u32, usize)>, Trap> {
+        match ty {
+            LirTy::Ptr { .. } | LirTy::Arr { .. } | LirTy::Struct { .. } | LirTy::Slice { .. } => {
+                match v {
+                    Value::Ptr(off) => Ok(Some((*off, self.arena.len_at(*off)?))),
+                    Value::Slice { ptr, len, .. } => Ok(Some((*ptr, *len as usize))),
+                    _ => Ok(None),
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Convert one decoded argument to its crossing form by erased type.
+    /// `Bytes` carries a NUL-terminated copy: the VM's `Str`/`Bytes` values
+    /// have no arena address to lend, so the host holds the copy alive for
+    /// the call. A mutable C buffer argument must be arena-backed (a `Ptr`
+    /// or a slice view); a `Bytes` value handed over this way cannot be
+    /// written back, and silently accepting one would lose the writes.
+    /// Materialise an aggregate argument into a fresh arena block and return
+    /// `(offset, size, struct name)`, or `Ok(None)` when `ty` is not a
+    /// struct-shaped pointer/value (D-105). Field images come from the
+    /// program's aggregate table, in declaration order — the same order the
+    /// `Agg` value carries.
+    fn materialize_agg(
+        &mut self,
+        fields: &[Value],
+        ty: &LirTy,
+        name: &str,
+    ) -> Result<Option<(u32, usize, String)>, Trap> {
+        let (sname, size) = match ty {
+            LirTy::Struct { name, size, .. } => (name.clone(), *size as usize),
+            LirTy::Ptr { to, .. } => match &**to {
+                LirTy::Struct { name, size, .. } => (name.clone(), *size as usize),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let Some(agg) = self.program.aggregates.get(&sname) else {
+            return Err(Trap::Unsupported(format!(
+                "bind `{name}`: argument aggregate `{sname}` has no layout in the program"
+            )));
+        };
+        let off = self.arena.alloc(size)?;
+        for (i, value) in fields.iter().enumerate() {
+            let Some((offset, fty)) = agg.fields.get(i).map(|(o, t)| (*o, t)) else {
+                break;
+            };
+            let fsize = fty.size().unwrap_or(1) as usize;
+            let bytes = write_scalar(value, fty, fsize)?;
+            self.arena.write(off, offset as usize, &bytes)?;
+        }
+        Ok(Some((off, size, sname)))
+    }
+
+    /// Read materialised temporaries back into aggregate values, as
+    /// `(argument index, new value)` writebacks for the call site.
+    fn bind_readback(
+        &self,
+        temps: &[(usize, u32, usize, String)],
+        vals: &[Value],
+    ) -> Result<Vec<(usize, Value)>, Trap> {
+        let mut updates = Vec::new();
+        for (idx, off, _size, sname) in temps {
+            let Some(agg) = self.program.aggregates.get(sname) else {
+                continue;
+            };
+            let Value::Agg(old) = &vals[*idx] else {
+                continue;
+            };
+            let mut fields = Vec::with_capacity(old.len());
+            for (i, orig) in old.iter().enumerate() {
+                match agg.fields.get(i).map(|(o, t)| (*o, t)) {
+                    Some((offset, fty)) => {
+                        let fsize = fty.size().unwrap_or(1) as usize;
+                        let bytes = self.arena.read(*off, offset as usize, fsize)?;
+                        fields.push(read_scalar(bytes, fty).unwrap_or_else(|_| orig.clone()));
+                    }
+                    None => fields.push(orig.clone()),
+                }
+            }
+            updates.push((*idx, Value::Agg(fields)));
+        }
+        Ok(updates)
+    }
+
+    fn bind_arg(
+        &self,
+        v: &Value,
+        ty: &LirTy,
+        name: &str,
+        temp: Option<u32>,
+    ) -> Result<crate::bind::BindArg, Trap> {
+        use crate::bind::BindArg;
+        let unsupported = || {
+            Trap::Unsupported(format!(
+                "bind `{name}`: argument {v:?} does not fit erased type {ty:?}"
+            ))
+        };
+        match ty {
+            LirTy::Bool => match v {
+                Value::Bool(b) => Ok(BindArg::Bool(*b)),
+                _ => Err(unsupported()),
+            },
+            LirTy::Float { bits } => match v {
+                Value::Float(b) => Ok(BindArg::Float(if *bits == 32 {
+                    f32::from_bits(*b as u32) as f64
+                } else {
+                    f64::from_bits(*b)
+                })),
+                _ => Err(unsupported()),
+            },
+            LirTy::Int { signed, .. } => match v.as_int() {
+                Some(i) if *signed => Ok(BindArg::Int(i as i64)),
+                Some(i) => Ok(BindArg::UInt(i as u64)),
+                None => Err(unsupported()),
+            },
+            LirTy::Ptr { .. } | LirTy::Arr { .. } | LirTy::Struct { .. } => match v {
+                Value::Ptr(off) => Ok(BindArg::Ptr(self.arena.host_ptr(*off)?)),
+                Value::Slice { ptr, .. } => Ok(BindArg::Ptr(self.arena.host_ptr(*ptr)?)),
+                Value::Agg(_) => match temp {
+                    Some(off) => Ok(BindArg::Ptr(self.arena.host_ptr(off)?)),
+                    None => Err(unsupported()),
+                },
+                Value::Str(s) => {
+                    let mut b = s.as_bytes().to_vec();
+                    b.push(0);
+                    Ok(BindArg::Bytes(b))
+                }
+                _ => Err(unsupported()),
+            },
+            LirTy::Slice { .. } => match v {
+                Value::Slice { ptr, .. } => Ok(BindArg::Ptr(self.arena.host_ptr(*ptr)?)),
+                Value::Str(s) => {
+                    let mut b = s.as_bytes().to_vec();
+                    b.push(0);
+                    Ok(BindArg::Bytes(b))
+                }
+                _ => Err(unsupported()),
+            },
+            _ => match v {
+                Value::Int(i) => Ok(BindArg::Int(*i as i64)),
+                Value::Bool(b) => Ok(BindArg::Bool(*b)),
+                Value::Float(b) => Ok(BindArg::Float(f64::from_bits(*b))),
+                Value::Str(s) => {
+                    let mut b = s.as_bytes().to_vec();
+                    b.push(0);
+                    Ok(BindArg::Bytes(b))
+                }
+                _ => Err(unsupported()),
+            },
+        }
+    }
+
     /// Count instructions, region entries and calls (`LAT_STATS`); `timed` also
     /// puts a clock around every `exec`, which is why it is a separate mode.
     pub fn with_stats(mut self, timed: bool) -> Machine<'p> {
@@ -1319,11 +1741,6 @@ impl<'p> Machine<'p> {
     /// The second executor's counters, when `LAT_JIT_STATS` asked for them.
     pub fn jit_stats(&self) -> Option<&JitStats> {
         self.jit_stats.as_ref()
-    }
-
-    /// Whether machine code is on for this machine (`LAT_JIT`, or `enable_jit`).
-    pub fn jit_on(&self) -> bool {
-        self.jit_on
     }
 
     /// Turn machine code on without an environment variable, and start counting.
@@ -2145,7 +2562,7 @@ impl<'p> Machine<'p> {
                 self.cursor += 1;
                 let plan = match self.plans[site] {
                     CallPlan::Chain => {
-                        let resolved = call_plan(target, &self.by_name);
+                        let resolved = call_plan(target, &self.by_name, &self.bind_index);
                         self.plans[site] = resolved;
                         resolved
                     }
@@ -2280,6 +2697,37 @@ impl<'p> Machine<'p> {
                         }
                         return Ok(Some(derived.value));
                     }
+                    CallPlan::Bind(index) => {
+                        // The crossing (§7.2): conversion, host call (or
+                        // replay) and trace recording live in `call_bind`;
+                        // the result shaping mirrors the user-call arm.
+                        let tys: Vec<LirTy> = args.iter().map(|(_, ty)| ty.clone()).collect();
+                        let (rets, bind_updates) = self.call_bind(index as usize, vals, &tys)?;
+                        // A `&mut` aggregate argument the VM carried by value
+                        // was materialised for the crossing (D-105); its
+                        // post-call image writes back here, as a callee's
+                        // `&mut` updates do.
+                        for (idx, value) in &bind_updates {
+                            if let Some((operand, _)) = args.get(*idx) {
+                                self.set_slot(*operand, value.clone());
+                            }
+                        }
+                        let return_count = rets.len();
+                        let value = match return_count {
+                            0 => Value::Unit,
+                            1 => rets.into_iter().next().unwrap_or(Value::Unit),
+                            _ => Value::Agg(rets),
+                        };
+                        if *aggregate && return_count <= 1 {
+                            Some(match value {
+                                Value::Agg(_) => value,
+                                Value::Unit if return_count == 0 => Value::Agg(Vec::new()),
+                                other => Value::Agg(vec![other]),
+                            })
+                        } else {
+                            Some(value)
+                        }
+                    }
                     CallPlan::User(index) => {
                         // A function with a compiled body runs in machine code, in a
                         // frame of its own (`docs/JIT.md` §6, J5). A refusal — an
@@ -2334,6 +2782,144 @@ impl<'p> Machine<'p> {
                     // `Cap` returned above; a `Chain` that the classification
                     // above could not resolve is a program error.
                     _ => return Err(Trap::NoSuchFunction(target.clone())),
+                }
+            }
+            LirInstr::MakeClosure {
+                target,
+                sig_params,
+                captures,
+                ..
+            } => {
+                // The target is resolved when the value is built, not when it
+                // is called: a `FnPtr` that names no function in this program
+                // is refused here, where the name still travels with the
+                // instruction (D-93).
+                let index = self
+                    .index_of(target)
+                    .ok_or_else(|| Trap::NoSuchFunction(target.clone()))?;
+                let f = self.exec[index];
+                let visible: Vec<LirTy> = f
+                    .params
+                    .iter()
+                    .skip(captures.len())
+                    .map(|(_, t)| t.clone())
+                    .collect();
+                if captures.len() > f.params.len() || visible != *sig_params {
+                    return Err(Trap::Unsupported(format!(
+                        "closure `{target}` signature mismatch: the value carries {} capture(s) \
+                         and visible signature {sig_params:?}, the function declares {} \
+                         parameter(s) ({:?})",
+                        captures.len(),
+                        f.params.len(),
+                        f.params
+                    )));
+                }
+                let mut vals = Vec::with_capacity(captures.len());
+                for (v, _) in captures {
+                    vals.push(self.value(*v)?);
+                }
+                let capture_tys: Vec<LirTy> = captures.iter().map(|(_, t)| t.clone()).collect();
+                let (size, _) = closure_env_layout(&capture_tys).unwrap_or((8, Vec::new()));
+                let env = self.arena.alloc(size as usize)?;
+                self.closures.insert(
+                    env,
+                    ClosureData {
+                        target: index,
+                        captures: vals,
+                    },
+                );
+                Some(Value::Ptr(env))
+            }
+            LirInstr::CallIndirect {
+                callee,
+                sig_params,
+                sig_rets,
+                args,
+                aggregate,
+            } => {
+                let callee_v = self.value(*callee)?;
+                let (target_index, captures, env) = match &callee_v {
+                    Value::Ptr(env) => {
+                        let data = self.closures.get(env).ok_or_else(|| {
+                            Trap::Unsupported(
+                                "indirect call through a pointer that is not a closure \
+                                 environment"
+                                    .into(),
+                            )
+                        })?;
+                        (data.target, data.captures.clone(), Some(*env))
+                    }
+                    Value::Sym(name) => {
+                        // A hand-built program may still carry a named
+                        // function as a symbol; the compiler's own path builds
+                        // an env block instead (D-93).
+                        let index = self
+                            .index_of(name)
+                            .ok_or_else(|| Trap::NoSuchFunction(name.clone()))?;
+                        (index, Vec::new(), None)
+                    }
+                    other => {
+                        return Err(Trap::Unsupported(format!(
+                            "indirect call through {other:?}, which is not a closure value"
+                        )));
+                    }
+                };
+                let f = self.exec[target_index];
+                // The signature is checked before the callee runs — before
+                // any argument is moved, any capture is read, any step of the
+                // body is charged. A mismatch discovered after the call would
+                // be a side effect the caller never agreed to (the Wasm
+                // `call_indirect` discipline; `docs/SPECIALISATION.md` §9).
+                let visible: Vec<LirTy> = f
+                    .params
+                    .iter()
+                    .skip(captures.len())
+                    .map(|(_, t)| t.clone())
+                    .collect();
+                if visible != *sig_params || f.rets != *sig_rets {
+                    return Err(Trap::Unsupported(format!(
+                        "indirect call signature mismatch: `{}` declares visible parameters \
+                         {visible:?} -> {:?}, this call site checked {sig_params:?} -> \
+                         {sig_rets:?}; the callee was not called",
+                        f.name, f.rets
+                    )));
+                }
+                let mut vals = captures.clone();
+                for (a, _) in args {
+                    vals.push(self.value(*a)?);
+                }
+                let out = match self.run_compiled_function(target_index, &vals)? {
+                    Some(out) => out,
+                    None => self.call(target_index, &vals)?,
+                };
+                // A `&mut` capture the body wrote travels back into the
+                // environment, so the next call through this value sees it —
+                // the same write-back a direct call applies to its caller.
+                if let Some(env) = env {
+                    for (index, value) in &out.updates {
+                        if *index < captures.len() {
+                            if let Some(data) = self.closures.get_mut(&env) {
+                                if let Some(slot) = data.captures.get_mut(*index) {
+                                    *slot = value.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                let return_count = out.rets.len();
+                let value = match return_count {
+                    0 => Value::Unit,
+                    1 => out.rets.first().cloned().unwrap_or(Value::Unit),
+                    _ => Value::Agg(out.rets),
+                };
+                if *aggregate && return_count <= 1 {
+                    Some(match value {
+                        Value::Agg(_) => value,
+                        Value::Unit if return_count == 0 => Value::Agg(Vec::new()),
+                        other => Value::Agg(vec![other]),
+                    })
+                } else {
+                    Some(value)
                 }
             }
             LirInstr::Zeroize(v) => {
@@ -4450,11 +5036,10 @@ mod tests {
                 results,
                 term,
             }],
-            is_poll: false,
-            state_slots: Vec::new(),
             calls: Vec::new(),
         };
         LirProgram {
+            binds: Default::default(),
             functions: vec![f],
             exports: Default::default(),
             layouts: Default::default(),
@@ -4512,11 +5097,10 @@ mod tests {
                     term,
                 },
             ],
-            is_poll: false,
-            state_slots: Vec::new(),
             calls: Vec::new(),
         };
         LirProgram {
+            binds: Default::default(),
             functions: vec![f],
             exports: Default::default(),
             layouts: Default::default(),
@@ -4797,6 +5381,7 @@ mod tests {
         for (order, expected) in [(ReduceOrder::Seq, 4.0), (ReduceOrder::Tree, 6.0)] {
             let float = LirTy::Float { bits: 64 };
             let program = LirProgram {
+                binds: Default::default(),
                 functions: vec![LirFn {
                     name: "main".into(),
                     core_hash: Hash::zero(),
@@ -4817,8 +5402,6 @@ mod tests {
                         results: vec![Some(4)],
                         term: LirTerm::Ret(vec![4], Vec::new()),
                     }],
-                    is_poll: false,
-                    state_slots: Vec::new(),
                     calls: Vec::new(),
                 }],
                 exports: Default::default(),
@@ -4920,11 +5503,10 @@ mod tests {
                     term: LirTerm::Ret(vec![3], Vec::new()),
                 },
             ],
-            is_poll: false,
-            state_slots: Vec::new(),
             calls: Vec::new(),
         };
         let prog = LirProgram {
+            binds: Default::default(),
             functions: vec![f],
             exports: Default::default(),
             layouts: Default::default(),
@@ -4998,8 +5580,6 @@ mod tests {
                 results: vec![Some(1), Some(2)],
                 term: LirTerm::Ret(vec![2], Vec::new()),
             }],
-            is_poll: false,
-            state_slots: Vec::new(),
             calls: Vec::new(),
         };
         let mut main = fn_with(
@@ -5212,11 +5792,10 @@ mod tests {
                     args: vec![],
                 },
             }],
-            is_poll: false,
-            state_slots: Vec::new(),
             calls: Vec::new(),
         };
         let prog = LirProgram {
+            binds: Default::default(),
             functions: vec![f],
             exports: Default::default(),
             layouts: Default::default(),

@@ -31,7 +31,6 @@ pub enum ErrorCode {
     Capability,
     LockOrder,
     Concurrency,
-    Cleanup,
     // E4xxx
     Contract,
     Proof,
@@ -103,7 +102,6 @@ impl ErrorCode {
         ErrorCode::Capability,
         ErrorCode::LockOrder,
         ErrorCode::Concurrency,
-        ErrorCode::Cleanup,
         ErrorCode::Contract,
         ErrorCode::Proof,
         ErrorCode::Assert,
@@ -167,7 +165,6 @@ impl ErrorCode {
             Capability => "E3005",
             LockOrder => "E3006",
             Concurrency => "E3007",
-            Cleanup => "E3009",
             Contract => "E4001",
             Proof => "E4002",
             Assert => "E4003",
@@ -232,7 +229,6 @@ impl ErrorCode {
             Capability => "CAPABILITY",
             LockOrder => "LOCK_ORDER",
             Concurrency => "CONCURRENCY",
-            Cleanup => "CLEANUP",
             Contract => "CONTRACT",
             Proof => "PROOF",
             Assert => "ASSERT",
@@ -289,8 +285,7 @@ impl ErrorCode {
             Lex | Parse | Macro | Name | Cfg | Package => 1,
             FfiBoundary | HeaderMismatch | Shim => 2,
             Type | NotCopy | NotPodCabi | Exhaustive | NotSend | NotSync | MutBorrow | Derive => 3,
-            DoubleConsume | Borrow | Leak | SecretLeak | Capability | LockOrder | Concurrency
-            | Cleanup => 4,
+            DoubleConsume | Borrow | Leak | SecretLeak | Capability | LockOrder | Concurrency => 4,
             Contract | Proof | Assert | Bounds | Termination | Separation | Cost
             | CostUnderivable | RawEscape => 5,
             ChorLocality | ChorKoc | ChorShape | DiffTarget => 6,
@@ -459,7 +454,7 @@ fn json_str(s: &str) -> String {
     out
 }
 
-pub fn opt_json_str(s: Option<&str>) -> String {
+fn opt_json_str(s: Option<&str>) -> String {
     match s {
         Some(s) => json_str(s),
         None => "null".to_string(),

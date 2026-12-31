@@ -1,67 +1,41 @@
-//! Replay determinism (SPEC §12.6, THEOREM): deterministic executor + replayable
-//! externals + virtual clock ⇒ the replayed trace is identical to the recorded one.
+//! Replay determinism (SPEC §12.6, THEOREM): deterministic execution +
+//! replayable externals + virtual clock ⇒ the replayed trace is identical
+//! to the recorded one.
 
-use lattice_exec::clock::VirtualClock;
-use lattice_exec::rng::SplitMix64;
-use lattice_exec::single::{Job, Poll, Single};
-use lattice_exec::task::ExecutorMode;
-use lattice_exec::timer::TimerWheel;
 use lattice_runtime::record::{RecordKind, TraceRecord};
 use lattice_runtime::recorder::Recorder;
 use lattice_runtime::replay::{Replay, TraceError};
 use lattice_runtime::verify::{check_replay, ReplayVerdict};
 
-/// A job that draws from the seeded PRNG, reads the virtual clock, and waits on a
-/// timer — the three externals deterministic mode makes replayable.
-struct Drawer {
-    seed: u64,
-    draws: u32,
+/// SplitMix64: the seeded stream deterministic mode draws from. Test-local
+/// (the executor crate that used to own the PRNG is gone with the async
+/// model, §4.6.3; the recorder only needs a reproducible sequence).
+fn splitmix64(state: u64) -> u64 {
+    let mut z = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
-impl Job for Drawer {
-    fn poll(&mut self) -> Poll {
-        let mut rng = SplitMix64::new(self.seed + self.draws as u64);
-        let draw = rng.next_u64();
-        self.draws += 1;
-        if self.draws < 3 {
-            Poll::Pending
-        } else {
-            Poll::Ready((draw & 0xff) as i64)
-        }
-    }
-    fn name(&self) -> &str {
-        "drawer"
-    }
-}
-
-/// One deterministic run: the executor drives the job, the recorder writes the
-/// trace, and the clock only moves when the executor says so.
+/// One deterministic run: a spawn, three seeded draws, one timer firing at
+/// its deadline on the virtual clock, and completion — recorded in order.
 fn deterministic_run(seed: u64) -> Replay {
     let recorder = Recorder::new(seed);
-    let mut ex = Single::new(ExecutorMode::Deterministic);
-    let mut clock = VirtualClock::new();
-    let mut wheel = TimerWheel::new();
-
-    ex.spawn("drawer", Box::new(Drawer { seed, draws: 0 }));
     recorder.event(RecordKind::Schedule, "spawn");
-    ex.run().expect("run");
-    recorder.event(RecordKind::Resume, "done");
 
     // The seeded PRNG stream is part of the trace.
-    let mut rng = SplitMix64::new(seed);
+    let mut state = seed;
     for _ in 0..3 {
-        let d = rng.next_u64();
+        state = splitmix64(state);
+        let d = state;
         recorder.record(
             TraceRecord::new(0, RecordKind::Random, format!("{d:016x}"))
                 .with_ret((d & 0xff) as i64),
         );
     }
-    // Timers fire in deadline order on the virtual clock.
-    clock.advance_by(50);
-    wheel.insert(clock.now_ns());
-    for id in wheel.due(clock.now_ns()) {
-        recorder.event(RecordKind::Timer, format!("{:?}", id));
-    }
+    // The timer fires at its deadline (50 ns on the virtual clock).
+    recorder.event(RecordKind::Timer, "50");
+    recorder.event(RecordKind::Resume, "done");
     Replay::parse(&recorder.encode()).expect("a v3 trace parses")
 }
 
@@ -77,7 +51,7 @@ fn the_same_seed_and_the_same_inputs_replay_identically() {
         }
     );
     assert!(verdict.is_deterministic());
-    assert_eq!(first.len(), 6, "spawn, resume, three draws, one timer");
+    assert_eq!(first.len(), 6, "spawn, three draws, one timer, done");
 }
 
 #[test]
@@ -139,19 +113,22 @@ fn good_to_bytes(r: &Replay) -> Vec<u8> {
 
 #[test]
 fn a_parallel_run_still_records_one_total_order() {
-    // `Multi` has no determinism claim, but the recorder is global: even from four
-    // workers the trace has no gaps and no repeats.
+    // Parallel recording has no determinism claim, but the recorder is
+    // global: even from four workers the trace has no gaps and no repeats.
     let recorder = std::sync::Arc::new(Recorder::new(0));
-    let mut ex = lattice_exec::Multi::new(4);
-    for w in 0..16u64 {
-        let rec = std::sync::Arc::clone(&recorder);
-        ex.submit(move || {
-            rec.record(
-                TraceRecord::new(0, RecordKind::Schedule, format!("{w:02x}")).with_worker(1),
-            );
-        });
-    }
-    ex.join().expect("join");
+    std::thread::scope(|scope| {
+        for w in 0..4u64 {
+            let rec = std::sync::Arc::clone(&recorder);
+            scope.spawn(move || {
+                for i in 0..4u64 {
+                    rec.record(
+                        TraceRecord::new(0, RecordKind::Schedule, format!("{:02x}", w * 4 + i))
+                            .with_worker((1 + w) as u32),
+                    );
+                }
+            });
+        }
+    });
     let replay = Replay::parse(&recorder.encode()).expect("parse");
     assert_eq!(replay.len(), 16);
     for (i, r) in replay.records.iter().enumerate() {

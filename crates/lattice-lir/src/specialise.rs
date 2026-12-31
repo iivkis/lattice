@@ -205,9 +205,6 @@ pub fn inline_single_instruction_regions(f: &mut crate::lir::LirFn) {
     use crate::lir::LirTerm;
     use std::collections::{BTreeMap, BTreeSet};
 
-    if f.is_poll {
-        return;
-    }
     let mut next = next_value(f);
     loop {
         // Recomputed every round: a round can turn a predecessor into a
@@ -439,8 +436,6 @@ mod tests {
             rets: vec![ty()],
             entry,
             regions,
-            is_poll: false,
-            state_slots: Vec::new(),
             calls: Vec::new(),
         };
         f.compute_hash();

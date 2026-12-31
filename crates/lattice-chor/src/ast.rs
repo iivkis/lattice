@@ -22,7 +22,8 @@ impl Located {
             moved: false,
         }
     }
-    pub fn copy_at(node: impl Into<Node>) -> Located {
+    #[cfg(test)]
+    fn copy_at(node: impl Into<Node>) -> Located {
         Located::new(node, false)
     }
 }
@@ -93,7 +94,8 @@ pub struct ChorFn {
 
 impl ChorFn {
     /// The nodes that own at least one return component.
-    pub fn returning_nodes(&self) -> Vec<Node> {
+    #[cfg(test)]
+    fn returning_nodes(&self) -> Vec<Node> {
         let mut out: Vec<Node> = Vec::new();
         for (n, _) in &self.rets {
             if !out.contains(n) {

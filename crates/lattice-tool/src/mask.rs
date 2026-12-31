@@ -28,7 +28,6 @@ pub enum OpcodeFamily {
     Control,
     Fold,
     Par,
-    Future,
     Chor,
     Ffi,
     Ghost,
@@ -36,7 +35,7 @@ pub enum OpcodeFamily {
 
 impl OpcodeFamily {
     /// Every family, in bit order.
-    pub const ALL: [OpcodeFamily; 23] = [
+    pub const ALL: [OpcodeFamily; 22] = [
         OpcodeFamily::Arith,
         OpcodeFamily::Div,
         OpcodeFamily::Mod,
@@ -56,7 +55,6 @@ impl OpcodeFamily {
         OpcodeFamily::Control,
         OpcodeFamily::Fold,
         OpcodeFamily::Par,
-        OpcodeFamily::Future,
         OpcodeFamily::Chor,
         OpcodeFamily::Ffi,
         OpcodeFamily::Ghost,
@@ -87,7 +85,6 @@ impl OpcodeFamily {
             OpcodeFamily::Control => "control",
             OpcodeFamily::Fold => "fold",
             OpcodeFamily::Par => "par",
-            OpcodeFamily::Future => "future",
             OpcodeFamily::Chor => "chor",
             OpcodeFamily::Ffi => "ffi",
             OpcodeFamily::Ghost => "ghost",
@@ -118,9 +115,7 @@ impl OpcodeFamily {
             | "float" => OpcodeFamily::Float,
             "cast" => OpcodeFamily::Cast,
             "alloc" | "try_alloc" | "alloc_fill" | "free" => OpcodeFamily::Alloc,
-            "len" | "read" | "write" | "copy" | "slice_view" | "copy_slice" | "arr_len_set" => {
-                OpcodeFamily::Mem
-            }
+            "len" | "read" | "write" | "copy" | "slice_view" | "copy_slice" => OpcodeFamily::Mem,
             // `reduce` is the whole tensor group after D-10: `matmul`, `scan`,
             // `tensor_shape`, `reshape`, `slice_tensor` and the `vec_*` forms were
             // declarations with no erasure and no executor, and are gone.
@@ -131,14 +126,13 @@ impl OpcodeFamily {
             | "cell_try_acquire" | "cell_release" | "cell_into_inner" | "box_new"
             | "box_into_inner" | "chan_send" | "chan_recv" | "mutex_lock" | "mutex_unlock"
             | "concurrency" => OpcodeFamily::Concurrency,
-            "construct" | "field" | "field_set" | "project" | "inject" | "tuple" | "pack"
-            | "unpack" | "algebraic" => OpcodeFamily::Algebraic,
+            "construct" | "field" | "field_set" | "project" | "tuple" | "pack" | "unpack"
+            | "algebraic" => OpcodeFamily::Algebraic,
             "call" | "if" | "match" | "loop" | "ret" | "unreachable" | "grad" => {
                 OpcodeFamily::Control
             }
             "fold" | "fold_next" | "fold_done" => OpcodeFamily::Fold,
             "par_join" | "par" => OpcodeFamily::Par,
-            "future_new" | "poll" | "spawn" | "join" | "cancel" | "future" => OpcodeFamily::Future,
             "send" | "send_tag" | "chor" => OpcodeFamily::Chor,
             "ffi_call" | "cap_check" | "ffi" => OpcodeFamily::Ffi,
             "assert" | "ghost" => OpcodeFamily::Ghost,

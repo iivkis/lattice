@@ -50,7 +50,12 @@ pub enum LirTy {
         size: u32,
         align: u32,
     },
-    /// A first-class function value (closure or fn pointer).
+    /// A first-class function value (closure or fn pointer): one address, the
+    /// closure environment block. `sig` identifies the erased return shape of
+    /// the visible signature (`FnPtr[ret]` is what the surface type carries);
+    /// the parameter/return types a call must be checked against travel on
+    /// [`LirInstr::CallIndirect`] itself, because a `FnPtr` parameter's
+    /// captures are known only to the value, never to the call site (D-93).
     Fn {
         sig: u32,
     },
@@ -338,6 +343,36 @@ pub enum LirInstr {
         /// the backends use this to preserve tuple-field projection.
         aggregate: bool,
     },
+    /// Build a `FnPtr` value for the closure function `target` (D-93): one
+    /// environment block holding the code pointer (`trampoline`, word 0) and
+    /// the captured values (see [`closure_env_layout`]). Both executors build
+    /// the same block from the same instruction; the VM additionally keeps the
+    /// captures in a side table keyed by the block address, because a capture
+    /// of aggregate type has no byte encoding there. `captures` are in the
+    /// capture order the closure function's parameters declare them, and
+    /// `sig_params`/`sig_rets` are the visible (stored) signature erasure
+    /// checked against that function.
+    MakeClosure {
+        target: String,
+        trampoline: String,
+        sig_params: Vec<LirTy>,
+        sig_rets: Vec<LirTy>,
+        captures: Vec<(LirValue, LirTy)>,
+    },
+    /// Call through a `FnPtr` value (D-93). The callee is resolved from the
+    /// environment block at run time — never from a name at this site — and
+    /// `sig_params`/`sig_rets` are the visible signature this call site
+    /// checked its arguments against, so both executors can refuse a mismatch
+    /// *before* the callee runs (the result-type-before-side-effects rule the
+    /// Wasm `call_indirect` discipline states; `docs/SPECIALISATION.md` §9).
+    CallIndirect {
+        callee: LirValue,
+        sig_params: Vec<LirTy>,
+        sig_rets: Vec<LirTy>,
+        args: Vec<(LirValue, LirTy)>,
+        /// Mirrors [`LirInstr::Call::aggregate`].
+        aggregate: bool,
+    },
     /// `ExplicitZeroize`: overwrite a `Secret` temporary before it dies.
     Zeroize(LirValue),
     /// An ordered scalar reduction. Unlike `Runtime`, this is a real LIR
@@ -400,7 +435,8 @@ impl LirInstr {
             LirInstr::Construct { .. } | LirInstr::Field { .. } | LirInstr::FieldStore { .. } => {
                 "aggregate"
             }
-            LirInstr::Call { .. } => "call",
+            LirInstr::Call { .. } | LirInstr::CallIndirect { .. } => "call",
+            LirInstr::MakeClosure { .. } => "closure",
             LirInstr::Zeroize(_) => "zeroize",
             LirInstr::Reduce { .. } => "reduce",
             LirInstr::Runtime { .. } => "runtime",
@@ -492,8 +528,73 @@ impl LirInstr {
             | LirInstr::Runtime { args, .. }
             | LirInstr::ValuedParJoin { args, .. } => out.extend(args.iter().copied()),
             LirInstr::Call { args, .. } => out.extend(args.iter().map(|(value, _)| *value)),
+            LirInstr::MakeClosure { captures, .. } => {
+                out.extend(captures.iter().map(|(value, _)| *value))
+            }
+            LirInstr::CallIndirect { callee, args, .. } => {
+                out.push(*callee);
+                out.extend(args.iter().map(|(value, _)| *value));
+            }
         }
     }
+}
+
+/// The environment block of a closure value (D-93): word 0 is the code
+/// pointer (the trampoline, in native code; the VM keeps the same layout for
+/// the block it allocates and records the target beside it), then each
+/// capture at its own alignment, like a `repr(C)` aggregate's fields. Returns
+/// `(block size, per-capture byte offsets)`, or `None` when a capture type has
+/// no stored layout — such a capture was erased, and erasure does not put it
+/// in the block at all.
+pub fn closure_env_layout(capture_tys: &[LirTy]) -> Option<(u32, Vec<u32>)> {
+    let mut offsets = Vec::with_capacity(capture_tys.len());
+    let mut offset = 8u32;
+    for ty in capture_tys {
+        let align = ty.align()?;
+        let size = ty.size()?;
+        offset = offset.div_ceil(align) * align;
+        offsets.push(offset);
+        offset += size;
+    }
+    let size = (offset.div_ceil(8) * 8).max(8);
+    Some((size, offsets))
+}
+
+/// The signature tag a `Fn` type carries: a pure function of the erased
+/// return list (the one part of the visible signature the surface type
+/// `FnPtr[ret]` actually names), so a declared `FnPtr[u64]` parameter and a
+/// closure value built for `-> u64` carry the same tag.
+pub fn fn_sig_id(rets: &[LirTy]) -> u32 {
+    let text = rets
+        .iter()
+        .map(|t| t.c_name())
+        .collect::<Vec<_>>()
+        .join(",");
+    let hex = lattice_ast::hash::hash_str(&text).hex;
+    u32::from_str_radix(&hex[..8.min(hex.len())], 16).unwrap_or(0)
+}
+
+/// The trampoline erasure builds for one closure target and visible signature
+/// (D-93): a function with the uniform `(env, visible…)` ABI every `FnPtr`
+/// call goes through, whatever the closure captured. One name per
+/// (target, signature), so every `MakeClosure` of the same closure shares it.
+pub fn closure_trampoline_name(target: &str, sig_params: &[LirTy], sig_rets: &[LirTy]) -> String {
+    let text = format!(
+        "{}({})->({})",
+        target,
+        sig_params
+            .iter()
+            .map(|t| t.c_name())
+            .collect::<Vec<_>>()
+            .join(","),
+        sig_rets
+            .iter()
+            .map(|t| t.c_name())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let hex = lattice_ast::hash::hash_str(&text).hex;
+    format!("{target}$fnptr{}", &hex[..8.min(hex.len())])
 }
 
 /// LIR terminators: `Suspend` survives only inside a `poll` function's state.
@@ -546,10 +647,6 @@ pub struct LirFn {
     pub rets: Vec<LirTy>,
     pub entry: RegionId,
     pub regions: Vec<LirRegion>,
-    /// True when this function is a generated `poll` for an async fn.
-    pub is_poll: bool,
-    /// Byte offsets of the live-across-await locals in the future state struct.
-    pub state_slots: Vec<(String, u32, LirTy)>,
     /// Symbols this function calls, for the export/link table.
     pub calls: Vec<String>,
 }
@@ -611,9 +708,33 @@ pub struct Agg {
     pub fields: Vec<(u32, LirTy)>,
 }
 
+/// One `extern "C"` bind function (SPEC §7.2, DEVIATIONS D-105): the metadata
+/// a call site needs to cross the C boundary — the symbol to call, the library
+/// that provides it, and the erased parameter/result types. The table lives on
+/// the program because neither the VM nor the LLVM backend can see the source
+/// `#[bind]` blocks; without it a bind call is an undefined symbol (D-105).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BindFn {
+    /// The Lattice-side name a call site targets.
+    pub name: String,
+    /// The C symbol (`labs`, `read`, …).
+    pub symbol: String,
+    /// The library named by `lib = …` (`"c"` links libc).
+    pub lib: String,
+    /// Erased runtime parameters, in declaration order (`#[bind]`-only
+    /// attribute parameters excluded).
+    pub params: Vec<LirTy>,
+    /// Erased runtime results.
+    pub rets: Vec<LirTy>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LirProgram {
     pub functions: Vec<LirFn>,
+    /// Bind functions keyed by their Lattice-side name. A call whose target is
+    /// a key here crosses the C boundary instead of entering a `functions`
+    /// body; the VM executor and the LLVM backend both read this table.
+    pub binds: std::collections::BTreeMap<String, BindFn>,
     pub exports: crate::exports::ExportTable,
     /// Aggregate layouts, keyed by the name a `LirTy::Struct` carries.
     /// A `LirTy::Struct` names its size and alignment but not its fields, so

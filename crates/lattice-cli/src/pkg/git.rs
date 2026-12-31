@@ -14,7 +14,7 @@ pub enum GitErr {
 }
 
 /// Remove `user:password@` from any URL in `s` before it is shown or stored.
-pub fn redact(s: &str) -> String {
+fn redact(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some(i) = rest.find("://") {

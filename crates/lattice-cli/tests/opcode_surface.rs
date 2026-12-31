@@ -21,9 +21,10 @@ const ERASE: &str = include_str!("../../lattice-lir/src/erase.rs");
 
 /// Variants the spec names as lowering-internal forms that no lowering produces
 /// yet. Each entry is a named gap in D-10, not a licence: the list may only
-/// shrink. `arr_len_set` is `docs/LATTICE_v3.0.6_SPEC.md:727` (`DynArr` repack);
-/// `inject` is `:731`, the sum-injection dual of `project`, which *is* erased.
-const DECLARED_BUT_UNERASED: &[&str] = &["ArrLenSet", "Inject"];
+/// shrink. It is empty since 2026-12-31: the last two (`ArrLenSet`, `Inject`)
+/// were removed from `Op` and from §5 rather than kept as unconstructible
+/// declarations.
+const DECLARED_BUT_UNERASED: &[&str] = &[];
 
 /// Variant names declared in `pub enum Op { … }`, in declaration order.
 fn op_variants(core: &str) -> Vec<&str> {

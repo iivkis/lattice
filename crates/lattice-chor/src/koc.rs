@@ -17,7 +17,7 @@ fn koc_error(msg: impl Into<String>) -> Diagnostic {
 }
 
 /// The nodes a statement list touches.
-pub fn touched_nodes(body: &[ChorStmt]) -> BTreeSet<Node> {
+fn touched_nodes(body: &[ChorStmt]) -> BTreeSet<Node> {
     let mut out = BTreeSet::new();
     fn walk(body: &[ChorStmt], out: &mut BTreeSet<Node>) {
         for s in body {
@@ -53,7 +53,7 @@ impl Tags {
 }
 
 /// Where a scrutinee is evaluated.
-pub fn scrutinee_node(e: &ChorExpr, env: &Env) -> Option<Node> {
+fn scrutinee_node(e: &ChorExpr, env: &Env) -> Option<Node> {
     match e {
         ChorExpr::Call { node, .. } => Some(node.clone()),
         ChorExpr::Var(v) => env.get(v).map(|l| l.node.clone()),
@@ -77,7 +77,7 @@ pub fn check(f: &ChorFn) -> Vec<Diagnostic> {
 
 /// Walk a body, tracking the tags announced on the way and the location of every
 /// value the arms could branch on.
-pub fn check_body(body: &[ChorStmt], env: &Env, tags: &mut Tags, errors: &mut Vec<Diagnostic>) {
+fn check_body(body: &[ChorStmt], env: &Env, tags: &mut Tags, errors: &mut Vec<Diagnostic>) {
     let mut env = env.clone();
     for s in body {
         match s {

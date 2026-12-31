@@ -30,12 +30,6 @@ impl TargetFacts {
             features: BTreeMap::new(),
         }
     }
-    pub fn with_features(mut self, feats: &[&str]) -> TargetFacts {
-        for f in feats {
-            self.features.insert((*f).to_string(), true);
-        }
-        self
-    }
     pub fn set_feature(&mut self, f: &str, on: bool) {
         self.features.insert(f.to_string(), on);
     }
@@ -92,6 +86,13 @@ impl TargetFacts {
             other => self.features.get(other).copied(),
         }
     }
+    #[cfg(test)]
+    fn with_features(mut self, feats: &[&str]) -> TargetFacts {
+        for f in feats {
+            self.features.insert((*f).to_string(), true);
+        }
+        self
+    }
 }
 
 /// Evaluate a cfg expression. `Err` carries `E1005` with the unknown fact name.
@@ -99,7 +100,7 @@ pub fn eval(expr: &CfgExpr, facts: &TargetFacts) -> Result<bool, Diagnostic> {
     eval_at(expr, facts)
 }
 
-pub fn eval_at(expr: &CfgExpr, facts: &TargetFacts) -> Result<bool, Diagnostic> {
+fn eval_at(expr: &CfgExpr, facts: &TargetFacts) -> Result<bool, Diagnostic> {
     match expr {
         CfgExpr::Atom { fact, value } => {
             facts.lookup(&fact.name, value.as_deref()).ok_or_else(|| {
@@ -139,7 +140,7 @@ pub fn eval_at(expr: &CfgExpr, facts: &TargetFacts) -> Result<bool, Diagnostic> 
 /// The parser keeps attributes in their general `#[name(args)]` form, so
 /// `cfg` is recognised here and its argument list is interpreted as the
 /// `&&`-separated conjunction that the grammar's `#[cfg(a, b)]` sugar denotes.
-pub fn attr_cfg(attr: &lattice_ast::surface::Attr) -> Option<Result<CfgExpr, Diagnostic>> {
+fn attr_cfg(attr: &lattice_ast::surface::Attr) -> Option<Result<CfgExpr, Diagnostic>> {
     use lattice_ast::surface::{Attr, AttrArg, AttrValue};
     match attr {
         Attr::Cfg(e) => Some(Ok(e.clone())),

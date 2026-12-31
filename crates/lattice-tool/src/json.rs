@@ -23,13 +23,6 @@ impl Json {
         out
     }
 
-    /// Render with two-space indentation, which is the form humans read.
-    pub fn pretty(&self) -> String {
-        let mut out = String::new();
-        self.write(&mut out, Some(2), 0);
-        out
-    }
-
     fn write(&self, out: &mut String, indent: Option<usize>, depth: usize) {
         match self {
             Json::Null => out.push_str("null"),
@@ -392,12 +385,6 @@ mod tests {
     fn strings_are_escaped() {
         assert_eq!(json_string("a\"b\\c\n"), r#""a\"b\\c\n""#);
         assert_eq!(json_string("\u{1}"), r#""\u0001""#);
-    }
-
-    #[test]
-    fn pretty_printing_is_stable() {
-        let j = json_object(vec![("x", json_array(vec![Json::Bool(true), Json::Null]))]);
-        assert_eq!(j.pretty(), "{\n  \"x\": [\n    true,\n    null\n  ]\n}");
     }
 
     #[test]

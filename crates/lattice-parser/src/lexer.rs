@@ -693,11 +693,11 @@ impl<'a> Lexer<'a> {
     }
 }
 
-pub fn is_ident_start(c: char) -> bool {
+fn is_ident_start(c: char) -> bool {
     c == '_' || c.is_alphabetic()
 }
 
-pub fn is_ident_continue(c: char) -> bool {
+fn is_ident_continue(c: char) -> bool {
     c == '_' || c.is_alphanumeric()
 }
 

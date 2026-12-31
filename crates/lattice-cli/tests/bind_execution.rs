@@ -1,0 +1,485 @@
+//! D-105: a bind call must *execute* — in the VM through the dlopen host,
+//! in the native artifact through a declared symbol and `-l<lib>` — and the
+//! crossing must be visible in the `.latr` trace and repeatable by `replay`
+//! from its recorded payload, with no host library involved.
+//!
+//! Both scenarios run only when this machine has a working C frontend (the
+//! §7.2 header preflight needs one); without one they skip, the same way
+//! `bind_preflight` does.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+const BIN: &str = env!("CARGO_BIN_EXE_lat");
+
+fn frontend() -> Option<String> {
+    static FOUND: OnceLock<Option<String>> = OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            let dir = scratch("frontend-probe");
+            let probe = dir.join("probe.c");
+            std::fs::write(&probe, "int main(void) { return 0; }\n").unwrap();
+            let mut found = None;
+            for name in ["cc", "gcc", "clang"] {
+                let works = Command::new(name)
+                    .arg("-fsyntax-only")
+                    .arg(&probe)
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if works {
+                    found = Some(name.to_string());
+                    break;
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            found
+        })
+        .clone()
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("lat-bindx-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    dir
+}
+
+fn package(dir: &Path, source: &str) {
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"sysffi\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n\n[arch]\nrole = \"driver\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/main.lat"), source).unwrap();
+}
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn lat(_dir: &Path, args: &[&str], clang: &str) -> Out {
+    let mut cmd = Command::new(BIN);
+    for a in args {
+        cmd.arg(a);
+    }
+    cmd.env("LAT_CLANG", clang);
+    let out = cmd.output().expect("run lat");
+    Out {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+    }
+}
+
+const LABS: &str = "\
+#[bind(lib = \"c\", header = \"stdlib.h\", cap = \"ffi\")]
+extern \"C\" {
+    fn labs(x: i64) -> i64;
+}
+pub fn main(cap: &Cap[ffi]) -> i64 eff(ffi) cost(time <= 32, work <= 32, mem = 0) {
+    labs(-5i64) + 1i64
+}
+";
+
+const CLOCK: &str = "\
+#[repr(\"C\")]
+pub struct Timespec { tv_sec: i64, tv_nsec: i64 }
+
+#[bind(lib = \"c\", header = \"time.h\", cap = \"clock\")]
+extern \"C\" {
+    fn clock_gettime(clk: i32, tp: &mut Timespec) -> i32;
+}
+
+pub fn main(cap: &Cap[clock]) -> i64 eff(clock) cost(time <= 64, work <= 64, mem <= 64) {
+    let mut ts = Timespec { tv_sec: 0i64, tv_nsec: 0i64 };
+    let rc = clock_gettime(0i32, &mut ts);
+    if rc == 0i32 && ts.tv_sec >= 0i64 && ts.tv_nsec >= 0i64 { 42i64 } else { -1i64 }
+}
+";
+
+#[test]
+fn labs_executes_in_the_vm_records_and_replays() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("labs");
+    package(&dir, LABS);
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "6");
+
+    // The crossing is in the trace, with its payload (D-105).
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert!(
+        trace.contains("bind") && trace.contains("b1|labs|i-5|i5|"),
+        "trace:\n{trace}"
+    );
+
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(
+        replay.stdout.contains("identical"),
+        "replay stdout: {}",
+        replay.stdout
+    );
+
+    // The native leg declares the symbol and links it.
+    let exe = dir.join("labs_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(6), "native exit code");
+}
+
+#[test]
+fn clock_gettime_writes_its_out_struct_and_replays() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("clock");
+    package(&dir, CLOCK);
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+
+    let exe = dir.join("clock_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}
+
+/// Binds in submodules are called by qualified name and their `&mut` struct
+/// arguments may arrive as by-value aggregates (through a wrapper): both
+/// shapes must cross, record and replay (D-105 follow-up).
+const SUBMODULES: &str = "\
+#[repr(\"C\")]
+pub struct Timespec { tv_sec: i64, tv_nsec: i64 }
+
+pub mod ffi {
+    #[bind(lib = \"c\", header = \"stdlib.h\", cap = \"ffi\")]
+    extern \"C\" {
+        fn labs(x: i64) -> i64;
+    }
+    pub fn abs(x: i64, cap: &Cap[ffi]) -> i64 eff(ffi) cost(time <= 8, work <= 8, mem = 0) {
+        labs(x)
+    }
+}
+
+pub mod clock {
+    use super::Timespec;
+    #[bind(lib = \"c\", header = \"time.h\", cap = \"clock\")]
+    extern \"C\" {
+        fn clock_gettime(clk: i32, tp: &mut Timespec) -> i32;
+    }
+    pub fn now_sec(tp: &mut Timespec, cap: &Cap[clock]) -> i64 eff(clock) cost(time <= 16, work <= 16, mem <= 16) {
+        let rc = clock_gettime(0i32, tp);
+        if rc == 0i32 { tp.tv_sec } else { -1i64 }
+    }
+}
+
+pub fn main(ffi_cap: &Cap[ffi], clock_cap: &Cap[clock]) -> i64
+  eff(ffi, clock) cost(time <= 64, work <= 64, mem <= 64)
+{
+    let mut ts = Timespec { tv_sec: 0i64, tv_nsec: 0i64 };
+    let sec = clock::now_sec(&mut ts, clock_cap);
+    let a = ffi::abs(-5i64, ffi_cap);
+    if sec >= 0i64 { a * 10i64 + 2i64 } else { -1i64 }
+}
+";
+
+#[test]
+fn submodule_binds_execute_record_and_replay() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("submods");
+    package(&dir, SUBMODULES);
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run: {}{}", run.stdout, run.stderr);
+    assert_eq!(run.stdout.trim(), "52");
+
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay: {}{}", replay.stdout, replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+}
+
+#[test]
+fn a_missing_bind_library_is_refused_before_the_run() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("nolib");
+    package(
+        &dir,
+        "#[bind(lib = \"lat_no_such_library_xyz\", header = \"stdlib.h\", cap = \"ffi\")]\n\
+         extern \"C\" {\n    fn labs(x: i64) -> i64;\n}\n\
+         pub fn main(cap: &Cap[ffi]) -> i64 eff(ffi) cost(time <= 32, work <= 32, mem = 0) {\n    labs(-5i64) + 1i64\n}\n",
+    );
+    let run = lat(
+        &dir,
+        &["run", dir.join("lat.toml").to_str().unwrap()],
+        &clang,
+    );
+    assert_ne!(run.code, 0, "run must refuse a missing library");
+    let everything = format!("{}{}", run.stdout, run.stderr);
+    assert!(
+        everything.contains("cannot open library"),
+        "diagnostic:\n{everything}"
+    );
+}
+
+/// D-119 step 0 (second half): the sys side of a kind lives in `std::sys`,
+/// and an ordinary app package reaches it through the stdlib link without
+/// declaring a bind of its own — no driver role, no `extern` block. The
+/// bodies the program names are spliced in, together with the anonymous
+/// bind block they call into, and the crossing executes and records like
+/// any user bind (D-105).
+#[test]
+fn sys_clock_executes_through_the_stdlib_link() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("sys-clock");
+    // No [arch] role: this is an app, and an app may not declare binds —
+    // it may call the sealed sys handler that does.
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"sysclock\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.lat"),
+        "pub fn main(cap: &Cap[clock]) -> i64 eff(clock) cost(time <= 64, work <= 64, mem <= 64) {\n    \
+         let ns = std::sys::clock::now_nanos(cap);\n    \
+         let sec = std::sys::clock::now_sec(cap);\n    \
+         if ns > 0u64 && sec >= 0i64 { 42i64 } else { -1i64 }\n}\n",
+    )
+    .unwrap();
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+
+    // Both facade calls crossed into the same `clock_gettime` bind, and the
+    // block was linked once (two spliced bodies, one declaration).
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(
+        trace.matches("b1|clock_gettime|").count(),
+        2,
+        "trace:\n{trace}"
+    );
+
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+
+    let exe = dir.join("sysclock_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}
+
+/// D-119 step 0 continued: the `std::time` facade over `std::sys::clock`
+/// executes on both legs — `Duration` arithmetic (pure, but its
+/// `Option[Duration]` returns cross function boundaries), `Instant` over
+/// the monotonic bind, `SystemTime` over the wall-clock bind. The native
+/// leg is the one that bit: an aggregate stored into an enum payload was
+/// stack storage in the constructing frame and dangled after `ret`
+/// (`-O2` folded the payload load to poison; see `escaping_values` in
+/// `lattice-llvm`).
+#[test]
+fn time_facade_executes_over_sys() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("time-facade");
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"timefacade\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.lat"),
+        "use std::time::{Duration, Instant, SystemTime};\n\n\
+         pub fn main(cap: &Cap[clock]) -> i64 eff(clock) cost(time <= 512, work <= 512, mem <= 64) {\n    \
+         let a = Duration::from_millis(1500u64);\n    \
+         let b = Duration::from_secs_nanos(0u64, 500_000_000u32);\n    \
+         let t0 = Instant::now(cap);\n    \
+         let later = match t0.checked_add(Duration::from_secs(2u64)) {\n        \
+         Some(t) => t,\n        \
+         None => t0,\n    \
+         };\n    \
+         let s0 = SystemTime::now(cap);\n    \
+         let e = t0.elapsed(cap);\n    \
+         if e.as_secs() > 3600u64 { return -4i64; }\n    \
+         match a.checked_sub(b) {\n        \
+         Some(dd) => {\n            \
+         if dd.as_millis() != 1000u64 { return -1i64; }\n            \
+         if later.duration_since(t0).as_millis() != 2000u64 { return -3i64; }\n            \
+         match s0.duration_since(s0) {\n                \
+         Result::Ok(sp) => { if sp.is_zero() { 42i64 } else { -5i64 } }\n                \
+         Result::Err(_) => -6i64,\n            \
+         }\n        \
+         }\n        \
+         None => -2i64,\n    \
+         }\n}\n",
+    )
+    .unwrap();
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+
+    // Three crossings: Instant::now, SystemTime::now, Instant::elapsed.
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(
+        trace.matches("b1|clock_gettime|").count(),
+        3,
+        "trace:\n{trace}"
+    );
+
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+
+    let exe = dir.join("timefacade_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}

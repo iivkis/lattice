@@ -34,8 +34,7 @@ the message for the subcode. The subcodes themselves are enumerated in
 | `E3004` | `SECRET_LEAK` | a secret flows into a public or observable position, directly or through a schema. | declassify explicitly with a capability, or keep the secret inside the trust boundary. |
 | `E3005` | `CAPABILITY` | a declared `eff` has no `&Cap` at the call site, a capability exceeds the import ceiling, or `provides` is misused (not on a root, for a kind the root does not declare, for a kind no `#[provider(k)]` trait serves, or reaching the kind around that trait). | pass the capability the effect needs (`lat mask` lists which are present), or — at a root — name a provider whose trait serves the kind and reach the kind only through that trait. |
 | `E3006` | `LOCK_ORDER` | a rank obligation between lock levels is unprovable. | order the acquisitions by rank, or declare the ranks so the obligation follows. |
-| `E3007` | `CONCURRENCY` | a blocking operation sits in an async segment, a guard is held across `.await`, or a token escapes its strand. | await outside the lock, or move the blocking work to its own strand. |
-| `E3009` | `CLEANUP` | an abortable future (`abort`/`race`/`timeout`) captures a type without `Cleanup`. | make the captured type `Cleanup`, or keep it out of the abortable region. |
+| `E3007` | `CONCURRENCY` | `.await` has no meaning in this language, or a lock-level token escapes its strand. | call the blocking form instead, or hand the token its own strand. |
 | `E4001` | `CONTRACT` | a `requires`/`ensures`/lemma obligation of a trait implementation does not hold. | strengthen the precondition, weaken the postcondition, or prove the missing fact. |
 | `E4002` | `PROOF` | an obligation could not be discharged; the residual goal is attached to the diagnostic. | supply the missing fact as `requires`, an `assert`, or a lemma — the goal names exactly what is missing. |
 | `E4003` | `ASSERT` | an `assert` is not provable from the facts in scope. | add the fact that makes it true, or remove the assert if it was a debugging aid. |
@@ -69,7 +68,7 @@ the message for the subcode. The subcodes themselves are enumerated in
 | `E7014` | `TYPE_FORM` | a signature or field type is neither atomic nor an applied `type` name: over `[quality] type_budget` tokens (`/TYPE_BLOAT`), or the same composite type written twice in one module (`/TYPE_REPEAT`; a head applied only to the item's own type parameters is not a repetition) (POLICY, strict). | write the `type` declaration the message proposes and use its name; `lat fmt --types` does that mechanically where the name needs no parameters. |
 | `E8001` | `BUNDLE` | a `.latb` bundle fails its signature, version or PCC check. | rebuild the bundle from the source, and verify with the key it was signed with. |
 | `E8002` | `RUNTIME_CAP` | `--caps` does not cover the effects the program declares. | pass the missing capability, or remove the effect from the program. |
-| `E8003` | `LATR_TOO_OLD` | a `.latr` trace predates v3, so replay cannot claim determinism. | re-record the trace with this build. |
+| `E8003` | `LATR_TOO_OLD` | a `.latr` trace predates v4, so replay cannot claim determinism. | re-record the trace with this build. |
 | `E8004` | `LOCK` | the lockfile is stale, does not match the tree, or names a missing source. | `lat mod tidy` to regenerate it, then commit the lockfile with the change. |
 | `E8005` | `VENDOR` | the vendor tree is missing or disagrees with the lockfile. | `lat mod vendor` to re-materialise it from the lock. |
 | `E8006` | `FETCH` | a fetch failed: no git, no network, an unresolved ref, or an offline miss. | run online once to fill the cache, or point `LAT_SCRATCH`/the cache at a populated directory. |

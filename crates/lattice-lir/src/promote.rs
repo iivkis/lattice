@@ -40,7 +40,7 @@ impl FramePlan {
     /// array as `Arr[T, count]`; a heap allocation keeps `count` on `Alloc`.
     /// Dropping the count here used to allocate one element for `par_map` and
     /// for every other fixed-size array.
-    pub fn instr_count(self, ty: LirTy, count: u32) -> LirInstr {
+    fn instr_count(self, ty: LirTy, count: u32) -> LirInstr {
         match self {
             FramePlan::Stack => LirInstr::Alloca {
                 ty: LirTy::Arr {
@@ -141,6 +141,20 @@ fn escaping_allocations(f: &LirFn) -> BTreeSet<LirValue> {
                     }
                 }
                 LirInstr::Call { args, .. } => {
+                    for (value, _) in args {
+                        mark(*value);
+                    }
+                }
+                // Captures are retained by the environment block and the
+                // callee pointer is dereferenced by the dispatch, so neither
+                // may be stack-promoted (D-93).
+                LirInstr::MakeClosure { captures, .. } => {
+                    for (value, _) in captures {
+                        mark(*value);
+                    }
+                }
+                LirInstr::CallIndirect { callee, args, .. } => {
+                    mark(*callee);
                     for (value, _) in args {
                         mark(*value);
                     }
@@ -282,8 +296,6 @@ mod tests {
                 results: vec![Some(0)],
                 term,
             }],
-            is_poll: false,
-            state_slots: Vec::new(),
             calls: Vec::new(),
         }
     }

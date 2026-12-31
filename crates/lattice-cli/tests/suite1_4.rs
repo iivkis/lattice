@@ -65,23 +65,24 @@ fn the_suites_1_to_4_table_holds() {
             want: "",
             why: "borrowing and len() do not consume Str; this fixture is not an escape negative",
         },
-        // Closure capture matrix (§4.5). Both fixtures *call* the closure, and a
-        // closure is a `FnPtr` value with no executor in this build, so the
-        // verdict is the refusal of the call (D-93, D-108). What the fixtures
-        // still measure is the capture itself: `Fn` vs `move` is decided while
-        // the closure literal is lowered, before the call, and the negative
-        // control `capture_mut_no_move.lat` keeps `E2007/CAPTURE` honest.
+        // Closure capture matrix (§4.5). Both fixtures *call* the closure: a
+        // `FnPtr` value is an environment block and the call an indirect call
+        // on both executors (D-93, closed 2026-12-31), so the verdict is
+        // `clean` here and the answers are pinned by `run` below. What the
+        // fixtures measure is the capture itself: `Fn` vs `move` is decided
+        // while the closure literal is lowered, and the negative control
+        // `capture_mut_no_move.lat` keeps `E2007/CAPTURE` honest.
         Row {
             file: "capture_fn.lat",
-            exit: 1,
-            want: "E5006/FNPTR_UNEXECUTED",
-            why: "a read-only capture is `Fn`; calling it has no executor (D-93)",
+            exit: 0,
+            want: "",
+            why: "a read-only capture is `Fn`, called twice through the value (D-93)",
         },
         Row {
             file: "capture_move.lat",
-            exit: 1,
-            want: "E5006/FNPTR_UNEXECUTED",
-            why: "`move` capture by value is accepted; calling it has no executor (D-93)",
+            exit: 0,
+            want: "",
+            why: "`move` capture by value, called twice through the value (D-93)",
         },
         Row {
             file: "capture_mut_no_move.lat",
@@ -121,6 +122,50 @@ fn the_suites_1_to_4_table_holds() {
         "the suites 1–4 table is out of date (corpus/suite1_4/README.md):\n{}",
         bad.join("\n")
     );
+}
+
+/// D-93's criterion, measured where it was stated: both capture fixtures
+/// *execute* — the VM answers on stdout, the native program through its exit
+/// status — and the answers agree (`twice(5)` and `consume(5)` are both
+/// `(5+5) + (6+5) = 21`).
+#[test]
+fn the_capture_fixtures_execute_on_both_executors() {
+    let dir = corpus().join("suite1_4");
+    for (file, entry) in [("capture_fn.lat", "twice"), ("capture_move.lat", "consume")] {
+        let p = dir.join(file);
+        let vm = lat(&["run", p.to_str().unwrap(), "--entry", entry, "--arg", "5"]);
+        assert_eq!(vm.status.code(), Some(0), "{file}: {}", stdout(&vm));
+        assert_eq!(stdout(&vm).trim(), "21", "{file}: VM answer");
+
+        let exe = lattice_tool::scratch::base()
+            .join(format!("lat-suite14-{file}-{}", std::process::id()))
+            .with_extension("native");
+        if let Some(parent) = exe.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let build = lat(&[
+            "build",
+            p.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ]);
+        if build.status.code() != Some(0) {
+            let t = stdout(&build);
+            assert!(
+                t.contains("no C compiler"),
+                "{file}: native build failed: {t}"
+            );
+            eprintln!("native: skipped: no C compiler on PATH");
+            continue;
+        }
+        let native = Command::new(&exe)
+            .arg("5")
+            .status()
+            .expect("run native program");
+        assert_eq!(native.code(), Some(21), "{file}: native answer");
+    }
 }
 
 /// §16 suites 1–4: an unused `own` parameter and overwriting a live binding

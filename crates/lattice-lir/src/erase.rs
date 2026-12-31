@@ -9,8 +9,8 @@
 use crate::layout::{Layout, LayoutEnv};
 use crate::lir::{LirField, LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy, LirValue};
 use lattice_ast::core::{
-    ArithKind, CallTarget, CoreFn, CoreInstr, CoreProgram, FloatTy, FnKind, LitVal, Op, PrimTy,
-    RegionId, Terminator,
+    ArithKind, CallTarget, CoreFn, CoreInstr, CoreProgram, FloatTy, LitVal, Op, PrimTy, RegionId,
+    Terminator,
 };
 use lattice_ast::surface::{Type, TypeKind};
 use lattice_ast::{Diagnostic, ErrorCode, Hash, Span, ValueId};
@@ -66,7 +66,6 @@ pub struct EraseReport {
     pub dropped_indices: usize,
     pub zeroized: usize,
     pub promoted_arrays: usize,
-    pub poll_functions: usize,
     pub runtime_primitives: usize,
     /// Known enum layouts that could not be resolved. These are errors, not
     /// permission to emit a partial function or an opaque fallback layout.
@@ -74,7 +73,7 @@ pub struct EraseReport {
 }
 
 /// Is this type gone after erasure? (§11.1)
-pub fn is_erased_type(ty: &Type) -> bool {
+fn is_erased_type(ty: &Type) -> bool {
     match &ty.kind {
         TypeKind::Unit | TypeKind::Never => true,
         TypeKind::Path { path, .. } => {
@@ -355,7 +354,7 @@ fn struct_lir_ty(name: &str, ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
 }
 
 /// The LIR type of a Core type, or `None` when it is erased.
-pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
+fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
     if is_erased_type(ty) {
         return None;
     }
@@ -393,6 +392,23 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
                     mutable: true,
                 },
                 "Arr" => return array_lir_ty(args, env),
+                // A `FnPtr` value is one address — its environment block
+                // (D-93). The tag is a pure function of the declared result
+                // type, the only part `FnPtr[ret]` names; the visible
+                // parameters are checked on the call instruction itself.
+                "FnPtr" => {
+                    let rets: Vec<LirTy> = args
+                        .first()
+                        .and_then(|arg| match arg {
+                            lattice_ast::surface::TypeArg::Type(t) => stored_lir_ty(t, env),
+                            _ => None,
+                        })
+                        .into_iter()
+                        .collect();
+                    LirTy::Fn {
+                        sig: crate::lir::fn_sig_id(&rets),
+                    }
+                }
                 "Secret" => match args.first() {
                     Some(lattice_ast::surface::TypeArg::Type(t)) => stored_lir_ty(t, env)?,
                     _ => return None,
@@ -499,7 +515,7 @@ fn tuple_name(arity: usize) -> String {
 
 /// The `Secret` wrapper is transparent in LIR but its temporaries must be
 /// zeroised, so erasure tracks them by value.
-pub fn is_secret(ty: &Type) -> bool {
+fn is_secret(ty: &Type) -> bool {
     match &ty.kind {
         TypeKind::Path { path, .. } => path
             .segments
@@ -1269,9 +1285,25 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
     let mut calls: Vec<String> = Vec::new();
     for r in &regions {
         for i in &r.instrs {
-            if let LirInstr::Call { target, .. } = i {
-                if !calls.contains(target) {
-                    calls.push(target.clone());
+            let named = match i {
+                LirInstr::Call { target, .. } => Some(target.as_str()),
+                LirInstr::MakeClosure {
+                    target, trampoline, ..
+                } => {
+                    // The closure body is called through its trampoline, and
+                    // both names belong in the link table (D-93).
+                    for name in [target.as_str(), trampoline.as_str()] {
+                        if !calls.contains(&name.to_string()) {
+                            calls.push(name.to_string());
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            };
+            if let Some(target) = named {
+                if !calls.contains(&target.to_string()) {
+                    calls.push(target.to_string());
                 }
             }
         }
@@ -1285,8 +1317,6 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
         rets,
         entry: core.entry,
         regions,
-        is_poll: false,
-        state_slots: Vec::new(),
         calls,
     };
     // S2: a header region whose body is the comparison stops being a region, so
@@ -1304,14 +1334,6 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
     report.runtime_primitives += ctx.runtime;
     report.promoted_arrays += ctx.promoted;
     report.zeroized += ctx.zeroized;
-
-    if core.kind == FnKind::Async {
-        let polls = state_machines(&f, core);
-        if !polls.is_empty() {
-            report.poll_functions += polls.len();
-            return make_poll(polls, f);
-        }
-    }
     f
 }
 
@@ -2146,11 +2168,156 @@ fn translate(
             },
             true,
         ),
+        MakeClosure { target } => {
+            // The operands are the captures, in the order the closure
+            // function's parameters declare them (D-93). A capture whose type
+            // erases (a `()` capture, a token) has no operand in the block —
+            // the closure function's parameter erases with it, in the same
+            // lockstep `Call` uses for erased formals.
+            let formal = ins.signature.as_ref().map(|s| s.params.clone());
+            let returns: Vec<Type> = ins
+                .signature
+                .as_ref()
+                .map(|s| s.rets.clone())
+                .or_else(|| {
+                    // A named function used as a value may arrive without a
+                    // signature (hand-built Core): the `FnPtr[ret]` result
+                    // type still names the return.
+                    ins.result_ty.as_ref().and_then(|ty| match &ty.kind {
+                        TypeKind::Path { args, .. } => args.first().and_then(|arg| match arg {
+                            lattice_ast::surface::TypeArg::Type(t) => Some(vec![t.clone()]),
+                            _ => None,
+                        }),
+                        _ => None,
+                    })
+                })
+                .unwrap_or_default();
+            let mut captures = Vec::new();
+            for (i, operand) in ins.operands.iter().enumerate() {
+                let formal_ty = formal
+                    .as_ref()
+                    .and_then(|ps| ps.get(i))
+                    .or_else(|| value_types.get(operand));
+                let actual_ty = value_types.get(operand);
+                let lir_ty = formal_ty
+                    .and_then(|t| stored_lir_ty(t, &opts.layout))
+                    .or_else(|| actual_ty.and_then(|t| stored_lir_ty(t, &opts.layout)));
+                let Some(lir_ty) = lir_ty else {
+                    if formal_ty.map(definitely_erased_type).unwrap_or(false) {
+                        continue;
+                    }
+                    return None;
+                };
+                if let Some(value) = ctx.value(*operand) {
+                    captures.push((value, lir_ty));
+                } else if !formal_ty.map(definitely_erased_type).unwrap_or(false) {
+                    return None;
+                }
+            }
+            // The signature is the closure function's own: the first
+            // `operands.len()` entries are its captures (typed above), the
+            // rest are the visible parameters. A hand-built instruction with
+            // no signature carries no visible list to check against.
+            let sig_params: Vec<LirTy> = ins
+                .signature
+                .as_ref()
+                .map(|s| {
+                    s.params
+                        .iter()
+                        .skip(ins.operands.len())
+                        .filter_map(|t| stored_lir_ty(t, &opts.layout))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let sig_rets: Vec<LirTy> = returns
+                .iter()
+                .filter_map(|t| stored_lir_ty(t, &opts.layout))
+                .collect();
+            let trampoline = crate::lir::closure_trampoline_name(target, &sig_params, &sig_rets);
+            (
+                LirInstr::MakeClosure {
+                    target: target.clone(),
+                    trampoline,
+                    sig_params,
+                    sig_rets,
+                    captures,
+                },
+                true,
+            )
+        }
         Call { target, nargs } => {
+            if matches!(target, CallTarget::Indirect) {
+                // Operand 0 is the `FnPtr` value; the rest are the visible
+                // arguments (D-93). The signature on the instruction is the
+                // contract both executors check before the callee runs.
+                let &callee_core = ins.operands.first()?;
+                let callee = ctx.value(callee_core)?;
+                let formal = ins.signature.as_ref().map(|s| s.params.clone());
+                let returns: Vec<Type> = ins
+                    .signature
+                    .as_ref()
+                    .map(|s| s.rets.clone())
+                    .or_else(|| {
+                        ins.result_ty
+                            .clone()
+                            .or_else(|| ins.result.and_then(|v| value_types.get(&v)).cloned())
+                            .map(|t| vec![t])
+                    })
+                    .unwrap_or_default();
+                let mut args = Vec::new();
+                let mut sig_params = Vec::new();
+                for (i, operand) in ins
+                    .operands
+                    .iter()
+                    .skip(1)
+                    .take((*nargs as usize).min(ins.operands.len().saturating_sub(1)))
+                    .enumerate()
+                {
+                    let formal_ty = formal
+                        .as_ref()
+                        .and_then(|ps| ps.get(i + 1))
+                        .or_else(|| value_types.get(operand));
+                    let actual_ty = value_types.get(operand);
+                    let lir_ty = formal_ty
+                        .and_then(|t| stored_lir_ty(t, &opts.layout))
+                        .or_else(|| actual_ty.and_then(|t| stored_lir_ty(t, &opts.layout)));
+                    let Some(lir_ty) = lir_ty else {
+                        if formal_ty.map(definitely_erased_type).unwrap_or(false) {
+                            continue;
+                        }
+                        return None;
+                    };
+                    if let Some(value) = ctx.value(*operand) {
+                        args.push((value, lir_ty.clone()));
+                        sig_params.push(lir_ty);
+                    } else if !formal_ty.map(definitely_erased_type).unwrap_or(false) {
+                        return None;
+                    }
+                }
+                let aggregate = returns.len() > 1;
+                let sig_rets: Vec<LirTy> = returns
+                    .iter()
+                    .filter_map(|t| stored_lir_ty(t, &opts.layout))
+                    .collect();
+                let result = out_val(ctx, ins);
+                return Some((
+                    LirInstr::CallIndirect {
+                        callee,
+                        sig_params,
+                        sig_rets,
+                        args,
+                        aggregate,
+                    },
+                    result,
+                ));
+            }
             let sym = match target {
                 CallTarget::Hash(h) => format!("#{h}"),
                 CallTarget::Builtin(b) => b.clone(),
                 CallTarget::Bind(b) => b.clone(),
+                // Handled by the branch above; the string only keeps this
+                // match total without a panic path.
+                CallTarget::Indirect => "#fnptr".to_string(),
             };
             let formal = ins.signature.as_ref().map(|s| s.params.clone());
             let returns = ins
@@ -2237,11 +2404,6 @@ fn translate(
         | BoxNew
         | BoxIntoInner
         | Atomic { .. }
-        | FutureNew { .. }
-        | Poll
-        | Spawn
-        | Join
-        | Cancel
         | Grad { .. } => {
             ctx.runtime += 1;
             (
@@ -2425,11 +2587,6 @@ fn op_primitive(op: &Op) -> String {
         Op::BoxNew => "box.new".into(),
         Op::BoxIntoInner => "box.into_inner".into(),
         Op::Atomic { op, .. } => format!("atomic:{op:?}"),
-        Op::FutureNew { .. } => "future.new".into(),
-        Op::Poll => "future.poll".into(),
-        Op::Spawn => "task.spawn".into(),
-        Op::Join => "task.join".into(),
-        Op::Cancel => "task.cancel".into(),
         Op::Grad { .. } => "grad".into(),
         other => format!("op:{}", other.family()),
     }
@@ -2506,10 +2663,6 @@ fn translate_term(
             )
         }
         Terminator::Unreachable => LirTerm::Unreachable,
-        Terminator::Suspend(target) => LirTerm::Jmp {
-            target: *target,
-            args: Vec::new(),
-        },
         Terminator::FoldBrk(t) | Terminator::ParJoin(t) => LirTerm::Jmp {
             target: *t,
             args: Vec::new(),
@@ -2518,61 +2671,147 @@ fn translate_term(
     }
 }
 
-/// Split an async function at its suspension points (§11.1).
-fn state_machines(f: &LirFn, core: &CoreFn) -> Vec<LirFn> {
-    let suspend_targets: Vec<RegionId> = core
-        .regions
+/// The uniform `(env, visible…)` trampoline for one closure target (D-93).
+///
+/// A `FnPtr` value's captures are known only to the value, so no call site can
+/// pass them; the trampoline is the one function that *does* know them: it
+/// loads each capture out of the environment block and calls the closure
+/// function with captures first, exactly as the function's parameters declare
+/// them. Built here, in erasure, so the trampoline is part of the immutable
+/// LIR program both executors run — never a runtime invention.
+fn closure_trampoline(
+    target_fn: &LirFn,
+    sig_params: &[LirTy],
+    sig_rets: &[LirTy],
+    captures: &[(LirValue, LirTy)],
+) -> Option<LirFn> {
+    let capture_tys: Vec<LirTy> = captures.iter().map(|(_, t)| t.clone()).collect();
+    let expected_visible = target_fn.params.len().checked_sub(capture_tys.len())?;
+    if sig_params.len() != expected_visible {
+        return None;
+    }
+    let visible: Vec<LirTy> = target_fn.params[capture_tys.len()..]
         .iter()
-        .filter_map(|r| match r.term {
-            Terminator::Suspend(t) => Some(t),
-            _ => None,
-        })
+        .map(|(_, t)| t.clone())
         .collect();
-    if suspend_targets.is_empty() {
-        return Vec::new();
+    if visible != sig_params {
+        return None;
     }
-    // The future state holds every region parameter of a resume target.
-    let mut slots: Vec<(String, u32, LirTy)> = Vec::new();
-    let mut offset = 0u32;
-    for r in &f.regions {
-        if suspend_targets.contains(&r.id) {
-            for (v, t) in &r.params {
-                slots.push((format!("R{}_v{}", r.id, v), offset, t.clone()));
-                offset += t.size().unwrap_or(8);
-            }
-        }
+    let (_, offsets) = crate::lir::closure_env_layout(&capture_tys)?;
+    // Value ids: 0 is the environment, 1..=n the visible parameters, then one
+    // load per capture, then the call result.
+    let env = 0u32;
+    let mut next = 1u32;
+    let mut params = vec![(
+        env,
+        LirTy::Ptr {
+            to: Box::new(LirTy::Fn {
+                sig: crate::lir::fn_sig_id(&target_fn.rets),
+            }),
+            mutable: false,
+        },
+    )];
+    for ty in &visible {
+        params.push((next, ty.clone()));
+        next += 1;
     }
-    let mut polls = vec![LirFn {
-        name: format!("{}$poll", f.name),
-        core_hash: f.core_hash.clone(),
+    let mut instrs = Vec::new();
+    let mut results = Vec::new();
+    let mut call_args: Vec<(LirValue, LirTy)> = Vec::new();
+    for (i, (ty, offset)) in capture_tys.iter().zip(offsets.iter()).enumerate() {
+        instrs.push(LirInstr::Field {
+            base: env,
+            index: i as u32,
+            ty: ty.clone(),
+            offset: *offset,
+        });
+        results.push(Some(next));
+        call_args.push((next, ty.clone()));
+        next += 1;
+    }
+    for (i, ty) in visible.iter().enumerate() {
+        call_args.push((1 + i as u32, ty.clone()));
+    }
+    instrs.push(LirInstr::Call {
+        target: target_fn.name.clone(),
+        args: call_args,
+        rets: target_fn.rets.clone(),
+        aggregate: false,
+    });
+    let call_result = next;
+    let has_result = !target_fn.rets.is_empty();
+    results.push(has_result.then_some(call_result));
+    let ret_values = if has_result {
+        vec![call_result]
+    } else {
+        Vec::new()
+    };
+    let _ = sig_rets;
+    let mut f = LirFn {
+        name: crate::lir::closure_trampoline_name(&target_fn.name, sig_params, sig_rets),
+        core_hash: target_fn.core_hash.clone(),
         hash: Hash::zero(),
-        params: f.params.clone(),
-        rets: vec![LirTy::u64()],
-        entry: f.entry,
-        regions: f.regions.clone(),
-        is_poll: true,
-        state_slots: slots,
-        calls: f.calls.clone(),
-    }];
-    for p in &mut polls {
-        p.compute_hash();
-    }
-    polls
+        params,
+        rets: target_fn.rets.clone(),
+        entry: 0,
+        regions: vec![LirRegion {
+            id: 0,
+            label: "fnptr.trampoline".to_string(),
+            params: Vec::new(),
+            instrs,
+            results,
+            term: LirTerm::Ret(ret_values, Vec::new()),
+        }],
+        calls: vec![target_fn.name.clone()],
+    };
+    f.compute_hash();
+    Some(f)
 }
 
-fn make_poll(mut polls: Vec<LirFn>, _f: LirFn) -> LirFn {
-    polls.remove(0)
-}
-
-/// Erase a whole program.
 pub fn erase_program(prog: &CoreProgram, opts: &EraseOptions) -> (LirProgram, EraseReport) {
     let mut report = EraseReport::default();
     let mut functions = Vec::new();
     for f in &prog.functions {
         functions.push(erase_fn(f, opts, &mut report));
     }
+    // One trampoline per (closure target, visible signature) pair the program
+    // builds (D-93). A `MakeClosure` whose target or signature does not line
+    // up with the erased closure function gets none: `validate_program`
+    // refuses the program below with the name in the message, which is the
+    // failure a missing trampoline would otherwise become at link time.
+    let mut trampolines: Vec<LirFn> = Vec::new();
+    for f in &functions {
+        for r in &f.regions {
+            for ins in &r.instrs {
+                if let LirInstr::MakeClosure {
+                    target,
+                    trampoline,
+                    sig_params,
+                    sig_rets,
+                    captures,
+                } = ins
+                {
+                    if trampolines.iter().any(|t| &t.name == trampoline)
+                        || functions.iter().any(|t| &t.name == trampoline)
+                    {
+                        continue;
+                    }
+                    let Some(target_fn) = functions.iter().find(|t| &t.name == target) else {
+                        continue;
+                    };
+                    if let Some(tramp) =
+                        closure_trampoline(target_fn, sig_params, sig_rets, captures)
+                    {
+                        trampolines.push(tramp);
+                    }
+                }
+            }
+        }
+    }
+    functions.extend(trampolines);
     let exports = crate::exports::ExportTable::build(&functions, opts);
     let mut program = LirProgram {
+        binds: Default::default(),
         functions,
         exports,
         // The layout the erasure already computed for every aggregate, kept
@@ -2693,7 +2932,6 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
         }
     }
     for f in &program.functions {
-        let poll = f.is_poll;
         let mut defined = BTreeSet::new();
         for (v, _) in &f.params {
             defined.insert(*v);
@@ -2767,6 +3005,44 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
                 reads.clear();
                 ins.reads_into(&mut reads);
                 check_lir_values(defined, &f.name, r.id, reads.iter().copied(), &site)?;
+                // A closure value is only honest if both its body and its
+                // trampoline are in the program, and the captures it stores
+                // are exactly the body's leading parameters (D-93). A missing
+                // trampoline would otherwise surface as a link error in one
+                // executor and a trap in the other.
+                if let LirInstr::MakeClosure {
+                    target,
+                    trampoline,
+                    sig_params,
+                    captures,
+                    ..
+                } = ins
+                {
+                    let body = program.by_name(target);
+                    let tramp = program.by_name(trampoline);
+                    let fits = match (body, tramp) {
+                        (Some(body), Some(_)) => {
+                            body.params.len() == captures.len() + sig_params.len()
+                                && captures
+                                    .iter()
+                                    .zip(body.params.iter())
+                                    .all(|((_, cap_ty), (_, param_ty))| cap_ty == param_ty)
+                        }
+                        _ => false,
+                    };
+                    if !fits {
+                        return Err(erasure_diagnostic(
+                            &f.name,
+                            format!(
+                                "closure target `{target}` and trampoline `{trampoline}` do not \
+                                 line up with {} capture(s) and {} visible parameter(s) \
+                                 (DEVIATIONS D-93)",
+                                captures.len(),
+                                sig_params.len()
+                            ),
+                        ));
+                    }
+                }
             }
 
             match &r.term {
@@ -2786,10 +3062,7 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
                 }
                 LirTerm::Ret(values, _) => {
                     check_lir_values(defined, &f.name, r.id, values.iter().copied(), "return")?;
-                    // Generated poll functions retain the original region bodies
-                    // but expose an encoded-state return ABI, so their original
-                    // return lists are intentionally not the poll signature.
-                    if !poll && reachable.contains(&r.id) && values.len() != f.rets.len() {
+                    if reachable.contains(&r.id) && values.len() != f.rets.len() {
                         return Err(erasure_diagnostic(
                             &f.name,
                             format!(
@@ -2813,7 +3086,7 @@ mod tests {
     use super::*;
     use crate::lir::{LirInstr, LirTerm};
     use lattice_ast::core::{
-        ArithMode, CoreParam, CoreRegion, Decay, FloatTy, LitVal, RegionId, Terminator,
+        ArithMode, CoreParam, CoreRegion, Decay, FloatTy, FnKind, LitVal, RegionId, Terminator,
     };
     use lattice_ast::surface::Mode;
     use lattice_ast::Hash;
@@ -3123,45 +3396,6 @@ mod tests {
     }
 
     #[test]
-    fn async_functions_get_a_poll_function() {
-        let f = CoreFn {
-            hash: Hash::zero(),
-            name: "fetch".into(),
-            params: vec![param("x", "u32")],
-            rets: vec![crate::test_type("u32")],
-            entry: 0,
-            regions: vec![
-                region(0, vec![], Terminator::Suspend(1)),
-                CoreRegion {
-                    id: 1,
-                    label: "resume".into(),
-                    params: vec![(5, crate::test_type("u32"))],
-                    instrs: vec![],
-                    term: Terminator::Ret(vec![5], Vec::new()),
-                },
-            ],
-            kind: FnKind::Async,
-            eff: vec![],
-            cost: vec![],
-        };
-        let mut report = EraseReport::default();
-        let lir = erase_fn(&f, &EraseOptions::default(), &mut report);
-        assert!(lir.is_poll);
-        assert_eq!(lir.name, "fetch$poll");
-        assert_eq!(report.poll_functions, 1);
-        assert_eq!(
-            lir.state_slots.len(),
-            1,
-            "the resume region's parameter is live"
-        );
-        assert_eq!(
-            lir.rets,
-            vec![LirTy::u64()],
-            "poll returns an encoded state"
-        );
-    }
-
-    #[test]
     fn secret_temporaries_are_zeroised() {
         let f = CoreFn {
             hash: Hash::zero(),
@@ -3248,6 +3482,7 @@ mod tests {
             }
         }
         validate_program(&LirProgram {
+            binds: Default::default(),
             functions: vec![lir.clone()],
             exports: Default::default(),
             layouts: Default::default(),
@@ -3264,6 +3499,7 @@ mod tests {
             ty: LirTy::Float { bits: 64 },
         };
         let error = validate_program(&LirProgram {
+            binds: Default::default(),
             functions: vec![invalid],
             exports: Default::default(),
             layouts: Default::default(),
@@ -3281,6 +3517,7 @@ mod tests {
         let mut report = EraseReport::default();
         let valid = erase_fn(&add_fn(), &EraseOptions::default(), &mut report);
         validate_program(&LirProgram {
+            binds: Default::default(),
             functions: vec![valid.clone()],
             exports: Default::default(),
             layouts: Default::default(),
@@ -3291,6 +3528,7 @@ mod tests {
         let mut invalid = valid;
         invalid.regions[0].term = LirTerm::Ret(Vec::new(), Vec::new());
         let error = validate_program(&LirProgram {
+            binds: Default::default(),
             functions: vec![invalid],
             exports: Default::default(),
             layouts: Default::default(),
@@ -3317,6 +3555,7 @@ mod tests {
         };
         *lhs = 999;
         let error = validate_program(&LirProgram {
+            binds: Default::default(),
             functions: vec![valid.clone()],
             exports: Default::default(),
             layouts: Default::default(),
@@ -3334,6 +3573,7 @@ mod tests {
             args: Vec::new(),
         };
         let error = validate_program(&LirProgram {
+            binds: Default::default(),
             functions: vec![missing_edge],
             exports: Default::default(),
             layouts: Default::default(),

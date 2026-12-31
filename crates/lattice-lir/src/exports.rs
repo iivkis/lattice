@@ -43,7 +43,7 @@ pub struct CStruct {
 }
 
 impl CStruct {
-    pub fn c_declaration(&self) -> String {
+    fn c_declaration(&self) -> String {
         let mut out = format!("typedef struct {} {{\n", self.name);
         for field in &self.fields {
             out.push_str(&field.c_declaration());
@@ -129,7 +129,7 @@ pub struct ExportEntry {
 }
 
 /// Name of the caller-owned result structure for a multi-value export.
-pub fn result_struct_name(symbol: &str) -> String {
+fn result_struct_name(symbol: &str) -> String {
     format!("{}_result", symbol)
 }
 
@@ -224,7 +224,7 @@ pub struct Trampoline {
 impl Trampoline {
     /// The generated C wrapper. It owns the buffer, so the caller can never
     /// observe an unwritten linear value.
-    pub fn c_source(&self) -> String {
+    fn c_source(&self) -> String {
         format!(
             "/* lat trampoline for {bind} */\n\
              {prototype} {{\n\
@@ -339,7 +339,7 @@ impl ExportTable {
 }
 
 /// A C-safe symbol name for a LATTICE function.
-pub fn c_symbol(name: &str) -> String {
+fn c_symbol(name: &str) -> String {
     let mut out = String::from("lat_");
     for c in name.chars() {
         if c.is_ascii_alphanumeric() || c == '_' {
@@ -366,8 +366,6 @@ mod tests {
             rets: vec![LirTy::int(32, false)],
             entry: 0,
             regions: Vec::new(),
-            is_poll: false,
-            state_slots: Vec::new(),
             calls: Vec::new(),
         }
     }

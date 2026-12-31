@@ -218,7 +218,7 @@ impl Cost {
     pub fn zero() -> Cost {
         Cost::default()
     }
-    pub fn const_triple(t: i128, w: i128, m: i128) -> Cost {
+    fn const_triple(t: i128, w: i128, m: i128) -> Cost {
         Cost {
             time: Poly::constant(t),
             work: Poly::constant(w),

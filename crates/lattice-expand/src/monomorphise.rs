@@ -75,6 +75,12 @@ pub fn monomorphise_for_execution(functions: &[CoreFn], types: &TypeTable) -> Mo
         .values()
         .flat_map(|template| template.generics.iter().cloned())
         .collect();
+    let closures: BTreeMap<String, CoreFn> = functions
+        .iter()
+        .filter(|function| function.name.contains("$closure"))
+        .map(|function| (function.name.clone(), function.clone()))
+        .collect();
+    let generic_names_vec: Vec<String> = generic_names.iter().cloned().collect();
     let mut mono = Monomorphiser {
         templates,
         generic_names,
@@ -83,10 +89,19 @@ pub fn monomorphise_for_execution(functions: &[CoreFn], types: &TypeTable) -> Mo
         instance_functions: BTreeMap::new(),
         instance_order: Vec::new(),
         instantiated_templates: BTreeSet::new(),
+        closures,
     };
     let mut out = Vec::new();
     for function in functions {
         if mono.templates.contains_key(&function.name) {
+            continue;
+        }
+        // A closure body that still mentions a generic is a template in all
+        // but name: its closed instances are appended below, and the open
+        // original has no layout to erase (D-93).
+        if mono.closures.contains_key(&function.name)
+            && !needed_generics(function, &generic_names_vec).is_empty()
+        {
             continue;
         }
         let mut function = function.clone();
@@ -276,25 +291,38 @@ struct Monomorphiser {
     instance_functions: BTreeMap<String, CoreFn>,
     instance_order: Vec<String>,
     instantiated_templates: BTreeSet<String>,
+    /// Closure bodies by name (D-93). They are not in the type table, so they
+    /// are not templates; a closed instance is cloned from here when the
+    /// enclosing generic function is instantiated.
+    closures: BTreeMap<String, CoreFn>,
 }
 
 impl Monomorphiser {
     fn rewrite_calls(&mut self, function: &mut CoreFn) {
         for region in &mut function.regions {
             for ins in &mut region.instrs {
-                let target = match &ins.op {
+                // A direct call to a generic template and a `MakeClosure` of
+                // one are the same rewrite (D-93): a named function used as a
+                // value is a zero-capture closure, and a closure literal in a
+                // generic function is a body whose generics are the enclosing
+                // function's, recorded as identity `generic_args`.
+                let (target, is_closure) = match &ins.op {
                     Op::Call {
                         target: CallTarget::Builtin(target),
                         ..
-                    } => Some(target.clone()),
-                    _ => None,
+                    } => (target.clone(), false),
+                    Op::MakeClosure { target } => (target.clone(), true),
+                    _ => continue,
                 };
-                let Some(target) = target else {
+                let template = self.templates.get(&target).cloned();
+                let closure_fn = if template.is_none() {
+                    self.closures.get(&target).cloned()
+                } else {
+                    None
+                };
+                if template.is_none() && closure_fn.is_none() {
                     continue;
-                };
-                let Some(template) = self.templates.get(&target).cloned() else {
-                    continue;
-                };
+                }
                 let Some(signature) = ins.signature.clone() else {
                     continue;
                 };
@@ -302,32 +330,73 @@ impl Monomorphiser {
                 if lattice_ast::debug::dump("DERIVE_VALUES") {
                     eprintln!("rewrite {target} args={args:?} signature={signature:?}");
                 }
-                complete_args(&template, &signature, &mut args);
-                args.retain(|name, _| {
-                    template.generics.contains(name)
-                        || name
-                            .split("::")
-                            .next()
-                            .is_some_and(|owner| template.generics.iter().any(|g| g == owner))
-                });
-                if !self.args_are_closed(&template, &args) {
+                let needed: BTreeSet<String>;
+                if let Some(template) = &template {
+                    complete_args(template, &signature, &mut args);
+                    args.retain(|name, _| {
+                        template.generics.contains(name)
+                            || name
+                                .split("::")
+                                .next()
+                                .is_some_and(|owner| template.generics.iter().any(|g| g == owner))
+                    });
+                    needed = template.needed.clone();
+                } else {
+                    let closure_fn = closure_fn.as_ref().expect("closure body checked above");
+                    let mut names: Vec<String> = args.keys().cloned().collect();
+                    for name in &self.generic_names {
+                        if !names.contains(name) {
+                            names.push(name.clone());
+                        }
+                    }
+                    for (param, actual) in closure_fn.params.iter().zip(signature.params.iter()) {
+                        infer_types(&param.ty, actual, &names, &mut args);
+                    }
+                    args.retain(|name, _| names.contains(name));
+                    needed = needed_generics(closure_fn, &names);
+                    // A concrete closure body needs no instance: retargeting
+                    // it to a clone would only duplicate the function.
+                    if needed.is_empty() {
+                        continue;
+                    }
+                }
+                if !self.args_closed(&needed, &args) {
                     continue;
                 }
-                if let Some(instance) = self.instantiate(&target, &args) {
-                    if let Op::Call {
-                        target: CallTarget::Builtin(target),
-                        ..
-                    } = &mut ins.op
-                    {
-                        *target = instance;
+                let instance = if template.is_some() {
+                    self.instantiate(&target, &args)
+                } else {
+                    self.instantiate_closure(&target, &args)
+                };
+                if let Some(instance) = instance {
+                    match &mut ins.op {
+                        Op::Call {
+                            target: rewritten, ..
+                        } if !is_closure => {
+                            *rewritten = CallTarget::Builtin(instance);
+                        }
+                        Op::MakeClosure { target: rewritten } if is_closure => {
+                            *rewritten = instance;
+                            // The signature on this instruction may still be
+                            // written in generics (a named function value
+                            // inferred at its first call); the closed
+                            // arguments are what erasure must see.
+                            if let Some(sig) = &mut ins.signature {
+                                substitute_signature(sig, &args);
+                            }
+                            if let Some(ty) = &mut ins.result_ty {
+                                *ty = substitute(ty, &args);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
         }
     }
 
-    fn args_are_closed(&self, template: &Template, args: &BTreeMap<String, TypeArg>) -> bool {
-        for name in &template.needed {
+    fn args_closed(&self, needed: &BTreeSet<String>, args: &BTreeMap<String, TypeArg>) -> bool {
+        for name in needed {
             let Some(arg) = args.get(name) else {
                 return false;
             };
@@ -356,6 +425,46 @@ impl Monomorphiser {
         // with the same instance symbol instead of recursively cloning forever.
         self.instance_names.insert(key, instance_name.clone());
         let mut function = template.function.clone();
+        function.name = instance_name.clone();
+        let mut helpers = BTreeMap::new();
+        substitute_function(&mut function, args, &mut helpers);
+        self.rewrite_calls(&mut function);
+        let declarations = self.derive_declarations.clone();
+        specialize_derived_schemas(&mut function, &declarations);
+        function.hash = lattice_ast::hash::canonical_fn(&function);
+        self.instance_functions
+            .insert(instance_name.clone(), function);
+        self.instance_order.push(instance_name.clone());
+        for (name, ty) in helpers {
+            if self.instance_functions.contains_key(&name) {
+                continue;
+            }
+            let mut helper = scalar_cmp_function(&name, &ty);
+            helper.hash = lattice_ast::hash::canonical_fn(&helper);
+            self.instance_functions.insert(name.clone(), helper);
+            self.instance_order.push(name);
+        }
+        Some(instance_name)
+    }
+
+    /// Close one closure body under the enclosing function's generic
+    /// arguments (D-93): the same clone-substitute-rewrite an `instantiate`
+    /// does, minus a type-table signature the body never had.
+    fn instantiate_closure(
+        &mut self,
+        target: &str,
+        args: &BTreeMap<String, TypeArg>,
+    ) -> Option<String> {
+        let key = instance_key(target, args);
+        if let Some(existing) = self.instance_names.get(&key) {
+            return Some(existing.clone());
+        }
+        let source = self.closures.get(target)?.clone();
+        self.instantiated_templates.insert(target.to_string());
+        let suffix = lattice_ast::hash::hash_str(&key).hex;
+        let instance_name = format!("{}@{}", target, &suffix[..12]);
+        self.instance_names.insert(key, instance_name.clone());
+        let mut function = source;
         function.name = instance_name.clone();
         let mut helpers = BTreeMap::new();
         substitute_function(&mut function, args, &mut helpers);
