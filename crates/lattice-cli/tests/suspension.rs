@@ -148,6 +148,30 @@ fn an_unpolled_future_is_not_a_wrong_answer() {
 }
 
 #[test]
+fn async_trait_methods_are_currently_sync_methods() {
+    // D-121: §4.6.3/H-2 promise a per-impl `Self::m::Fut` and
+    // `E1004/ASYNC_TRAIT_*` checks. Today the trait `async` prefix is parsed
+    // and discarded (SPEC Appendix J), so the call below returns `Out`
+    // synchronously. When trait async gets real semantics — or is refused —
+    // this pin must change with DEVIATIONS D-121.
+    let src = "trait T {\n\
+               \x20 async fn m(&self, x: u64) -> u64;\n\
+               }\n\
+               struct S { x: u64 }\n\
+               impl T for S {\n\
+               \x20 async fn m(&self, x: u64) -> u64 { x + 1u64 }\n\
+               }\n\
+               fn main() -> u64 {\n\
+               \x20 let s = S { x: 0u64 };\n\
+               \x20 s.m(41u64)\n\
+               }\n";
+    let out = run("run", "trait-async", src);
+    let t = text(&out);
+    assert!(out.status.success(), "trait async probe refused: {t}");
+    assert!(t.trim().ends_with("42"), "expected sync 42: {t}");
+}
+
+#[test]
 fn the_sync_control_still_runs() {
     let out = run(
         "run",
