@@ -850,7 +850,7 @@ fn rand_facade_executes_over_sys() {
     std::fs::write(dir.join("src/main.lat"), r#"use std::rand::RandErr;
 use std::rand::fill;
 
-pub fn main(cap: &Cap[rand]) -> i64 eff(rand) cost(time <= 4096, work <= 4096, mem <= 4096) {
+pub fn main(cap: &mut Cap[rand]) -> i64 eff(rand) cost(time <= 4096, work <= 4096, mem <= 4096) {
     let mut b: own ByteBuf[8] = ByteBuf::new();
     let mut i: u64 = 0u64;
     while i < 8u64 {
@@ -923,6 +923,157 @@ pub fn main(cap: &Cap[rand]) -> i64 eff(rand) cost(time <= 4096, work <= 4096, m
     assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
 
     let exe = dir.join("randfacade_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}
+
+/// D-119 step 2, kind `rand`: the same `std::rand::fill` facade over a
+/// root's `provides(rand = std::sim::rand::Tape)` — the trait call on the
+/// elaborated `&mut Tape` borrow resolves to the tape's `fill`, the sys
+/// handler and its `getrandom` bind are not linked into this expansion
+/// (zero `b1|` trace records), two tapes seeded alike fill alike, and a
+/// differently seeded tape differs. Identical on both legs and across
+/// runs, because the bytes are a function of the seed alone.
+#[test]
+fn rand_facade_executes_over_sim_provider() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("rand-facade-sim");
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"randfacadesim\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.lat"),
+        r#"use std::rand::RandErr;
+use std::rand::fill;
+use std::sim::rand::seeded;
+
+pub fn main() -> i64
+  provides(rand = std::sim::rand::Tape)
+  eff(rand) cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+    let mut b1: own ByteBuf[8] = ByteBuf::new();
+    let mut b2: own ByteBuf[8] = ByteBuf::new();
+    let mut b3: own ByteBuf[8] = ByteBuf::new();
+    let mut i: u64 = 0u64;
+    while i < 8u64 {
+        match b1.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+        match b2.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+        match b3.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+        i = i + 1u64;
+    }
+    let mut t1 = seeded(7u64);
+    let mut t2 = seeded(7u64);
+    let mut t3 = seeded(8u64);
+    let v1 = b1.as_mut_bytes();
+    let mut ok1: bool = false;
+    match fill(v1, &mut t1) {
+        Ok(_) => { ok1 = true; }
+        Err(RandErr::Failed) => { ok1 = false; }
+    }
+    let v2 = b2.as_mut_bytes();
+    let mut ok2: bool = false;
+    match fill(v2, &mut t2) {
+        Ok(_) => { ok2 = true; }
+        Err(RandErr::Failed) => { ok2 = false; }
+    }
+    let v3 = b3.as_mut_bytes();
+    let mut ok3: bool = false;
+    match fill(v3, &mut t3) {
+        Ok(_) => { ok3 = true; }
+        Err(RandErr::Failed) => { ok3 = false; }
+    }
+    let s1 = b1.as_bytes();
+    let s2 = b2.as_bytes();
+    let s3 = b3.as_bytes();
+    let mut same: bool = true;
+    let mut differs: bool = false;
+    if s1.len() > 0u64 && s2.len() > 0u64 && s3.len() > 0u64 {
+        if s1[0u64] != s2[0u64] { same = false; }
+        if s1[0u64] != s3[0u64] { differs = true; }
+    } else { same = false; }
+    if s1.len() > 1u64 && s2.len() > 1u64 && s3.len() > 1u64 {
+        if s1[1u64] != s2[1u64] { same = false; }
+        if s1[1u64] != s3[1u64] { differs = true; }
+    } else { same = false; }
+    if s1.len() > 2u64 && s2.len() > 2u64 && s3.len() > 2u64 {
+        if s1[2u64] != s2[2u64] { same = false; }
+        if s1[2u64] != s3[2u64] { differs = true; }
+    } else { same = false; }
+    if s1.len() > 3u64 && s2.len() > 3u64 && s3.len() > 3u64 {
+        if s1[3u64] != s2[3u64] { same = false; }
+        if s1[3u64] != s3[3u64] { differs = true; }
+    } else { same = false; }
+    if s1.len() > 4u64 && s2.len() > 4u64 && s3.len() > 4u64 {
+        if s1[4u64] != s2[4u64] { same = false; }
+        if s1[4u64] != s3[4u64] { differs = true; }
+    } else { same = false; }
+    if s1.len() > 5u64 && s2.len() > 5u64 && s3.len() > 5u64 {
+        if s1[5u64] != s2[5u64] { same = false; }
+        if s1[5u64] != s3[5u64] { differs = true; }
+    } else { same = false; }
+    if s1.len() > 6u64 && s2.len() > 6u64 && s3.len() > 6u64 {
+        if s1[6u64] != s2[6u64] { same = false; }
+        if s1[6u64] != s3[6u64] { differs = true; }
+    } else { same = false; }
+    if s1.len() > 7u64 && s2.len() > 7u64 && s3.len() > 7u64 {
+        if s1[7u64] != s2[7u64] { same = false; }
+        if s1[7u64] != s3[7u64] { differs = true; }
+    } else { same = false; }
+    b1.free();
+    b2.free();
+    b3.free();
+    if ok1 && ok2 && ok3 && same && differs { 42i64 } else { -1i64 }
+}
+"#,
+    )
+    .unwrap();
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+
+    // No bind of the kind is linked into a provider instantiation.
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(trace.matches("b1|").count(), 0, "trace:\n{trace}");
+
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+
+    let exe = dir.join("randfacadesim_native");
     let build = lat(
         &dir,
         &[

@@ -19,11 +19,11 @@
 //! (`sim::clock::Clock`, `sim::rand::Draw`, `sim::fs::Fs`); their methods
 //! declare `eff(k)`, which the sys handlers implement at exactly that
 //! effect and the providers discharge below (`eff()`). The handler impl on
-//! the token has landed for `clock` (below, over the sealed reads); `rand`,
-//! `fs` and `stdio` still serve their facades through the free functions
-//! of this module (D-119 step 2 continues kind by kind). An `impl` on
-//! `Cap[k]` outside this module is refused at the name pass — the token's
-//! implementation is sealed here.
+//! the token has landed for `clock` and `rand` (below, over the sealed
+//! reads); `fs` and `stdio` still serve their facades through the free
+//! functions of this module (D-119 step 2 continues kind by kind). An
+//! `impl` on `Cap[k]` outside this module is refused at the name pass —
+//! the token's implementation is sealed here.
 
 /// The system clock: monotonic time from the host C library.
 pub mod clock {
@@ -243,8 +243,15 @@ pub mod rand {
     /// crossing per call-site fill the kernel grants at once — on a
     /// refusal partway the buffer holds the bytes granted before it and
     /// the caller discards them by construction of the error path.
+    ///
+    /// The token arrives as `&mut Cap[rand]` — the handler receiver's
+    /// shape: a draw/fill advances the source, so the trait's methods take
+    /// `&mut self`, and a mutable borrow read through the mode is still
+    /// the injected token (the bind gate strips the mode). This function
+    /// is the sys handler's substrate, reached through the trait impl
+    /// below; the facade no longer calls it directly.
     // No `#[example]` for the reason `clock::now_nanos` carries.
-    pub fn fill_bytes(cap: &Cap[rand], buf: &mut [u8]) -> i64
+    pub fn fill_bytes(cap: &mut Cap[rand], buf: &mut [u8]) -> i64
         requires true
         ensures true
         eff(rand) cost(time <= 32 * (buf.len() + 1), work <= 32 * (buf.len() + 1), mem <= 32 * (buf.len() + 1))
@@ -266,6 +273,23 @@ pub mod rand {
             } else {
                 done 0i64;
             }
+        }
+    }
+
+    /// The sys handler of the kind (D-119 step 2): the `rand` provider
+    /// trait on the token itself. `fill` is the sealed loop above — short
+    /// kernel grants looped to a full buffer, so the facade's one
+    /// question crosses once per grant the kernel makes. `draw` is
+    /// deliberately not implemented here: the facade asks only `fill`,
+    /// and a call to `cap.draw()` in the default instantiation answers
+    /// `E1004` at the call site rather than a word ground out of a
+    /// `getrandom` the trait never asked this handler for. In a
+    /// `provides(rand = …)` instantiation this impl is not linked at all.
+    impl std::sim::rand::Draw for Cap[rand] {
+        fn fill(&mut self, buf: &mut [u8]) -> i64
+            eff(rand) cost(time <= 32 * (buf.len() + 1), work <= 32 * (buf.len() + 1), mem <= 32 * (buf.len() + 1))
+        {
+            fill_bytes(self, buf)
         }
     }
 }

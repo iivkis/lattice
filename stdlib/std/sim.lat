@@ -108,11 +108,26 @@ pub mod rand {
     /// A source of pseudo-random words. The receiver is `&mut self` because a
     /// draw advances the source — the state is the provider's, not the
     /// environment's. `#[provider(rand)]`: served by `provides(rand = …)`.
+    ///
+    /// The methods declare `eff(rand)` — the interface belongs to the kind,
+    /// and the sys handler (`std::sys::rand`, over the `getrandom` bind)
+    /// implements it at exactly that effect; a provider discharges less
+    /// (`eff()`), because a seeded tape touches no world. Which impl a call
+    /// on `&Cap[rand]` reaches is the elaboration's decision (D-119).
     #[provider(rand)]
     pub trait Draw {
         /// The next word.
         fn draw(&mut self) -> u64
-            eff() cost(time <= 8, work <= 8, mem = 0);
+            eff(rand) cost(time <= 8, work <= 8, mem = 0);
+
+        /// Fill `buf` entirely from the source: `0` when every byte was
+        /// filled, `-1` when the source refused. This is the facade's one
+        /// question (`std::rand::fill`): the sys handler answers it with
+        /// the sealed `getrandom` loop, a tape with its draws — short
+        /// grants looped over here, in the provider, exactly as the sealed
+        /// module loops over short kernel grants.
+        fn fill(&mut self, buf: &mut [u8]) -> i64
+            eff(rand) cost(time <= 32 * (buf.len() + 1), work <= 32 * (buf.len() + 1), mem = 0);
     }
 
     /// A xorshift64 tape: a word of state, no allocation, no effect.
@@ -132,6 +147,29 @@ pub mod rand {
             let w = z ^ (z << 17u64);
             self.state = w;
             w
+        }
+
+        /// The tape's fill: the low byte of each draw, in order. Wasteful
+        /// of bits (seven of eight bytes per word are thrown away) and
+        /// exact about it: the bytes are a function of `(seed, draws)`
+        /// alone, which is the whole point of a replayable source.
+        fn fill(&mut self, buf: &mut [u8]) -> i64
+            eff() cost(time <= 32 * (buf.len() + 1), work <= 32 * (buf.len() + 1), mem = 0)
+        {
+            fold (off = 0u64) meas(buf.len() - off, LINEAR) inv(off <= buf.len()) init by lia {
+                if off < buf.len() {
+                    let w = self.draw();
+                    let b = w % 256u64;
+                    if b < 256u64 {
+                        buf[off] = b as u8;
+                    } else {
+                        buf[off] = 0u8;
+                    }
+                    next off = off + 1u64;
+                } else {
+                    done 0i64;
+                }
+            }
         }
     }
 
