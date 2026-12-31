@@ -215,10 +215,23 @@ fn trampoline(
         }
         let f: I6 = std::mem::transmute(sym);
         let r = f(a[0], a[1], a[2], a[3], a[4], a[5]);
+        // The register holds the result at the declared width, but the
+        // upper bits are the callee's business: a C `int` return of -1
+        // arrives as `0xFFFF_FFFF` in RAX, zero-extended by the write to
+        // EAX. A signed result narrower than 64 bits must be
+        // sign-extended from its width and an unsigned one masked to it,
+        // or a refused `open` reads back as a huge positive descriptor
+        // (found by `std::fs::exists` on a missing path, D-119 step 0).
         let ret = match &bind.rets[0] {
-            LirTy::Int { signed: true, .. } => BindRet::Int(r as i64),
+            LirTy::Int { signed: true, bits } => {
+                let shift = 64u32 - u32::from((*bits).min(64));
+                BindRet::Int(((r << shift) as i64) >> shift)
+            }
             LirTy::Bool => BindRet::Int(r as i64),
-            LirTy::Int { .. } => BindRet::UInt(r),
+            LirTy::Int { bits, .. } => {
+                let shift = 64u32 - u32::from((*bits).min(64));
+                BindRet::UInt(if shift == 0 { r } else { (r << shift) >> shift })
+            }
             _ => return Err(unsupported("has a non-scalar result")),
         };
         Ok(vec![ret])

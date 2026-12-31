@@ -29,10 +29,13 @@
 //!   E5006). The free-function spelling keeps the same consumption
 //!   discipline; see its doc comment.
 //!
-//! Not yet in this module, by design order (the `Path`/`Metadata` inventory
-//! needs `stat`- and directory-shaped binds, and buffering belongs to the
-//! `std::io` step): `Path`/`PathBuf`, `Metadata`, the `fs::read` /
-//! `fs::write` path helpers, `read_dir`, `BufReader`/`BufWriter`.
+//! Landed: `File` with `read_to_end`/`write_all` loops, and the path
+//! helpers `fs::read` / `fs::write` / `fs::exists` over them. Not yet in
+//! this module, by design order (the `Path`/`Metadata` inventory needs
+//! `stat`- and directory-shaped binds, and buffering belongs to the
+//! `std::io` step): `Path`/`PathBuf`, `Metadata`, `read_to_string`
+//! (needs `std::text` validation), `remove_file` / `rename` /
+//! `create_dir_all` / `read_dir`, `BufReader`/`BufWriter`.
 
 /// Why an open failed. One variant today — see the file header for the
 /// errno(kind) deviation this records honestly instead of hiding.
@@ -58,6 +61,10 @@ pub type ResultU64IoErr = Result[u64, IoErr];
 /// The result of a descriptor operation with nothing to count — spelled
 /// once, as the module's repeated composite type (§12.4 `TYPE_REPEAT`).
 pub type ResultIoErr = Result[(), IoErr];
+
+/// The result of reading a whole stream into memory — spelled once, as
+/// the module's repeated composite type (§12.4 `TYPE_REPEAT`).
+pub type ResultOwnVecU8IoErr = Result[own Vec[u8], IoErr];
 
 /// The anchor a `File::seek` counts its offset from.
 pub enum SeekFrom {
@@ -110,13 +117,92 @@ impl File {
 
     /// Write `buf`: the count written. A short count is possible — the
     /// descriptor is not obliged to take every byte in one call — so a
-    /// caller that must write all of `buf` loops on this answer (the
-    /// `write_all` io helper lands with the trait step).
+    /// caller that must write all of `buf` uses `write_all` below.
     fn write(&mut self, buf: &[u8], cap: &Cap[fs]) -> ResultU64IoErr
         eff(fs) cost(time <= 64, work <= 64, mem <= 64)
     {
         let n = std::sys::fs::write_from(cap, self.fd, buf);
         if n >= 0i64 { Ok(n as u64) } else { Err(IoErr::Failed) }
+    }
+
+    /// Write all of `buf`, looping over short writes. A zero-progress
+    /// write (the descriptor accepted nothing without refusing) answers
+    /// `IoErr::Failed` rather than spinning: with this sys surface there
+    /// is no interrupt to retry through, and a silent infinite loop is
+    /// worse than a refusal.
+    fn write_all(&mut self, buf: &[u8], cap: &Cap[fs]) -> ResultIoErr
+        eff(fs) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+    {
+        let n: u64 = buf.len();
+        fold (off = 0u64) meas(n - off, LINEAR) inv(off <= n) init by lia {
+            if off < n {
+                match self.write(&buf[off..], cap) {
+                    Ok(0u64) => { done Err(IoErr::Failed); }
+                    Ok(w) => {
+                        let nxt = off + w;
+                        if nxt > off && nxt <= n {
+                            next off = nxt;
+                        } else {
+                            done Err(IoErr::Failed);
+                        }
+                    }
+                    Err(IoErr::Failed) => { done Err(IoErr::Failed); }
+                    Err(IoErr::UnexpectedEof) => { done Err(IoErr::Failed); }
+                }
+            } else {
+                done Ok(());
+            }
+        }
+    }
+
+    /// Read the rest of the stream (from the current position to the end)
+    /// into a fresh vector, in 512-byte chunks. `Ok` carries every byte up
+    /// to the end of file; a failed read frees the partial vector and
+    /// answers the error — a truncated success is never returned. The
+    /// cost ceiling is a declared bound, not a measurement: the iteration
+    /// count is the file's, which no signature can name, so the caller
+    /// budgets the ceiling it can afford.
+    fn read_to_end(&mut self, cap: &Cap[fs]) -> ResultOwnVecU8IoErr
+        eff(fs) cost(time <= 1000000, work <= 1000000, mem <= 1000000)
+    {
+        let mut out: own Vec[u8] = Vec::new();
+        let mut chunk: own ByteBuf[512] = ByteBuf::new();
+        let mut i: u64 = 0u64;
+        while i < 512u64 {
+            match chunk.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+            i = i + 1u64;
+        }
+        let mut finished: bool = false;
+        while !finished {
+            let view = chunk.as_mut_bytes();
+            match self.read(view, cap) {
+                Ok(0u64) => { finished = true; }
+                Ok(n) => {
+                    let cv = chunk.as_bytes();
+                    fold (j = 0u64) meas(n - j, LINEAR) inv(j <= n) init by lia {
+                        if j < n {
+                            let byte: u8 = if j < cv.len() { cv[j] } else { 0u8 };
+                            out.push(byte);
+                            next j = j + 1u64;
+                        } else {
+                            done ();
+                        }
+                    }
+                }
+                Err(IoErr::Failed) => {
+                    chunk.free();
+                    out.free();
+                    return Err(IoErr::Failed);
+                }
+                Err(IoErr::UnexpectedEof) => {
+                    chunk.free();
+                    out.free();
+                    return Err(IoErr::Failed);
+                }
+            }
+        }
+        chunk.free();
+        Ok(out)
     }
 
     /// Move the file position to `pos`: the new position, or `Failed`
@@ -169,4 +255,69 @@ pub fn close(f: own File, cap: &Cap[fs]) -> ResultIoErr
     let File { fd } = f;
     let rc = std::sys::fs::close_fd(cap, fd);
     if rc == 0i32 { Ok(()) } else { Err(IoErr::Failed) }
+}
+
+/// Read the whole file at `path` into memory (SPEC §12.2 `fs::read`):
+/// open, drain to the end, close. An open refusal answers
+/// `IoErr::Failed` — the path helpers speak `IoErr`, the `OpenErr`
+/// vocabulary belongs to `File::open` itself. The close result is
+/// discarded on the success path: the bytes are already in hand, and a
+/// close that fails after a complete read changes nothing the caller
+/// can act on here.
+pub fn read(path: &str, cap: &Cap[fs]) -> ResultOwnVecU8IoErr
+    eff(fs) cost(time <= 2000000, work <= 2000000, mem <= 2000000)
+{
+    match File::open(path, cap) {
+        Ok(f0) => {
+            let mut f: own File = f0;
+            let r = f.read_to_end(cap);
+            match close(f, cap) {
+                Ok(_) => {}
+                Err(IoErr::Failed) => {}
+                Err(IoErr::UnexpectedEof) => {}
+            }
+            r
+        }
+        Err(OpenErr::Failed) => Err(IoErr::Failed),
+    }
+}
+
+/// Create (or truncate) the file at `path` and write all of `data` to
+/// it (SPEC §12.2 `fs::write`): create, write every byte, close. The
+/// close result is the answer on the success path — a file whose close
+/// refuses may not have flushed, and that refusal is the caller's news.
+pub fn write(path: &str, data: &[u8], cap: &Cap[fs]) -> ResultIoErr
+    eff(fs) cost(time <= 128 * (data.len() + 1), work <= 128 * (data.len() + 1), mem <= 128 * (data.len() + 1))
+{
+    match File::create(path, cap) {
+        Ok(f0) => {
+            let mut f: own File = f0;
+            let r = f.write_all(data, cap);
+            let cres = close(f, cap);
+            match r {
+                Ok(_) => cres,
+                Err(IoErr::Failed) => Err(IoErr::Failed),
+                Err(IoErr::UnexpectedEof) => Err(IoErr::Failed),
+            }
+        }
+        Err(OpenErr::Failed) => Err(IoErr::Failed),
+    }
+}
+
+/// Whether `path` can be opened for reading. Any refusal — missing,
+/// unpermitted, not a file — reads as `false` (SPEC §12.2): existence is
+/// the question, the reason is `File::open`'s to give.
+pub fn exists(path: &str, cap: &Cap[fs]) -> bool
+    eff(fs) cost(time <= 128, work <= 128, mem <= 128)
+{
+    match File::open(path, cap) {
+        Ok(f0) => {
+            match close(f0, cap) {
+                Ok(_) => true,
+                Err(IoErr::Failed) => true,
+                Err(IoErr::UnexpectedEof) => true,
+            }
+        }
+        Err(OpenErr::Failed) => false,
+    }
 }

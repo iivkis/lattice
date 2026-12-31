@@ -112,6 +112,9 @@ const EXAMPLE_BLOCKED: &[(&str, &str)] = &[
     // `stdlib/std/fs.lat`), so unlike the inherent `File` methods it is
     // enumerated here: its example would splice the sys bind blocks.
     ("std::fs::close", "D-119/D-105"),
+    ("std::fs::read", "D-119/D-105"),
+    ("std::fs::write", "D-119/D-105"),
+    ("std::fs::exists", "D-119/D-105"),
 ];
 
 /// Every public function has an `#[example]` — the §12.4 half that makes

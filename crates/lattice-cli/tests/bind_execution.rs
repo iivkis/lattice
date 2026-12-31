@@ -485,15 +485,19 @@ fn time_facade_executes_over_sys() {
 }
 
 /// D-119 step 0 continued: the `std::fs` facade over `std::sys::fs`
-/// executes on both legs — create/write/sync/close, then open/read/seek/
-/// close, with the bytes read back matching the bytes written. This is
-/// the first facade whose binds carry buffers: `read`/`write` cross as
-/// slice addresses on both legs (the VM snapshots the arena bytes and
-/// writes the `read` back out; the native leg extracts the pointer field
-/// of the slice value), and the trace replay answers from the recording
-/// with the data file deleted. Closing goes through the module function
-/// `std::fs::close` — an own-receiver method's result loses its closed
-/// layout at the caller's match (see `stdlib/std/fs.lat`).
+/// executes on both legs — create/write/sync/close, open/read/seek,
+/// `read_to_end` tails, then the `fs::write`/`fs::read`/`fs::exists`
+/// path helpers, with the bytes read back matching the bytes written
+/// and a missing path answering `exists == false` (the leg that caught
+/// the bindhost dropping sign extension on sub-64-bit signed results:
+/// a refused `open` reading back as a positive descriptor). These are
+/// the first buffer-carrying binds: `read`/`write` cross as slice
+/// addresses on both legs (the VM snapshots the arena bytes and writes
+/// the `read` back out; the native leg extracts the pointer field of
+/// the slice value), and the trace replay answers from the recording
+/// with both data files deleted. Closing goes through the module
+/// function `std::fs::close` — an own-receiver method's result loses
+/// its closed layout at the caller's match (see `stdlib/std/fs.lat`).
 #[test]
 fn fs_facade_executes_over_sys() {
     let Some(clang) = frontend() else { return };
@@ -504,13 +508,16 @@ fn fs_facade_executes_over_sys() {
     )
     .unwrap();
     let data = dir.join("facade-data.txt");
+    let data2 = dir.join("facade-data2.txt");
+    let missing = dir.join("facade-data-missing.txt");
     let source = r#"use std::fs::File;
 use std::fs::close;
+use std::fs::exists;
 use std::fs::IoErr;
 use std::fs::OpenErr;
 use std::fs::SeekFrom;
 
-pub fn main(cap: &Cap[fs]) -> i64 eff(fs) cost(time <= 1024, work <= 1024, mem <= 1024) {
+pub fn main(cap: &Cap[fs]) -> i64 eff(fs) cost(time <= 4000000, work <= 4000000, mem <= 4000000) {
     let mut w: own File = match File::create("__PATH__", cap) {
         Ok(f) => f,
         Err(OpenErr::Failed) => { return -1i64; }
@@ -574,6 +581,17 @@ pub fn main(cap: &Cap[fs]) -> i64 eff(fs) cost(time <= 1024, work <= 1024, mem <
     let b3: u8 = if view.len() > 3u64 { view[3u64] } else { 0u8 };
     let ok = nr == 4u64 && pos == 4u64 && view.len() == 4u64
         && b0 == 65u8 && b1 == 66u8 && b2 == 67u8 && b3 == 68u8;
+    let mut tail_len: u64 = 0u64;
+    let mut tail0: u8 = 0u8;
+    match r.read_to_end(cap) {
+        Ok(v) => {
+            tail_len = v.len();
+            if v.len() > 0u64 { tail0 = v[0u64]; }
+            v.free();
+        }
+        Err(IoErr::Failed) => { tail_len = 0u64; }
+        Err(IoErr::UnexpectedEof) => { tail_len = 0u64; }
+    }
     dst.free();
     let mut closed2: bool = false;
     let cres2 = close(r, cap);
@@ -582,9 +600,37 @@ pub fn main(cap: &Cap[fs]) -> i64 eff(fs) cost(time <= 1024, work <= 1024, mem <
         Err(IoErr::Failed) => { closed2 = false; }
         Err(IoErr::UnexpectedEof) => { closed2 = false; }
     }
-    if ok && closed2 { 42i64 } else { -10i64 }
-}
-"#
+    let mut hb: own ByteBuf[4] = ByteBuf::new();
+    match hb.try_push(90u8) { Ok(_) => {} Err(_) => {} }
+    match hb.try_push(91u8) { Ok(_) => {} Err(_) => {} }
+    let hv = hb.as_bytes();
+    let mut wrok: bool = false;
+    match std::fs::write("__PATH2__", hv, cap) {
+        Ok(_) => { wrok = true; }
+        Err(IoErr::Failed) => { wrok = false; }
+        Err(IoErr::UnexpectedEof) => { wrok = false; }
+    }
+    hb.free();
+    let mut hlen: u64 = 0u64;
+    let mut hb0: u8 = 0u8;
+    let mut hb1: u8 = 0u8;
+    match std::fs::read("__PATH2__", cap) {
+        Ok(v) => {
+            hlen = v.len();
+            if v.len() > 0u64 { hb0 = v[0u64]; }
+            if v.len() > 1u64 { hb1 = v[1u64]; }
+            v.free();
+        }
+        Err(IoErr::Failed) => { hlen = 0u64; }
+        Err(IoErr::UnexpectedEof) => { hlen = 0u64; }
+    }
+    let ex1: bool = exists("__PATH2__", cap);
+    let ex0: bool = exists("__PATH3__", cap);
+    let helpers_ok = wrok && hlen == 2u64 && hb0 == 90u8 && hb1 == 91u8 && ex1 && !ex0;
+    if ok && closed2 && tail_len == 1u64 && tail0 == 69u8 && helpers_ok { 42i64 } else { -10i64 }
+}"#
+    .replace("__PATH3__", missing.to_str().unwrap())
+    .replace("__PATH2__", data2.to_str().unwrap())
     .replace("__PATH__", data.to_str().unwrap());
     std::fs::write(dir.join("src/main.lat"), source).unwrap();
     let manifest = dir.join("lat.toml");
@@ -603,26 +649,35 @@ pub fn main(cap: &Cap[fs]) -> i64 eff(fs) cost(time <= 1024, work <= 1024, mem <
     assert_eq!(run.stdout.trim(), "42", "VM leg");
     assert_eq!(
         std::fs::read(&data).unwrap(),
-        b"ABCDE",
-        "the VM leg wrote the file"
+        b"ABCDE".to_vec(),
+        "the VM leg wrote the first file"
+    );
+    assert_eq!(
+        std::fs::read(&data2).unwrap(),
+        b"Z[".to_vec(),
+        "the VM leg wrote the second file"
     );
 
-    // Eight crossings: open(create), write, fsync, close, open(read),
-    // read, lseek, close — the two `open` spellings are one bind.
+    // Twenty crossings: the File phase (create/write/fsync/close,
+    // open/read/lseek, the read_to_end reads, close) and the helper
+    // phase (write's create+write+close, read's open+read+close, both
+    // exists probes) — opens of the missing path cross too, its close
+    // does not.
     let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
-    assert_eq!(trace.matches("b1|").count(), 8, "trace:\n{trace}");
-    for symbol in ["open", "write", "fsync", "close", "read", "lseek"] {
+    assert_eq!(trace.matches("b1|").count(), 20, "trace:\n{trace}");
+    assert_eq!(trace.matches("b1|open|").count(), 6, "trace:\n{trace}");
+    assert_eq!(trace.matches("b1|close|").count(), 5, "trace:\n{trace}");
+    for symbol in ["write", "fsync", "read", "lseek"] {
         assert!(
             trace.contains(&format!("b1|{symbol}|")),
             "no {symbol} crossing:\n{trace}"
         );
     }
-    assert_eq!(trace.matches("b1|open|").count(), 2, "trace:\n{trace}");
-    assert_eq!(trace.matches("b1|close|").count(), 2, "trace:\n{trace}");
 
-    // Replay answers from the recording alone: with the data file gone it
-    // stays identical, and it does not recreate the file.
+    // Replay answers from the recording alone: with both data files
+    // gone it stays identical, and it recreates neither.
     std::fs::remove_file(&data).unwrap();
+    std::fs::remove_file(&data2).unwrap();
     let replay = lat(
         &dir,
         &[
@@ -635,6 +690,7 @@ pub fn main(cap: &Cap[fs]) -> i64 eff(fs) cost(time <= 1024, work <= 1024, mem <
     assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
     assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
     assert!(!data.exists(), "replay must not touch the filesystem");
+    assert!(!data2.exists(), "replay must not touch the filesystem");
 
     let exe = dir.join("fsfacade_native");
     let build = lat(
@@ -654,7 +710,12 @@ pub fn main(cap: &Cap[fs]) -> i64 eff(fs) cost(time <= 1024, work <= 1024, mem <
     assert_eq!(native.status.code(), Some(42), "native exit code");
     assert_eq!(
         std::fs::read(&data).unwrap(),
-        b"ABCDE",
-        "the native leg wrote the file"
+        b"ABCDE".to_vec(),
+        "the native leg wrote the first file"
+    );
+    assert_eq!(
+        std::fs::read(&data2).unwrap(),
+        b"Z[".to_vec(),
+        "the native leg wrote the second file"
     );
 }
