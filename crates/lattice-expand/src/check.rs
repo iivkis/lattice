@@ -30,7 +30,8 @@ use crate::name::{self, ModuleTree};
 use crate::types::TypeTable;
 use crate::visibility;
 use lattice_ast::diag::{Diagnostic, ErrorCode};
-use lattice_ast::surface::{FnDecl, Item, ItemKind};
+use lattice_ast::span::Span;
+use lattice_ast::surface::{FnDecl, ImplItem, Item, ItemKind, TraitItem};
 use lattice_core::{EffectCert, FfiBoundaryCert};
 use std::collections::BTreeMap;
 
@@ -99,8 +100,8 @@ pub struct Expansion {
 }
 
 impl Expansion {
-    /// All diagnostics, soundness errors first (§15.1.1 precedence).
-    pub fn all_diagnostics(&mut self) -> Vec<Diagnostic> {
+    #[cfg(test)]
+    fn all_diagnostics(&mut self) -> Vec<Diagnostic> {
         let mut all = self.diagnostics.clone();
         all.append(&mut self.policy.clone());
         all.sort_by(|a, b| {
@@ -333,22 +334,96 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
     // checker used to ignore it, so the function was checked exactly like a
     // safe one while claiming the oracle's trust. Refuse until §7.1 has
     // semantics (D-87, DIRECTION §10.5). `is_unsafe` was previously unread.
+    // The same hole existed on methods — an `unsafe` impl method (inherent
+    // or trait) and an `unsafe` trait declaration both dispatched as safe
+    // code — so all four sites refuse the same way now.
+    fn unsafe_diag(span: Span, site: &str) -> Diagnostic {
+        Diagnostic::new(
+            ErrorCode::RawEscape,
+            span,
+            format!(
+                "`unsafe` on {site} is §7.1 surface and this build has no \
+                 semantics for it (D-87): the body would be checked as ordinary safe \
+                 code, so the guarantee the keyword names would be claimed and not \
+                 proved. Remove the keyword; safe code needs no oracle"
+            ),
+        )
+        .with_subcode("RAW_ESCAPE")
+    }
     for item in &flat_items {
-        if let ItemKind::Fn(f) = &item.kind {
-            let is_unsafe = f.is_unsafe;
-            if is_unsafe {
-                ex.diagnostics.push(
-                    Diagnostic::new(
-                        ErrorCode::RawEscape,
-                        f.span,
-                        "`unsafe` on a function is §7.1 surface and this build has no \
-                         semantics for it (D-87): the body would be checked as ordinary safe \
-                         code, so the guarantee the keyword names would be claimed and not \
-                         proved. Remove the keyword; safe code needs no oracle",
-                    )
-                    .with_subcode("RAW_ESCAPE"),
-                );
+        match &item.kind {
+            ItemKind::Fn(f) if f.is_unsafe => {
+                ex.diagnostics.push(unsafe_diag(f.span, "a function"));
             }
+            ItemKind::Impl(imp) => {
+                for impl_item in &imp.items {
+                    if let ImplItem::Fn(f) = impl_item {
+                        if f.is_unsafe {
+                            ex.diagnostics.push(unsafe_diag(f.span, "an impl method"));
+                        }
+                    }
+                }
+            }
+            ItemKind::Trait(t) => {
+                for trait_item in &t.items {
+                    if let TraitItem::Fn(sig) = trait_item {
+                        if sig.is_unsafe {
+                            ex.diagnostics.push(unsafe_diag(sig.span, "a trait method"));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // §4.6.3/H-2: `async` on a trait method. The parser used to discard the
+    // prefix (`FnSig` had no field for it), so an async trait method was
+    // dispatched synchronously and the per-impl `Self::m::Fut` the spec
+    // names was claimed and not provided. There is no executor driver to
+    // poll such a future with (D-104), so both sites refuse loudly until
+    // there is (D-121). Inherent `async fn` methods are unaffected: they
+    // make futures (§4.6.2), and polling one is refused at the `.await`.
+    fn async_trait_diag(span: Span, declaration: bool) -> Diagnostic {
+        let site = if declaration {
+            "a trait method"
+        } else {
+            "a trait impl method"
+        };
+        Diagnostic::new(
+            ErrorCode::Name,
+            span,
+            format!(
+                "`async` on {site} is §4.6.3 surface and this build has no \
+                 executor driver for it (D-121, D-104): the method would be \
+                 dispatched synchronously, so the per-impl `Self::m::Fut` \
+                 §4.6.3 names would be claimed and not provided. Declare the \
+                 method sync; inherent `async fn` methods (§4.6.2) are unaffected"
+            ),
+        )
+        .with_subcode("ASYNC_TRAIT_UNSUPPORTED")
+    }
+    for item in &flat_items {
+        match &item.kind {
+            ItemKind::Trait(t) => {
+                for trait_item in &t.items {
+                    if let TraitItem::Fn(sig) = trait_item {
+                        if sig.is_async {
+                            ex.diagnostics.push(async_trait_diag(sig.span, true));
+                        }
+                    }
+                }
+            }
+            ItemKind::Impl(imp) if imp.trait_ref.is_some() => {
+                for impl_item in &imp.items {
+                    if let ImplItem::Fn(f) = impl_item {
+                        if f.is_async {
+                            ex.diagnostics.push(async_trait_diag(f.span, false));
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 

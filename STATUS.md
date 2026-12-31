@@ -259,8 +259,9 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
    D-62 закрыт для текущих примеров: парсер отвергает старую угловую форму FFI.
    `scope`, `for-in`,
    §14.10a/§14.11/§14.12, Appendix I и часть §11.1 остаются открытыми;
-   `async fn` в трейтах разбирается, но префикс отбрасывается и вызов
-   синхронно возвращает `Out` (D-121, SPEC Appendix J).
+   `async fn` в трейтах отвергается с `E1004/ASYNC_TRAIT_UNSUPPORTED`, а
+   `unsafe` на trait/impl-методах — с `E5001/RAW_ESCAPE` (D-121, D-87;
+   семантика §4.6.3 ждёт драйвер D-104, SPEC Appendix J).
    `TRAP_OP` реализован для undischarged checked
    `Add`/`Sub`/`Mul`/`Neg`; `DivZero`, `Cast`, `Index` и `Alloc` остаются вне
    операционной coverage (D-58). Величина сдвига отвергается на компиляции

@@ -148,27 +148,89 @@ fn an_unpolled_future_is_not_a_wrong_answer() {
 }
 
 #[test]
-fn async_trait_methods_are_currently_sync_methods() {
-    // D-121: §4.6.3/H-2 promise a per-impl `Self::m::Fut` and
-    // `E1004/ASYNC_TRAIT_*` checks. Today the trait `async` prefix is parsed
-    // and discarded (SPEC Appendix J), so the call below returns `Out`
-    // synchronously. When trait async gets real semantics — or is refused —
-    // this pin must change with DEVIATIONS D-121.
-    let src = "trait T {\n\
-               \x20 async fn m(&self, x: u64) -> u64;\n\
-               }\n\
-               struct S { x: u64 }\n\
-               impl T for S {\n\
-               \x20 async fn m(&self, x: u64) -> u64 { x + 1u64 }\n\
-               }\n\
-               fn main() -> u64 {\n\
-               \x20 let s = S { x: 0u64 };\n\
-               \x20 s.m(41u64)\n\
-               }\n";
-    let out = run("run", "trait-async", src);
+fn async_trait_methods_are_refused_not_silently_sync() {
+    // D-121: §4.6.3/H-2 promise a per-impl `Self::m::Fut`. There is no
+    // executor driver to poll it with (D-104), and the trait `async` prefix
+    // used to be parsed and discarded, so the call silently returned `Out`.
+    // What the build cannot keep, it now refuses by name: at the trait
+    // declaration and at an async impl of a sync trait method. When §4.6.3
+    // gets real semantics, this pin changes with DEVIATIONS D-121.
+    let decl = "trait T {
+    async fn m(&self, x: u64) -> u64;
+}
+struct S { x: u64 }
+impl T for S {
+    fn m(&self, x: u64) -> u64 { x + 1u64 }
+}
+fn main() -> u64 {
+    let s = S { x: 0u64 };
+    s.m(41u64)
+}
+";
+    let out = run("run", "trait-async-decl", decl);
     let t = text(&out);
-    assert!(out.status.success(), "trait async probe refused: {t}");
-    assert!(t.trim().ends_with("42"), "expected sync 42: {t}");
+    assert!(
+        !out.status.success(),
+        "trait async declaration accepted: {t}"
+    );
+    assert!(t.contains("E1004/ASYNC_TRAIT_UNSUPPORTED"), "got: {t}");
+
+    let imp = "trait T {
+    fn m(&self, x: u64) -> u64;
+}
+struct S { x: u64 }
+impl T for S {
+    async fn m(&self, x: u64) -> u64 { x + 1u64 }
+}
+fn main() -> u64 {
+    let s = S { x: 0u64 };
+    s.m(41u64)
+}
+";
+    let out = run("run", "trait-async-impl", imp);
+    let t = text(&out);
+    assert!(!out.status.success(), "async trait impl accepted: {t}");
+    assert!(t.contains("E1004/ASYNC_TRAIT_UNSUPPORTED"), "got: {t}");
+}
+
+#[test]
+fn unsafe_trait_and_impl_methods_are_refused_not_silently_safe() {
+    // D-87 refused free `unsafe fn`; the same keyword on a trait declaration
+    // or an impl method (inherent included) dispatched as safe code. All
+    // sites refuse as `E5001/RAW_ESCAPE` now.
+    let decl = "trait T {
+    unsafe fn m(&self, x: u64) -> u64;
+}
+struct S { x: u64 }
+impl T for S {
+    fn m(&self, x: u64) -> u64 { x + 1u64 }
+}
+fn main() -> u64 {
+    let s = S { x: 0u64 };
+    s.m(41u64)
+}
+";
+    let out = run("run", "trait-unsafe-decl", decl);
+    let t = text(&out);
+    assert!(
+        !out.status.success(),
+        "unsafe trait declaration accepted: {t}"
+    );
+    assert!(t.contains("E5001/RAW_ESCAPE"), "got: {t}");
+
+    let imp = "struct S { x: u64 }
+impl S {
+    unsafe fn m(&self, x: u64) -> u64 { x + 1u64 }
+}
+fn main() -> u64 {
+    let s = S { x: 0u64 };
+    s.m(41u64)
+}
+";
+    let out = run("run", "impl-unsafe-method", imp);
+    let t = text(&out);
+    assert!(!out.status.success(), "unsafe impl method accepted: {t}");
+    assert!(t.contains("E5001/RAW_ESCAPE"), "got: {t}");
 }
 
 #[test]
