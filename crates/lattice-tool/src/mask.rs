@@ -28,7 +28,6 @@ pub enum OpcodeFamily {
     Control,
     Fold,
     Par,
-    Future,
     Chor,
     Ffi,
     Ghost,
@@ -36,7 +35,7 @@ pub enum OpcodeFamily {
 
 impl OpcodeFamily {
     /// Every family, in bit order.
-    pub const ALL: [OpcodeFamily; 23] = [
+    pub const ALL: [OpcodeFamily; 22] = [
         OpcodeFamily::Arith,
         OpcodeFamily::Div,
         OpcodeFamily::Mod,
@@ -56,7 +55,6 @@ impl OpcodeFamily {
         OpcodeFamily::Control,
         OpcodeFamily::Fold,
         OpcodeFamily::Par,
-        OpcodeFamily::Future,
         OpcodeFamily::Chor,
         OpcodeFamily::Ffi,
         OpcodeFamily::Ghost,
@@ -87,7 +85,6 @@ impl OpcodeFamily {
             OpcodeFamily::Control => "control",
             OpcodeFamily::Fold => "fold",
             OpcodeFamily::Par => "par",
-            OpcodeFamily::Future => "future",
             OpcodeFamily::Chor => "chor",
             OpcodeFamily::Ffi => "ffi",
             OpcodeFamily::Ghost => "ghost",
@@ -136,7 +133,6 @@ impl OpcodeFamily {
             }
             "fold" | "fold_next" | "fold_done" => OpcodeFamily::Fold,
             "par_join" | "par" => OpcodeFamily::Par,
-            "future_new" | "poll" | "spawn" | "join" | "cancel" | "future" => OpcodeFamily::Future,
             "send" | "send_tag" | "chor" => OpcodeFamily::Chor,
             "ffi_call" | "cap_check" | "ffi" => OpcodeFamily::Ffi,
             "assert" | "ghost" => OpcodeFamily::Ghost,

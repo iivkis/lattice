@@ -1042,21 +1042,6 @@ pub const OPCODE_FAMILIES: &[OpcodeFamilyInfo] = &[
         llvm: "join (threads/tasks/sequential)",
     },
     OpcodeFamilyInfo {
-        family: "future_new",
-        obligations: "capture certs only (no execution)",
-        llvm: "state struct construction",
-    },
-    OpcodeFamilyInfo {
-        family: "poll",
-        obligations: "segment totality",
-        llvm: "state machine dispatch",
-    },
-    OpcodeFamilyInfo {
-        family: "spawn",
-        obligations: "StrandCert: 'static + Send, token confinement",
-        llvm: "call __lat_spawn",
-    },
-    OpcodeFamilyInfo {
         family: "send",
         obligations: "chor locality, escrow linearity",
         llvm: "call transport",
