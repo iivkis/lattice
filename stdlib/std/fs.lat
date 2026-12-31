@@ -1,0 +1,172 @@
+//! `std::fs` — the filesystem facade (SPEC §12.2 *Filesystem and paths*):
+//! `File` over the sealed descriptor surface of `std::sys::fs`.
+//!
+//! The facade split of §12.2: this module declares no bind of its own.
+//! Every syscall goes through `std::sys::fs`, so when the `Cap[k]`
+//! elaboration lands (D-119) the sys side is substituted underneath this
+//! surface and nothing here moves — exactly the seam the `std::sim::fs`
+//! provider answers from the other side.
+//!
+//! Measured deviations from the SPEC text, all forced by what the sys
+//! layer can cross today and all value-preserving:
+//!
+//! * The error enums carry no errno kind. `OpenErr` has the one variant
+//!   `Failed`, and `IoErr` answers `Failed` for every syscall refusal
+//!   (plus `UnexpectedEof`, which the facade itself detects). Reading
+//!   `errno` needs a pointer-returning bind the VM host cannot spell back
+//!   into the arena yet, so the kind waits for that crossing instead of
+//!   being guessed from the return value.
+//! * `File` does not yet implement the `Read`/`Write`/`Seek` traits. The
+//!   trait methods take no `&Cap[fs]` (SPEC §12.2 spelling), and until the
+//!   `Cap[k]` elaboration lands (D-119 step 1) the cap is threaded
+//!   explicitly through the inherent methods below — the
+//!   `std::time::Instant::elapsed(&self, cap)` precedent. The trait impls
+//!   land with the elaboration; the methods here are the half it binds.
+//! * Closing is the module function `fs::close(own f, cap)`, not the
+//!   method `File::close(own self, cap)`: in this build the result of an
+//!   own-receiver method call loses its closed erased layout before the
+//!   caller's match (E2001 demands a wildcard the erasure then refuses,
+//!   E5006). The free-function spelling keeps the same consumption
+//!   discipline; see its doc comment.
+//!
+//! Not yet in this module, by design order (the `Path`/`Metadata` inventory
+//! needs `stat`- and directory-shaped binds, and buffering belongs to the
+//! `std::io` step): `Path`/`PathBuf`, `Metadata`, the `fs::read` /
+//! `fs::write` path helpers, `read_dir`, `BufReader`/`BufWriter`.
+
+/// Why an open failed. One variant today — see the file header for the
+/// errno(kind) deviation this records honestly instead of hiding.
+pub enum OpenErr { Failed }
+
+/// The result of an open: a `File` to own, or why there is none — spelled
+/// once, as the module's repeated composite type (§12.4 `TYPE_REPEAT`).
+pub type ResultOwnFileOpenErr = Result[own File, OpenErr];
+
+/// Why a descriptor operation failed.
+pub enum IoErr {
+    /// The syscall refused (any cause — see the header on errno kinds).
+    Failed,
+    /// The operation needed more bytes than the stream had left. Produced
+    /// by the facade's own counting, never by a syscall.
+    UnexpectedEof,
+}
+
+/// The result of a byte-counting descriptor operation — spelled once, as
+/// the module's repeated composite type (§12.4 `TYPE_REPEAT`).
+pub type ResultU64IoErr = Result[u64, IoErr];
+
+/// The result of a descriptor operation with nothing to count — spelled
+/// once, as the module's repeated composite type (§12.4 `TYPE_REPEAT`).
+pub type ResultIoErr = Result[(), IoErr];
+
+/// The anchor a `File::seek` counts its offset from.
+pub enum SeekFrom {
+    /// `offset` bytes from the start of the file.
+    Start(u64),
+    /// `offset` bytes from the current position (signed).
+    Current(i64),
+    /// `offset` bytes from the end of the file (signed).
+    End(i64),
+}
+
+/// An open file descriptor (SPEC §12.2): the `own` token a program reads
+/// through, writes through, seeks and finally closes. Linear by its
+/// `own` bindings at every use site; `close` consumes it, so a descriptor
+/// cannot be closed twice or used after closing by construction.
+///
+/// No `#[example]` on the type: every way to obtain a `File` splices the
+/// sys bind blocks, and a program that calls one is refused under
+/// default-options analysis (E5003 — see `std::sys`). The executing form
+/// is regression-tested in `bind_execution::fs_facade_executes_over_sys`.
+pub struct File { fd: i32 }
+
+impl File {
+    /// Open `path` for reading. `Err(OpenErr::Failed)` when the open is
+    /// refused for any reason (missing file, permission, …).
+    fn open(path: &str, cap: &Cap[fs]) -> ResultOwnFileOpenErr
+        eff(fs) cost(time <= 64, work <= 64, mem <= 64)
+    {
+        let fd = std::sys::fs::open_ro(cap, path);
+        if fd >= 0i32 { Ok(File { fd: fd }) } else { Err(OpenErr::Failed) }
+    }
+
+    /// Open `path` for writing, creating it if needed and truncating it
+    /// if it exists. `Err(OpenErr::Failed)` when the open is refused.
+    fn create(path: &str, cap: &Cap[fs]) -> ResultOwnFileOpenErr
+        eff(fs) cost(time <= 64, work <= 64, mem <= 64)
+    {
+        let fd = std::sys::fs::open_create(cap, path);
+        if fd >= 0i32 { Ok(File { fd: fd }) } else { Err(OpenErr::Failed) }
+    }
+
+    /// Read up to `buf.len()` bytes into `buf`: the count read (`0` at end
+    /// of file — an answer, not an error), or why the read failed.
+    fn read(&mut self, buf: &mut [u8], cap: &Cap[fs]) -> ResultU64IoErr
+        eff(fs) cost(time <= 64, work <= 64, mem <= 64)
+    {
+        let n = std::sys::fs::read_into(cap, self.fd, buf);
+        if n >= 0i64 { Ok(n as u64) } else { Err(IoErr::Failed) }
+    }
+
+    /// Write `buf`: the count written. A short count is possible — the
+    /// descriptor is not obliged to take every byte in one call — so a
+    /// caller that must write all of `buf` loops on this answer (the
+    /// `write_all` io helper lands with the trait step).
+    fn write(&mut self, buf: &[u8], cap: &Cap[fs]) -> ResultU64IoErr
+        eff(fs) cost(time <= 64, work <= 64, mem <= 64)
+    {
+        let n = std::sys::fs::write_from(cap, self.fd, buf);
+        if n >= 0i64 { Ok(n as u64) } else { Err(IoErr::Failed) }
+    }
+
+    /// Move the file position to `pos`: the new position, or `Failed`
+    /// (including a `Start` offset past the largest representable one,
+    /// which no syscall is asked to answer).
+    fn seek(&mut self, pos: SeekFrom, cap: &Cap[fs]) -> ResultU64IoErr
+        eff(fs) cost(time <= 64, work <= 64, mem <= 64)
+    {
+        let (offset, whence) = match pos {
+            SeekFrom::Start(o) => {
+                if o <= 9223372036854775807u64 { (o as i64, 0i32) } else { (0i64, -1i32) }
+            }
+            SeekFrom::Current(d) => (d, 1i32),
+            SeekFrom::End(d) => (d, 2i32),
+        };
+        if whence < 0i32 {
+            Err(IoErr::Failed)
+        } else {
+            let p = std::sys::fs::seek_to(cap, self.fd, offset, whence);
+            if p >= 0i64 { Ok(p as u64) } else { Err(IoErr::Failed) }
+        }
+    }
+
+    /// Flush this file's data and metadata to the device.
+    fn sync_all(&self, cap: &Cap[fs]) -> ResultIoErr
+        eff(fs) cost(time <= 64, work <= 64, mem <= 64)
+    {
+        if std::sys::fs::sync_fd(cap, self.fd) == 0i32 {
+            Ok(())
+        } else {
+            Err(IoErr::Failed)
+        }
+    }
+
+}
+
+/// Close `f`'s descriptor, consuming the `File`: afterwards there is
+/// nothing left to use, which is the point — a second close or a read
+/// past this line does not typecheck (E3001). A module function rather
+/// than the method `File::close(own self, …)`: the result of an
+/// own-receiver method call does not carry its closed erased layout to
+/// the caller's match in this build (E2001 without a wildcard, E5006
+/// with one), so the consuming form is spelled where the layout survives
+/// — the third measured deviation, recorded here until that erasure path
+/// is repaired. The destructure is the consumption: it hands the
+/// descriptor out and leaves no `File` behind to leak or reuse.
+pub fn close(f: own File, cap: &Cap[fs]) -> ResultIoErr
+    eff(fs) cost(time <= 64, work <= 64, mem <= 64)
+{
+    let File { fd } = f;
+    let rc = std::sys::fs::close_fd(cap, fd);
+    if rc == 0i32 { Ok(()) } else { Err(IoErr::Failed) }
+}

@@ -231,7 +231,19 @@ extern "C" { fn probe_read() -> c_int eff(fs) cost(time <= 10, work <= 10, mem =
    сворачивал чтение payload'а `Option[Duration]` в poison — регрессии:
    `bind_execution::time_facade_executes_over_sys`,
    `emit::tests::an_escaping_construct_is_heap_allocated_not_stack`).
-   Фасад `std::fs` — следующая посадка того же пункта.
+   **Фасад `std::fs` посажен (2026-12-31):** `stdlib/std/fs.lat` —
+   `File::open`/`create`/`read`/`write`/`seek`/`sync_all` (SPEC §12.2)
+   поверх запечатанной `std::sys::fs` (`open`/`read`/`write`/`close`/
+   `lseek`/`fsync`-bind'ы); первые bind'ы фасада с буферами — слайс-аргумент
+   пересекает как адрес на обеих ногах (VM снапшотит и записывает обратно,
+   native достаёт поле `ptr` слайс-значения), закалённые probe-прогонами.
+   Три записанных отклонения: ошибки без errno-kind'а (`Failed` —
+   `errno` требует pointer-returning bind); `Read`/`Write`/`Seek`-impl'ы
+   ждут элаборации cap'а; закрытие — функция модуля `fs::close(own f, cap)`,
+   потому что результат own-self-метода теряет закрытый erased layout у
+   матче вызывающего (E2001/E5006). Регрессия —
+   `bind_execution::fs_facade_executes_over_sys` (VM/native 42, replay
+   идентичен по 8 bind-записям без файла данных).
 1. **Провайдер как значение** — `std::sim` для того, что уже исполняется
    (сделано в этом срезе: `clock`, `rand`).
 2. **Линковка библиотечного типа и его `impl`** — сделано; это была отдельная

@@ -101,6 +101,17 @@ const EXAMPLE_BLOCKED: &[(&str, &str)] = &[
     ("std::sys::clock::now_nanos", "D-119/D-105"),
     ("std::sys::clock::now_sec", "D-119/D-105"),
     ("std::sys::clock::wall_clock", "D-119/D-105"),
+    ("std::sys::fs::open_ro", "D-119/D-105"),
+    ("std::sys::fs::open_create", "D-119/D-105"),
+    ("std::sys::fs::read_into", "D-119/D-105"),
+    ("std::sys::fs::write_from", "D-119/D-105"),
+    ("std::sys::fs::close_fd", "D-119/D-105"),
+    ("std::sys::fs::seek_to", "D-119/D-105"),
+    ("std::sys::fs::sync_fd", "D-119/D-105"),
+    // `std::fs::close` is a module function (see its doc comment in
+    // `stdlib/std/fs.lat`), so unlike the inherent `File` methods it is
+    // enumerated here: its example would splice the sys bind blocks.
+    ("std::fs::close", "D-119/D-105"),
 ];
 
 /// Every public function has an `#[example]` — the §12.4 half that makes

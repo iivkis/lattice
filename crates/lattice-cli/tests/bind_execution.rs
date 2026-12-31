@@ -483,3 +483,178 @@ fn time_facade_executes_over_sys() {
     let native = Command::new(&exe).output().unwrap();
     assert_eq!(native.status.code(), Some(42), "native exit code");
 }
+
+/// D-119 step 0 continued: the `std::fs` facade over `std::sys::fs`
+/// executes on both legs — create/write/sync/close, then open/read/seek/
+/// close, with the bytes read back matching the bytes written. This is
+/// the first facade whose binds carry buffers: `read`/`write` cross as
+/// slice addresses on both legs (the VM snapshots the arena bytes and
+/// writes the `read` back out; the native leg extracts the pointer field
+/// of the slice value), and the trace replay answers from the recording
+/// with the data file deleted. Closing goes through the module function
+/// `std::fs::close` — an own-receiver method's result loses its closed
+/// layout at the caller's match (see `stdlib/std/fs.lat`).
+#[test]
+fn fs_facade_executes_over_sys() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("fs-facade");
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"fsfacade\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n",
+    )
+    .unwrap();
+    let data = dir.join("facade-data.txt");
+    let source = r#"use std::fs::File;
+use std::fs::close;
+use std::fs::IoErr;
+use std::fs::OpenErr;
+use std::fs::SeekFrom;
+
+pub fn main(cap: &Cap[fs]) -> i64 eff(fs) cost(time <= 1024, work <= 1024, mem <= 1024) {
+    let mut w: own File = match File::create("__PATH__", cap) {
+        Ok(f) => f,
+        Err(OpenErr::Failed) => { return -1i64; }
+    };
+    let mut src: own ByteBuf[8] = ByteBuf::new();
+    match src.try_push(65u8) { Ok(_) => {} Err(_) => {} }
+    match src.try_push(66u8) { Ok(_) => {} Err(_) => {} }
+    match src.try_push(67u8) { Ok(_) => {} Err(_) => {} }
+    match src.try_push(68u8) { Ok(_) => {} Err(_) => {} }
+    match src.try_push(69u8) { Ok(_) => {} Err(_) => {} }
+    let sv = src.as_bytes();
+    let mut nw: u64 = 0u64;
+    match w.write(sv, cap) {
+        Ok(n) => { nw = n; }
+        Err(IoErr::Failed) => { nw = 0u64; }
+        Err(IoErr::UnexpectedEof) => { nw = 0u64; }
+    }
+    src.free();
+    let mut synced: bool = false;
+    match w.sync_all(cap) {
+        Ok(_) => { synced = true; }
+        Err(IoErr::Failed) => { synced = false; }
+        Err(IoErr::UnexpectedEof) => { synced = false; }
+    }
+    let mut closed: bool = false;
+    let cres = close(w, cap);
+    match cres {
+        Ok(_) => { closed = true; }
+        Err(IoErr::Failed) => { closed = false; }
+        Err(IoErr::UnexpectedEof) => { closed = false; }
+    }
+    if nw != 5u64 || !synced || !closed {
+        return -4i64;
+    }
+    let mut r: own File = match File::open("__PATH__", cap) {
+        Ok(f) => f,
+        Err(OpenErr::Failed) => { return -5i64; }
+    };
+    let mut dst: own ByteBuf[8] = ByteBuf::new();
+    match dst.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+    match dst.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+    match dst.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+    match dst.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+    let dv = dst.as_mut_bytes();
+    let mut nr: u64 = 0u64;
+    match r.read(dv, cap) {
+        Ok(n) => { nr = n; }
+        Err(IoErr::Failed) => { nr = 0u64; }
+        Err(IoErr::UnexpectedEof) => { nr = 0u64; }
+    }
+    let mut pos: u64 = 0u64;
+    match r.seek(SeekFrom::Current(0i64), cap) {
+        Ok(p) => { pos = p; }
+        Err(IoErr::Failed) => { pos = 0u64; }
+        Err(IoErr::UnexpectedEof) => { pos = 0u64; }
+    }
+    let view = dst.as_bytes();
+    let b0: u8 = if view.len() > 0u64 { view[0u64] } else { 0u8 };
+    let b1: u8 = if view.len() > 1u64 { view[1u64] } else { 0u8 };
+    let b2: u8 = if view.len() > 2u64 { view[2u64] } else { 0u8 };
+    let b3: u8 = if view.len() > 3u64 { view[3u64] } else { 0u8 };
+    let ok = nr == 4u64 && pos == 4u64 && view.len() == 4u64
+        && b0 == 65u8 && b1 == 66u8 && b2 == 67u8 && b3 == 68u8;
+    dst.free();
+    let mut closed2: bool = false;
+    let cres2 = close(r, cap);
+    match cres2 {
+        Ok(_) => { closed2 = true; }
+        Err(IoErr::Failed) => { closed2 = false; }
+        Err(IoErr::UnexpectedEof) => { closed2 = false; }
+    }
+    if ok && closed2 { 42i64 } else { -10i64 }
+}
+"#
+    .replace("__PATH__", data.to_str().unwrap());
+    std::fs::write(dir.join("src/main.lat"), source).unwrap();
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+    assert_eq!(
+        std::fs::read(&data).unwrap(),
+        b"ABCDE",
+        "the VM leg wrote the file"
+    );
+
+    // Eight crossings: open(create), write, fsync, close, open(read),
+    // read, lseek, close — the two `open` spellings are one bind.
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(trace.matches("b1|").count(), 8, "trace:\n{trace}");
+    for symbol in ["open", "write", "fsync", "close", "read", "lseek"] {
+        assert!(
+            trace.contains(&format!("b1|{symbol}|")),
+            "no {symbol} crossing:\n{trace}"
+        );
+    }
+    assert_eq!(trace.matches("b1|open|").count(), 2, "trace:\n{trace}");
+    assert_eq!(trace.matches("b1|close|").count(), 2, "trace:\n{trace}");
+
+    // Replay answers from the recording alone: with the data file gone it
+    // stays identical, and it does not recreate the file.
+    std::fs::remove_file(&data).unwrap();
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+    assert!(!data.exists(), "replay must not touch the filesystem");
+
+    let exe = dir.join("fsfacade_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+    assert_eq!(
+        std::fs::read(&data).unwrap(),
+        b"ABCDE",
+        "the native leg wrote the file"
+    );
+}

@@ -86,3 +86,110 @@ pub mod clock {
         if rc == 0i32 { ts.tv_sec } else { -1i64 }
     }
 }
+
+/// The system filesystem: descriptor I/O from POSIX (`open`/`read`/`write`/
+/// `close`/`lseek`/`fsync`). This is the executable half the `std::fs`
+/// facade is built over, exactly as `clock` stands under `std::time`:
+/// raw descriptor numbers and byte counts here, `File` and error enums
+/// there. The numbers are the host ABI (`O_RDONLY` is `0`, the create
+/// triple `577` below is `O_WRONLY|O_CREAT|O_TRUNC` = `01|0100|01000`
+/// octal, mode `0666` octal is `438`); the facade never spells them.
+pub mod fs {
+    #[bind(lib = "c", header = "fcntl.h", cap = "fs")]
+    extern "C" {
+        // `open` is variadic in C; the three-argument spelling used here
+        // (path, flags, mode) is the form every call in this module makes,
+        // and the mode argument is simply unread when the flags do not
+        // create. The header preflight accepts the fixed prototype against
+        // the variadic declaration (a warning there, never a wrong call:
+        // both spellings put the same three words in the same registers).
+        fn open(path: &str, flags: i32, mode: u32) -> i32;
+    }
+
+    #[bind(lib = "c", header = "unistd.h", cap = "fs")]
+    extern "C" {
+        fn read(fd: i32, buf: &mut [u8], count: u64) -> i64;
+        fn write(fd: i32, buf: &[u8], count: u64) -> i64;
+        fn close(fd: i32) -> i32;
+        fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+        fn fsync(fd: i32) -> i32;
+    }
+
+    /// Open `path` read-only. The descriptor, or `-1` when the open failed
+    /// (the errno kind is not crossed — see the `std::fs` header).
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn open_ro(cap: &Cap[fs], path: &str) -> i32
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        open(path, 0i32, 0u32)
+    }
+
+    /// Open `path` for writing, creating it if needed and truncating it if
+    /// it exists (mode `0666` subject to the process umask). The descriptor,
+    /// or `-1` when the open failed.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn open_create(cap: &Cap[fs], path: &str) -> i32
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        open(path, 577i32, 438u32)
+    }
+
+    /// Read up to `buf.len()` bytes from `fd` into `buf`: the byte count
+    /// (`0` at end of file), or `-1` on error.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn read_into(cap: &Cap[fs], fd: i32, buf: &mut [u8]) -> i64
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        read(fd, buf, buf.len())
+    }
+
+    /// Write `buf` to `fd`: the byte count written (possibly short), or
+    /// `-1` on error.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn write_from(cap: &Cap[fs], fd: i32, buf: &[u8]) -> i64
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        write(fd, buf, buf.len())
+    }
+
+    /// Close `fd`: `0` on success, `-1` on error.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn close_fd(cap: &Cap[fs], fd: i32) -> i32
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        close(fd)
+    }
+
+    /// Move `fd`'s position by `offset` under `whence` (`0` from the start,
+    /// `1` from the current position, `2` from the end): the new position,
+    /// or `-1` on error.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn seek_to(cap: &Cap[fs], fd: i32, offset: i64, whence: i32) -> i64
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        lseek(fd, offset, whence)
+    }
+
+    /// Flush `fd`'s data and metadata to the device: `0` on success, `-1`
+    /// on error.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn sync_fd(cap: &Cap[fs], fd: i32) -> i32
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        fsync(fd)
+    }
+}

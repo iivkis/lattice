@@ -2858,20 +2858,19 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             }
             // A bind call crosses to the C symbol (§7.2, D-105): declare it
             // once from the bind table and call it by its own name, not the
-            // mangled internal one. Slice-shaped arguments and multi-result
-            // binds have no C spelling on this leg yet and are refused here
-            // rather than emitted as a plausible-looking wrong call.
+            // mangled internal one. A slice *parameter* crosses as its
+            // address — the spelling carries the length as an explicit count
+            // parameter, exactly as the C prototype does — while a slice
+            // *result* or a multi-result bind has no such spelling and is
+            // refused here rather than emitted as a plausible-looking wrong
+            // call.
             let bind = e.binds.get(target).cloned();
             if let Some(bf) = &bind {
-                let bad_shape = bf.rets.len() > 1
-                    || bf
-                        .params
-                        .iter()
-                        .chain(bf.rets.iter())
-                        .any(|t| matches!(t, LirTy::Slice { .. }));
+                let bad_shape =
+                    bf.rets.len() > 1 || bf.rets.iter().any(|t| matches!(t, LirTy::Slice { .. }));
                 if bad_shape {
                     e.fail(format!(
-                        "bind `{}` has a slice/multi-result signature the native backend cannot spell yet",
+                        "bind `{}` has a slice-result/multi-result signature the native backend cannot spell yet",
                         bf.name
                     ));
                     return;
@@ -2881,7 +2880,17 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     .first()
                     .map(ir_ty)
                     .unwrap_or_else(|| "void".to_string());
-                let params: Vec<String> = bf.params.iter().map(ir_ty).collect();
+                let params: Vec<String> = bf
+                    .params
+                    .iter()
+                    .map(|t| {
+                        if matches!(t, LirTy::Slice { .. }) {
+                            "ptr".to_string()
+                        } else {
+                            ir_ty(t)
+                        }
+                    })
+                    .collect();
                 let refs: Vec<&str> = params.iter().map(|s| s.as_str()).collect();
                 e.declare(&bf.symbol, &ret, &refs);
             }
@@ -2956,6 +2965,18 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                         a.push(format!("{} %v{temp}", llvm_struct_name(name)));
                         continue;
                     }
+                }
+                if bind.is_some() && matches!(ty, LirTy::Slice { .. }) {
+                    // The declaration above spelled this parameter `ptr`;
+                    // the slice value itself is a `{ptr, i64}` pair, so the
+                    // call passes its address field (see `operand_ptr`).
+                    let Some(tag) = e.fresh_temp() else {
+                        e.fail("no fresh temporary for a bind slice argument");
+                        return;
+                    };
+                    let p = operand_ptr(e, *x, &tag.to_string());
+                    a.push(format!("ptr {p}"));
+                    continue;
                 }
                 a.push(format!("{} %v{x}", ir_ty(ty)));
             }
