@@ -197,10 +197,11 @@ fn a_name_that_is_not_in_the_table_is_not_found() {
 }
 
 #[test]
-fn the_seventh_rule_still_binds_a_root_that_provides() {
-    // The lift is not a licence: a call whose target declares `eff(fs)` and is
-    // *not* a method of the provider trait is `PROVIDER_LEAK`, or the clause
-    // would simply hand the root the real filesystem (§2a).
+fn a_root_cannot_conjure_an_effect_it_has_no_value_for() {
+    // Under elaboration (§2) there is no token to lift and nothing to scan:
+    // `touch` declares `eff(fs)` with no `&Cap[fs]` in scope — no value of
+    // the kind reaches it, provider-instantiated or not — so the refusal
+    // is the ordinary `CAP_MISSING` on `touch` itself, at its declaration.
     let src = "use std::sim::fs::Fs;
 use std::sim::fs::drop_mem;
 use std::sim::fs::file;
@@ -225,7 +226,8 @@ pub fn main() -> u8
 }
 ";
     let out = text(&check(&program("leak", src)));
-    assert!(out.contains("E3005/PROVIDER_LEAK"), "{out}");
+    assert!(out.contains("E3005/CAP_MISSING"), "{out}");
+    assert!(out.contains("no `&Cap` in scope"), "{out}");
 }
 
 #[test]

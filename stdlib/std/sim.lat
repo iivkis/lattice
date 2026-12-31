@@ -23,9 +23,11 @@
 //! `net` and `stdio` are not here yet; that is `DEVIATIONS.md` D-119, not a
 //! silent omission.
 //!
-//! Three limits are worth knowing before reading `fs`: a provider is reached
-//! through a constructor (`mem`, `fixed`, `seeded`) because a program names a
-//! library *type* only in a `provides` clause; the table is four fields rather
+//! Three limits are worth knowing before reading `fs`: a provider value is
+//! built through a constructor (`mem`, `fixed`, `seeded`) and, under a
+//! root's `provides(k = …)`, passed wherever `&Cap[k]` is declared — that
+//! elaboration is what makes the borrow check (`docs/TESTABILITY.md` §2);
+//! the table is four fields rather
 //! than an `Arr[Entry, 4]` because an executor cannot yet run an aggregate whose
 //! element holds a string constant; and `Mem` is a one-shot value (`own`), given
 //! back with `drop_mem`, because it owns the four vectors that hold the content.

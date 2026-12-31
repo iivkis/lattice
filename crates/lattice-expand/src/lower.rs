@@ -8503,6 +8503,11 @@ impl<'a> Lowerer<'a> {
                 Some(t) => self.subst_self(t),
                 None => self.self_ty.clone().unwrap_or_else(|| Type::unit(p.span)),
             };
+            // `Cap[k]` elaboration: the binding, the Core parameter type
+            // and therefore the content hash all carry the concrete
+            // provider type of this instantiation, never the family name
+            // (`docs/TESTABILITY.md` §2 rule 4).
+            let ty = self.table.elaborate(&ty);
             let name = match p.named() {
                 Some(n) => n.name.clone(),
                 None => match &p.kind {
@@ -8716,7 +8721,10 @@ impl<'a> Lowerer<'a> {
             hash: lattice_ast::hash::Hash::zero(),
             name: self.fn_name.clone(),
             params: self.params.clone(),
-            rets: self.rets.clone(),
+            // Return types elaborate with the parameters: two
+            // instantiations differing only in a provider must not share
+            // a `#H` (`docs/TESTABILITY.md` §2 rule 4).
+            rets: self.rets.iter().map(|t| self.table.elaborate(t)).collect(),
             entry,
             regions: std::mem::take(&mut self.regions),
             kind,
@@ -17542,6 +17550,22 @@ impl<'a> Lowerer<'a> {
     }
 
     fn types_match(&self, a: &Type, b: &Type) -> bool {
+        // `Cap[k]` elaboration (`docs/TESTABILITY.md` §2): equality is
+        // decided on the concrete types of this instantiation, so a
+        // provider value satisfies a `&Cap[k]` parameter exactly when the
+        // kind elaborated to its type here — and never in the sys
+        // instantiation, where the map is empty and `&Cap[k]` means the
+        // sealed token. Elaboration is idempotent (no `Cap[k]` remains),
+        // so the recursive calls below re-enter harmlessly.
+        if !self.table.cap_elaboration.is_empty() {
+            let ea = self.table.elaborate(a);
+            let eb = self.table.elaborate(b);
+            return self.types_match_inner(&ea, &eb);
+        }
+        self.types_match_inner(a, b)
+    }
+
+    fn types_match_inner(&self, a: &Type, b: &Type) -> bool {
         if self.unknown_type(a)
             || self.unknown_type(b)
             || matches!(a.kind, TypeKind::Never)

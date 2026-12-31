@@ -1,17 +1,17 @@
 //! `provides(k = P)` — a root names what serves a capability kind
-//! (`docs/TESTABILITY.md` §2a, SPEC §4.4).
+//! (`docs/TESTABILITY.md` §2, SPEC §4.4).
 //!
-//! A capability in LATTICE is a permission, and the only door to the real world
-//! is the linear `&Cap[k]` token: a `#[bind(cap = "k")]` primitive takes its
-//! capability from the block attribute, so *anything that holds the token can
-//! call it* — and anything that does not, cannot. Measured (`docs/TESTABILITY.md`
-//! §2a): `fn touch() eff(fs) { probe_read() }` is `E3005/CAP_MISSING`, the same
-//! body with `cap: &Cap[fs]` is accepted.
-//!
-//! `provides` is therefore allowed to lift the token requirement **only** when the
-//! root can reach the kind no other way. These tests pin both halves: the clause
-//! discharges `eff(k)` at a root, and every way of using the clause to slip past
-//! the provider is a rejection with its own subcode.
+//! `Cap[k]` is the handler instance of the kind, elaborated per expansion:
+//! by default it is the sealed sys token (entry supplies it, and the only
+//! way to hold one is to declare the parameter), and `provides(k = P)` on a
+//! root elaborates it to `P` instead — the root builds the provider value
+//! and passes it wherever `&Cap[k]` is declared, and the borrow checks
+//! precisely because it elaborated to that type. A `#[bind(cap = "k")]`
+//! primitive needs the *sys* elaboration, so in a provider instantiation
+//! calling one is `E3005/CAP_MISSING` at the call site: reaching the world
+//! around the provider is unrepresentable, not scanned for. These tests pin
+//! the clause's rejections and the elaboration itself (execution through a
+//! helper written once over `&Cap[k]`, and the provider entering `#H`).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -189,32 +189,95 @@ fn a_provider_trait_may_not_take_the_token_it_provides() {
 }
 
 #[test]
-fn the_root_may_not_reach_the_kind_around_the_provider() {
-    // The call would be legal without the clause (the callee declares `eff(clock)`
-    // and takes the token); with it, the root has no token to give, so going
-    // around the provider is exactly the lie the seventh rule forbids.
+fn a_helper_over_cap_runs_on_the_provider_value() {
+    // The facade shape of `docs/TESTABILITY.md` §2: written once over
+    // `&Cap[clock]`, calling the kind trait's method on the borrow. With
+    // `provides(clock = Fixed)` the kind elaborates to `Fixed`, so the
+    // provider value the root built satisfies the parameter and the
+    // method called is Fixed's impl — the same helper the sys
+    // instantiation would check against the token type.
     let src = format!(
-        "{CLOCK}
-pub fn tick(c: &Cap[clock]) -> u64
-  eff(clock) cost(time <= 1, work <= 1, mem = 0)
-{{
-  0u64
-}}
+        "{CLOCK}\npub fn read(cap: &Cap[clock]) -> u64\n  eff(clock) cost(time <= 16, work <= 16, mem = 0)\n{{\n  cap.now_nanos()\n}}\n\npub fn main() -> i64\n  provides(clock = Fixed)\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  let f = Fixed {{ at: 5u64 }};\n  read(&f) as i64\n}}\n"
+    );
+    let p = program("elaborated", &src);
+    let run = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run));
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "5");
+}
 
-pub fn main() -> i64
-  provides(clock = Fixed)
-  eff(clock) cost(time <= 8, work <= 8, mem = 0)
-{{
-  tick(Fixed {{ at: 5u64 }} as &Cap[clock]) as i64
-}}
-"
-    );
-    let out = text(&check(&program("leak", &src)));
-    assert!(out.contains("E3005/PROVIDER_LEAK"), "{out}");
+#[test]
+fn the_provider_enters_the_hash() {
+    // Elaboration happens before hashing: the same helper over
+    // `&Cap[clock]` is a different Core function — a different `#H` — when
+    // the kind elaborates to `Fixed` than when it elaborates to `Other`,
+    // because its parameter *is* the provider type in each instantiation.
+    let with_provider = |provider: &str| {
+        format!(
+            "{CLOCK}\npub struct Other {{ pub at: u64 }}\n\nimpl Clock for Other {{\n  fn now_nanos(&self) -> u64\n    eff() cost(time <= 1, work <= 1, mem = 0)\n  {{\n    self.at\n  }}\n}}\n\npub fn read(cap: &Cap[clock]) -> u64\n  eff(clock) cost(time <= 16, work <= 16, mem = 0)\n{{\n  cap.now_nanos()\n}}\n\npub fn main() -> i64\n  provides(clock = {provider})\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  let f = {provider} {{ at: 5u64 }};\n  read(&f) as i64\n}}\n"
+        )
+    };
+    let read_hash = |src: &str, tag: &str| -> String {
+        let p = program(tag, src);
+        let out = lat(&["view", "--core", p.to_str().unwrap()]);
+        let text = text(&out);
+        text.lines()
+            .find(|l| l.contains(" read #"))
+            .map(|l| {
+                l.rsplit('#')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(':')
+                    .to_string()
+            })
+            .unwrap_or_default()
+    };
+    let fixed = read_hash(&with_provider("Fixed"), "hash-fixed");
+    let other = read_hash(&with_provider("Other"), "hash-other");
     assert!(
-        out.contains("reachable only through the methods of its provider trait"),
-        "{out}"
+        !fixed.is_empty() && !other.is_empty(),
+        "hashes: {fixed} {other}"
     );
+    assert_ne!(fixed, other, "the provider must enter #H");
+}
+
+#[test]
+fn the_root_may_not_take_the_token_it_provides() {
+    // Entry injection supplies only the sys-elaborated token; a providing
+    // root builds its value itself. Taking `&Cap[clock]` anyway would ask
+    // entry for a `Fixed`, which nothing there can construct.
+    let src = format!(
+        "{CLOCK}\npub fn main(cap: &Cap[clock]) -> i64\n  provides(clock = Fixed)\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  cap.now_nanos() as i64\n}}\n"
+    );
+    let out = text(&check(&program("rootparam", &src)));
+    assert!(out.contains("E3005/UNPROVIDED"), "{out}");
+    assert!(out.contains("built by the root"), "{out}");
+}
+
+#[test]
+fn a_bind_cannot_be_reached_through_a_provider() {
+    // The one real door (§7.2): a bind primitive needs `&Cap[clock]` in
+    // sys-elaboration. This expansion elaborates the kind to `Fixed`, so
+    // the call inside `read` has no sys token to reach — rejected at the
+    // call site, whatever function makes it.
+    let src = format!(
+        "{CLOCK}\n#[bind(lib = \"c\", header = \"none\", cap = \"clock\")]\nextern \"C\" {{\n  fn probe_nanos() -> i64 eff(clock) cost(time <= 10, work <= 10, mem = 0);\n}}\n\npub fn read(cap: &Cap[clock]) -> u64\n  eff(clock) cost(time <= 16, work <= 16, mem = 0)\n{{\n  probe_nanos() as u64\n}}\n\npub fn main() -> i64\n  provides(clock = Fixed)\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  let f = Fixed {{ at: 5u64 }};\n  read(&f) as i64\n}}\n"
+    );
+    let out = text(&check(&program("binddoor", &src)));
+    assert!(out.contains("E3005/CAP_MISSING"), "{out}");
+    assert!(out.contains("sys-elaboration"), "{out}");
+}
+
+#[test]
+fn two_roots_elaborating_one_kind_differently_conflict() {
+    // One expansion is one instantiation: two test roots naming different
+    // providers for `clock` cannot both be elaborated here, and silently
+    // picking one would make the other root's checks a lie.
+    let src = format!(
+        "{CLOCK}\npub struct Other {{ pub at: u64 }}\n\nimpl Clock for Other {{\n  fn now_nanos(&self) -> u64\n    eff() cost(time <= 1, work <= 1, mem = 0)\n  {{\n    self.at\n  }}\n}}\n\n#[test]\npub fn first() -> bool\n  provides(clock = Fixed)\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  Fixed {{ at: 1u64 }}.now_nanos() == 1u64\n}}\n\n#[test]\npub fn second() -> bool\n  provides(clock = Other)\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  Other {{ at: 2u64 }}.now_nanos() == 2u64\n}}\n"
+    );
+    let out = text(&check(&program("conflict", &src)));
+    assert!(out.contains("E3005/UNPROVIDED"), "{out}");
+    assert!(out.contains("one expansion is one instantiation"), "{out}");
 }
 
 #[test]

@@ -3,8 +3,8 @@
 //! sealed descriptor surface of `std::sys::stdio`.
 //!
 //! The facade split of §12.2: this module declares no bind of its own.
-//! Every byte goes through `std::sys::stdio`, so when the `Cap[k]`
-//! elaboration lands (D-119) the sys side is substituted underneath this
+//! Every byte goes through `std::sys::stdio`, so when the sys-handler
+//! trait impl lands (D-119) the sys side is substituted underneath this
 //! surface and nothing here moves — exactly the seam the traits will
 //! bind.
 //!
@@ -22,13 +22,14 @@
 //!   takes the entry's `&Cap[stdio]` explicitly.
 //! * `Stdin`/`Stdout`/`Stderr` do not yet implement the `Read`/`Write`
 //!   traits. The trait methods take no `&Cap[stdio]` (SPEC §12.2
-//!   spelling), and until the `Cap[k]` elaboration lands (D-119 step 1)
-//!   the cap is threaded explicitly through the inherent methods below —
-//!   the `std::time::Instant::elapsed(&self, cap)` precedent, as in
-//!   `std::fs`. The trait impls, the generic helpers over them
-//!   (`read_to_end`/`write_all`/`copy` as free functions), and
-//!   `BufReader`/`BufWriter` land with that step; the inherent
-//!   `write_all` below is the loop they will share.
+//!   spelling), so the cap is threaded explicitly through the inherent
+//!   methods below — the `std::time::Instant::elapsed(&self, cap)`
+//!   precedent, as in `std::fs`. `Cap[k]` elaboration itself has landed
+//!   (D-119 step 1, expansion granularity); what remains is the
+//!   sys-handler trait impl on the token. The trait impls, the generic
+//!   helpers over them (`read_to_end`/`write_all`/`copy` as free
+//!   functions), and `BufReader`/`BufWriter` land with that step; the
+//!   inherent `write_all` below is the loop they will share.
 //!
 //! `StdioErr` here is this module's own (mirroring `std::fs::IoErr`'s
 //! shape): `UnexpectedEof` is produced by the exact-read helpers when

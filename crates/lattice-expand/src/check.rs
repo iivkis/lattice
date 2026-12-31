@@ -306,7 +306,15 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
     expanded.extend(drop_glue_items());
 
     // 4. Types, predicates and layout.
-    let types = TypeTable::build(&expanded);
+    let mut types = TypeTable::build(&expanded);
+    // `Cap[k]` elaboration (`docs/TESTABILITY.md` §2, SPEC §4.4): the
+    // roots' `provides` clauses decide, for this expansion, which concrete
+    // type each `Cap[k]` *is*. Computed here, before any signature, effect
+    // or lowering consults the table, so checker, lowering and the content
+    // hash all see the same instantiation.
+    let (elaborations, elaboration_diags) = effects::cap_elaborations(&expanded);
+    types.cap_elaboration = elaborations;
+    ex.diagnostics.extend(elaboration_diags);
     derive::validate_derived_items(&user_items, &types, &mut ex.diagnostics);
     copy_clone_overlap(&user_items, &types, &mut ex.diagnostics);
 
@@ -499,11 +507,12 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
             .find(module, &decl.name.name)
             .cloned()
             .unwrap_or_else(|| synth_entry(decl));
-        // `provides` is the *root's* way to name what serves a kind: the kinds it
-        // provides count as reachable for that function, which is what lets a
-        // root declare `eff(k)` without a `&Cap[k]` — and `check_provides` (below)
-        // makes the clause pay for that by refusing any reach that bypasses the
-        // provider trait (`docs/TESTABILITY.md` §2a).
+        // `provides` selects the *type* of `Cap[k]` for this expansion
+        // (`docs/TESTABILITY.md` §2): the kinds a root provides count as
+        // reachable for that function, because the provider value the root
+        // builds and passes *is* the elaborated `&Cap[k]` — no token is
+        // lifted and nothing is policed after the fact. Binds are refused
+        // separately, at their call sites, by `check_bind_elaboration`.
         let mut reachable = effects::reachable_caps(decl);
         let provided = item.has_attr("test") || item.has_attr("export") || decl.name.name == "main";
         reachable.caps.extend(effects::provided_kinds(decl).caps);
@@ -512,9 +521,15 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
             &effects::ProvideContext {
                 is_root: provided,
                 types: &types,
-                callees: &callees,
-                binds: &bind_effs,
             },
+            &mut ex.diagnostics,
+        );
+        // §7.2: a bind primitive needs the sys-elaborated token; in a
+        // provider instantiation of its kind there is none to reach.
+        effects::check_bind_elaboration(
+            decl,
+            &types.cap_elaboration,
+            &bind_effs,
             &mut ex.diagnostics,
         );
         let inferred = effects::infer_effects(decl, &callees, &bind_effs);

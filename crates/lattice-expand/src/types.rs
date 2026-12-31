@@ -305,6 +305,15 @@ pub struct TypeTable {
     /// touched — and it is a `RefCell` because resolution happens behind `&self`
     /// in lowering, where the callee's type is already in hand.
     pub resolved_standard: std::cell::RefCell<BTreeSet<String>>,
+    /// `Cap[k]` elaboration for this expansion (`docs/TESTABILITY.md` §2,
+    /// SPEC §4.4): capability kind → the concrete provider type a root named
+    /// in `provides(k = P)`. Empty in the default (sys) instantiation, where
+    /// `Cap[k]` keeps its sealed token meaning. Computed from the expansion's
+    /// roots by `effects::cap_elaborations` and consulted through
+    /// [`TypeTable::elaborate`], so the checker, lowering and the content
+    /// hash all see the one concrete type the instantiation chose — never
+    /// the family name.
+    pub cap_elaboration: BTreeMap<String, Type>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1146,12 +1155,117 @@ impl TypeTable {
     }
 
     pub fn method(&self, module: &[String], recv: &Type, name: &str) -> Option<&FnSignature> {
-        let owner = head_name(recv);
+        // The receiver is elaborated first (`docs/TESTABILITY.md` §2): a
+        // method called on `&Cap[k]` is a method of the type this expansion
+        // elaborated the kind to — the provider's own impl, found by its
+        // name exactly as a call on a plain value would be.
+        let elaborated = self.elaborate(recv);
+        let owner = head_name(&elaborated);
         let key = format!("{owner}::{name}");
         self.functions
             .get(&qualified(module, &key))
             .or_else(|| self.functions.get(&key))
             .or_else(|| self.impl_methods.get(&key))
+    }
+
+    /// `ty` with every elaborated `Cap[k]` replaced by the provider type
+    /// this expansion's roots named (`docs/TESTABILITY.md` §2, SPEC §4.4).
+    ///
+    /// Identity (one clone, no walk) in the default sys instantiation,
+    /// where the map is empty and `Cap[k]` keeps its sealed-token meaning.
+    /// The replacement is the whole instantiation decision: type equality,
+    /// method and field resolution, lowering and the content hash all
+    /// consult this one function, so a facade written over `&Cap[k]` is
+    /// checked and emitted against the concrete handler type of the
+    /// instantiation it is being compiled in.
+    pub fn elaborate(&self, ty: &Type) -> Type {
+        if self.cap_elaboration.is_empty() {
+            return ty.clone();
+        }
+        self.elaborate_inner(ty)
+    }
+
+    fn elaborate_inner(&self, ty: &Type) -> Type {
+        match &ty.kind {
+            TypeKind::Own(inner) => Type::new(
+                TypeKind::Own(Box::new(self.elaborate_inner(inner))),
+                ty.span,
+            ),
+            TypeKind::Borrow {
+                lifetime,
+                mutable,
+                inner,
+            } => Type::new(
+                TypeKind::Borrow {
+                    lifetime: lifetime.clone(),
+                    mutable: *mutable,
+                    inner: Box::new(self.elaborate_inner(inner)),
+                },
+                ty.span,
+            ),
+            TypeKind::Slice(inner) => Type::new(
+                TypeKind::Slice(Box::new(self.elaborate_inner(inner))),
+                ty.span,
+            ),
+            TypeKind::Tuple(items) => Type::new(
+                TypeKind::Tuple(items.iter().map(|t| self.elaborate_inner(t)).collect()),
+                ty.span,
+            ),
+            TypeKind::Path { path, args } => {
+                if path.segments.last().map(|s| s.name.as_str()) == Some("Cap") {
+                    if let Some(TypeArg::Type(inner)) = args.first() {
+                        let kind = head_name(inner);
+                        if let Some(provider) = self.cap_elaboration.get(&kind) {
+                            let mut out = provider.clone();
+                            out.span = ty.span;
+                            return out;
+                        }
+                    }
+                }
+                let args = args
+                    .iter()
+                    .map(|a| match a {
+                        TypeArg::Type(t) => TypeArg::Type(self.elaborate_inner(t)),
+                        other => other.clone(),
+                    })
+                    .collect();
+                Type::new(
+                    TypeKind::Path {
+                        path: path.clone(),
+                        args,
+                    },
+                    ty.span,
+                )
+            }
+            TypeKind::Impl(bounds) => {
+                let bounds = bounds
+                    .iter()
+                    .map(|b| {
+                        let mut b = b.clone();
+                        for a in &mut b.args {
+                            if let TypeArg::Type(t) = a {
+                                *t = self.elaborate_inner(t);
+                            }
+                        }
+                        b
+                    })
+                    .collect();
+                Type::new(TypeKind::Impl(bounds), ty.span)
+            }
+            TypeKind::Exists {
+                name,
+                ty: inner,
+                body,
+            } => Type::new(
+                TypeKind::Exists {
+                    name: name.clone(),
+                    ty: Box::new(self.elaborate_inner(inner)),
+                    body: Box::new(self.elaborate_inner(body)),
+                },
+                ty.span,
+            ),
+            TypeKind::Unit | TypeKind::Never => ty.clone(),
+        }
     }
 
     pub fn trait_method(&self, trait_name: &str, name: &str) -> Option<&FnSignature> {
@@ -1448,7 +1562,7 @@ impl TypeTable {
     /// first-wins across modules is exactly the D-119 mine, so resolution
     /// order lives here and nowhere else.
     pub fn struct_for(&self, ty: &Type, module: &[String]) -> Option<&StructInfo> {
-        let ty = ty.strip_mode();
+        let ty = self.elaborate(ty.strip_mode());
         let TypeKind::Path { path, .. } = &ty.kind else {
             return None;
         };
@@ -1469,7 +1583,7 @@ impl TypeTable {
     }
 
     pub fn enum_for(&self, ty: &Type, module: &[String]) -> Option<&EnumInfo> {
-        let ty = ty.strip_mode();
+        let ty = self.elaborate(ty.strip_mode());
         let TypeKind::Path { path, .. } = &ty.kind else {
             return None;
         };

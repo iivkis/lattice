@@ -2,8 +2,8 @@
 //! `File` over the sealed descriptor surface of `std::sys::fs`.
 //!
 //! The facade split of §12.2: this module declares no bind of its own.
-//! Every syscall goes through `std::sys::fs`, so when the `Cap[k]`
-//! elaboration lands (D-119) the sys side is substituted underneath this
+//! Every syscall goes through `std::sys::fs`, so when the sys-handler
+//! trait impl lands (D-119) the sys side is substituted underneath this
 //! surface and nothing here moves — exactly the seam the `std::sim::fs`
 //! provider answers from the other side.
 //!
@@ -17,11 +17,12 @@
 //!   into the arena yet, so the kind waits for that crossing instead of
 //!   being guessed from the return value.
 //! * `File` does not yet implement the `Read`/`Write`/`Seek` traits. The
-//!   trait methods take no `&Cap[fs]` (SPEC §12.2 spelling), and until the
-//!   `Cap[k]` elaboration lands (D-119 step 1) the cap is threaded
-//!   explicitly through the inherent methods below — the
-//!   `std::time::Instant::elapsed(&self, cap)` precedent. The trait impls
-//!   land with the elaboration; the methods here are the half it binds.
+//!   trait methods take no `&Cap[fs]` (SPEC §12.2 spelling), so the cap is
+//!   threaded explicitly through the inherent methods below — the
+//!   `std::time::Instant::elapsed(&self, cap)` precedent. `Cap[k]`
+//!   elaboration itself has landed (D-119 step 1, expansion granularity);
+//!   what remains is the sys-handler trait impl on the token, and the
+//!   methods here are the half it will bind.
 //! * Closing is the module function `fs::close(own f, cap)`, not the
 //!   method `File::close(own self, cap)`: in this build the result of an
 //!   own-receiver method call loses its closed erased layout before the

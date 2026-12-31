@@ -140,7 +140,6 @@ pub const ALL: &[&str] = &[
     "PROPAGATE_CONTEXT",
     "PROPAGATE_ERROR",
     "PROVIDER_AMBIGUOUS",
-    "PROVIDER_LEAK",
     "PROVIDES_SCOPE",
     "PROVIDES_UNUSED",
     "RAW_ESCAPE",
