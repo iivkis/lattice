@@ -1859,8 +1859,15 @@ int64_t lat_net_listen(uint64_t port) {
   a.sin_family = AF_INET;
   a.sin_addr.s_addr = htonl(INADDR_ANY);
   a.sin_port = htons((uint16_t)port);
-  if (bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0)
-    lat_net_die("bind failed (port busy?)");
+  if (bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
+    /* The port is in the message on purpose: a bind failure under a test suite
+       that runs many loopback servers is a collision, and a collision without
+       the number is a mystery. */
+    char why[96];
+    snprintf(why, sizeof(why), "bind failed on port %u (port busy?)",
+             (unsigned)(uint16_t)port);
+    lat_net_die(why);
+  }
   if (listen(fd, 128) < 0) lat_net_die("listen failed");
   int fl = fcntl(fd, F_GETFL, 0);
   if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
