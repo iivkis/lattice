@@ -2,7 +2,7 @@
 // form to the range fold `for __iter in 0..coll.len() { let x = coll[__iter]; }`,
 // so the canonical invariant discharges the index obligations and the `own`
 // vector is borrowed, not consumed — it is still there to free afterwards.
-pub fn main() -> i64 eff() cost(time <= 65536, work <= 65536, mem <= 65536) {
+pub fn main() -> i64 eff() cost(time <= 64Ki, work <= 64Ki, mem <= 64Ki) {
     let mut v: own Vec[u8] = Vec::new();
     v.push(80u8);
     v.push(75u8);

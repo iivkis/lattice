@@ -1,21 +1,21 @@
 // §2.1: the eighteeen soft keywords are contextual — ordinary identifiers
 // everywhere the grammar does not give them a role.
-pub fn requires(ensures: u64, eff: u64) -> u64 requires true ensures true eff() cost(time <= 8, work <= 8, mem = 0) {
+pub fn requires(ensures: u64, eff: u64) -> u64 eff() cost(time <= 8, work <= 8, mem = 0) {
     ensures + eff
 }
-pub fn cost(state: u64, inv: u64) -> u64 requires true ensures true eff() cost(time <= 8, work <= 8, mem = 0) {
+pub fn cost(state: u64, inv: u64) -> u64 eff() cost(time <= 8, work <= 8, mem = 0) {
     state + inv
 }
-pub fn meas(init: u64, by: u64, with: u64) -> u64 requires true ensures true eff() cost(time <= 8, work <= 8, mem = 0) {
+pub fn meas(init: u64, by: u64, with: u64) -> u64 eff() cost(time <= 8, work <= 8, mem = 0) {
     init + by + with
 }
-pub fn cap(as_: u64, in_: u64) -> u64 requires true ensures true eff() cost(time <= 8, work <= 8, mem = 0) {
+pub fn cap(as_: u64, in_: u64) -> u64 eff() cost(time <= 8, work <= 8, mem = 0) {
     as_ + in_
 }
-pub fn where_(ref: u64, own: u64) -> u64 requires true ensures true eff() cost(time <= 8, work <= 8, mem = 0) {
+pub fn where_(ref: u64, own: u64) -> u64 eff() cost(time <= 8, work <= 8, mem = 0) {
     ref + own
 }
-pub fn forall(exists: u64) -> u64 requires true ensures true eff() cost(time <= 17, work <= 17, mem = 0) {
+pub fn forall(exists: u64) -> u64 eff() cost(time <= 17, work <= 17, mem = 0) {
     let requires = 1;
     let ensures = 2;
     let eff = 3;

@@ -7,6 +7,6 @@ surface seven {
     };
 }
 seven!();
-pub fn main() -> u64 requires true ensures true eff() cost(time <= 8, work <= 8, mem = 0) {
+pub fn main() -> u64 eff() cost(time <= 8, work <= 8, mem = 0) {
     1
 }

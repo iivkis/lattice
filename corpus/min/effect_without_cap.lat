@@ -3,6 +3,6 @@
 // §14.4 and §14.9 break (they declare `eff(net)` while no `&Cap[net]` is in
 // scope anywhere), which is why both are recorded as errata candidates rather
 // than as checker gaps.
-pub fn ping(x: u64) -> u64 requires true ensures true eff(net) cost(time <= 4, work <= 4, mem = 0) {
+pub fn ping(x: u64) -> u64 eff(net) cost(time <= 4, work <= 4, mem = 0) {
     x
 }

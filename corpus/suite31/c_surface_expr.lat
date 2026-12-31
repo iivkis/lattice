@@ -4,6 +4,6 @@ surface twice {
         $e + $e
     };
 }
-pub fn f(n: u64) -> u64 requires true ensures true eff() cost(time <= 8, work <= 8, mem = 0) {
+pub fn f(n: u64) -> u64 eff() cost(time <= 8, work <= 8, mem = 0) {
     twice!(n)
 }

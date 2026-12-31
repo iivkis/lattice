@@ -1,4 +1,4 @@
-fn heavy(conn: Conn, tx: own Sender[u64]) -> u64 eff() cost(time <= 10000000, work <= 10000000, mem <= 8192) {
+fn heavy(conn: Conn, tx: own Sender[u64]) -> u64 eff() cost(time <= 10M, work <= 10M, mem <= 8Ki) {
     match conn.recv() {
         Some(slot) => {
             let n = conn.slot_len(slot);
@@ -22,7 +22,7 @@ fn heavy(conn: Conn, tx: own Sender[u64]) -> u64 eff() cost(time <= 10000000, wo
     tx.release();
     sent + acc % 2u64
 }
-fn light(conn: Conn) -> u64 eff() cost(time <= 100000, work <= 100000, mem <= 8192) {
+fn light(conn: Conn) -> u64 eff() cost(time <= 100K, work <= 100K, mem <= 8Ki) {
     match conn.recv() {
         Some(slot) => {
             let n = conn.slot_len(slot);
@@ -35,7 +35,7 @@ fn light(conn: Conn) -> u64 eff() cost(time <= 100000, work <= 100000, mem <= 81
         None => 0u64
     }
 }
-pub fn main() -> i64 eff() cost(time <= 10000000, work <= 10000000, mem <= 16384) {
+pub fn main() -> i64 eff() cost(time <= 10M, work <= 10M, mem <= 16Ki) {
     net::setup(4u64, 64u64, 4096u64, 4096u64, 4u64);
     let listener = net::listen(8080u16);
     net::script_accept();
@@ -46,7 +46,7 @@ pub fn main() -> i64 eff() cost(time <= 10000000, work <= 10000000, mem <= 16384
     net::script_arrive(0u64, 1u64, r"GET /heavy HTTP/1.1
 
 ");
-    let(tx, rx) = chan::bounded[u64, 4096]();
+    let(tx, rx) = chan::bounded[u64, 4Ki]();
     let out = task::scope(| scope, held | {
         let mut verdict = 0u64; match listener.accept() {
             Some(c1) => {

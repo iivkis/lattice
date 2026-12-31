@@ -8,7 +8,7 @@
 // outright (D-87, see `raw_escape_refused.lat`), so the typing gap is measured
 // here on the bare call. A bare MMIO read still ought to be refused by §7.1;
 // that is the residue D-87 keeps open.
-pub fn mmio_bit(mmio: own Mmio[0x1000, 16, 4]) -> u32 requires true ensures true eff() cost(time <= 8, work <= 8, mem = 0) {
+pub fn mmio_bit(mmio: own Mmio[0x1000, 16, 4]) -> u32 eff() cost(time <= 8, work <= 8, mem = 0) {
     let st = mmio.read[u32](0x04);
     if st & 0x20 == 0 {
         st
