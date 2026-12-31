@@ -19,6 +19,7 @@ pub const ALL: &[&str] = &[
     "AMBIGUOUS_CONTENT_IMPORT",
     "AMBIGUOUS_MODULE_FILE",
     "AR",
+    "ASYNC_TRAIT_UNSUPPORTED",
     "AWAIT_CONTEXT",
     "BACKEND",
     "BAD_SIG",
