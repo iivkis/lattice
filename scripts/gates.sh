@@ -8,6 +8,10 @@
 # commit.
 #
 #   scripts/gates.sh            all gates (~100 s warm, 2-core sandbox)
+#   scripts/gates.sh --smoke    exec scripts/smoke.sh (~10 s warm): every crate's unit
+#                               tests, the gate's own bookkeeping, one invariant per area,
+#                               fmt, and one `lat test` suite — the tier for a poke, not
+#                               for a commit (it says what it leaves out)
 #   scripts/gates.sh --quick    the cheap subset (~25 s warm): build, fmt, clippy,
 #                               VM unit tests, audit-repo, native-check
 #   GATE_TIMEOUT=60 ...         per-step limit (default 240 s); a step that hits
@@ -199,6 +203,12 @@ trap 'exit 143' TERM
 
 quick=0
 [ "${1:-}" = "--quick" ] && quick=1
+# `--smoke` is not a smaller version of this script: it is the tier below it
+# (`scripts/smoke.sh`, ~10 s warm), whose whole point is a different list of
+# steps rather than a shorter one. Forwarding keeps one entry point.
+if [ "${1:-}" = "--smoke" ]; then
+    exec bash "$(dirname "$0")/smoke.sh" "${@:2}"
+fi
 
 lat=target/debug/lat
 pass=0

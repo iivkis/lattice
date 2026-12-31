@@ -162,7 +162,9 @@ LAT_CLANG=gcc lat check program.lat      # или export LAT_CLANG=cc
 шага **сразу** по завершении, держит шаг под `timeout` и падает, если упал любой).
 
 С прогретым `target/` это ~100 с (замер 2026-12-30, песочница на 2 ядра), и
-почти всё — `cargo test --workspace` (48 с; каждый CLI-тест запускает процесс
+почти всё — `cargo test --workspace` (замер 2026-12-31 по бинарникам: 130 с
+суммы исполнения и 74 с пересборки+линковки 119 целей после правки
+низкого крейта, 13 с при `debug = 0`; каждый CLI-тест запускает процесс
 `lat`, поэтому dev-профиль с 2026-12-30 собран с `opt-level = 1` — корневой
 `Cargo.toml`: тот же шаг при `opt-level = 0` был 159 с) и `lat test --suite all`
 (19 с). Холодный `target/` добавляет сборку (~100 с на `cargo build` и ~175 с
@@ -228,7 +230,15 @@ has type `X`, but `Y` is declared» там, где тип только что п
 - `lat test --suite <1..33>` — один приёмочный сьют;
 - `lat run prog.lat` и `lat build prog.lat --target llvm -o prog.bin` — одна
   программа в двух исполнителях; `LAT_JIT=0` убирает третий;
-- `bash scripts/gates.sh --quick` — дешёвое подмножество (~18 с): build, fmt,
+- `bash scripts/gates.sh --smoke` — **уровень для пинка** (9 с тёплым деревом,
+  замер 2026-12-31 в песочнице): unit-тесты всех крейтов, бухгалтерия гейта
+  (`docs`, `deviations`, `subcodes`), по одному инварианту на область (`places`,
+  `buffers`, `par`, `fnptr_value`, `cost_bound`), fmt и один сьют `lat test`.
+  Он говорит, что *не* покрывает: `cli` 21.9 с, `reactor_driver` 15.7 с, `sim_fs`
+  14.5 с, `cli_inventory` 11.9 с, `stdlib_link` 10.3 с, остальные 112
+  бинарников 44 с, clippy 11 с, `audit-repo` 12 с, conformance и
+  `lat test --suite all` 45 с (`scripts/smoke.sh --list` печатает этот список);
+- `bash scripts/gates.sh --quick` — дешёвое подмножество (~30 с): build, fmt,
   clippy, unit-тесты VM, `audit-repo`, `native-check.sh`, `cross-check.sh`,
   `tri-check.sh`.
 
