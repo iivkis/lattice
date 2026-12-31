@@ -222,8 +222,16 @@ extern "C" { fn probe_read() -> c_int eff(fs) cost(time <= 10, work <= 10, mem =
    разрешилась тянет анонимный extern-блок, который тело вызывает;
    регрессия — `bind_execution::sys_clock_executes_through_the_stdlib_link`).
    Handler-тип как значение и `eff(k)` на методах трейтов ждут элаборации
-   `Cap[k]` (см. пункт 3); фасады `std::time`/`std::fs` (D-01.5) поверх
-   этой поверхности — следующая посадка того же пункта.
+   `Cap[k]` (см. пункт 3). **Фасад `std::time` посажен (2026-12-31):**
+   `stdlib/std/time.lat` — `Duration`/`Instant`/`SystemTime` (SPEC §12.2)
+   поверх sys-чтений; два пробела линковки закрыты попутно — inherent-методы
+   индексируются в сигнатурной таблице и их `impl` садится целиком по ключу
+   метода, а эмиттер аллоцирует эскейпнувшие `Construct`-блоки через
+   `lat_alloc` (stack-блок в кадре конструктора висел после `ret`; `-O2`
+   сворачивал чтение payload'а `Option[Duration]` в poison — регрессии:
+   `bind_execution::time_facade_executes_over_sys`,
+   `emit::tests::an_escaping_construct_is_heap_allocated_not_stack`).
+   Фасад `std::fs` — следующая посадка того же пункта.
 1. **Провайдер как значение** — `std::sim` для того, что уже исполняется
    (сделано в этом срезе: `clock`, `rand`).
 2. **Линковка библиотечного типа и его `impl`** — сделано; это была отдельная

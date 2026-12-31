@@ -1627,6 +1627,7 @@ fn standard_signatures() -> &'static BTreeMap<String, FnSignature> {
             ("std::sim", include_str!("../../../stdlib/std/sim.lat")),
             ("std::sort", include_str!("../../../stdlib/std/sort.lat")),
             ("std::sys", include_str!("../../../stdlib/std/sys.lat")),
+            ("std::time", include_str!("../../../stdlib/std/time.lat")),
         ] {
             let parsed = lattice_parser::parse_program(0, src);
             collect_standard_items(module, &parsed.program.items, &mut out);
@@ -1667,6 +1668,10 @@ fn standard_type_items() -> Vec<(Vec<String>, Item)> {
         (
             vec!["std".to_string(), "sys".to_string()],
             include_str!("../../../stdlib/std/sys.lat"),
+        ),
+        (
+            vec!["std".to_string(), "time".to_string()],
+            include_str!("../../../stdlib/std/time.lat"),
         ),
     ] {
         let parsed = lattice_parser::parse_program(0, src);
@@ -1733,6 +1738,36 @@ fn collect_standard_items(module: &str, items: &[Item], out: &mut BTreeMap<Strin
                         );
                         out.insert(symbol, sig.clone());
                         out.entry(format!("{owner}::{name}")).or_insert(sig);
+                    }
+                }
+            }
+            ItemKind::Impl(im) => {
+                // An inherent method is callable by path (`Duration::from_millis(…)`)
+                // exactly the way a trait method is declared: the signature table
+                // is what a path call resolves against, and the symbol is what the
+                // linker records to land the impl block that carries the body
+                // (`stdlib_link`). Without this arm a library type's own
+                // constructors were unreachable from any program — the type could
+                // be named and linked, but nothing could ever build one. Trait
+                // *impls* are not registered: their methods are the trait's
+                // declarations, registered above.
+                if im.trait_ref.is_none() {
+                    let owner = head_name(&im.self_ty);
+                    for item in &im.items {
+                        if let lattice_ast::surface::ImplItem::Fn(f) = item {
+                            let name = f.name.name.clone();
+                            let symbol = format!("{module}::{owner}::{name}");
+                            let sig = FnSignature::new_with_clauses(
+                                &f.generics,
+                                &f.params,
+                                &f.ret,
+                                &f.clauses,
+                                Some(owner.clone()),
+                                symbol.clone(),
+                            );
+                            out.insert(symbol, sig.clone());
+                            out.entry(format!("{owner}::{name}")).or_insert(sig);
+                        }
                     }
                 }
             }

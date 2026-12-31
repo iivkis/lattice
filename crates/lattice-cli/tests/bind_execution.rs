@@ -386,3 +386,100 @@ fn sys_clock_executes_through_the_stdlib_link() {
     let native = Command::new(&exe).output().unwrap();
     assert_eq!(native.status.code(), Some(42), "native exit code");
 }
+
+/// D-119 step 0 continued: the `std::time` facade over `std::sys::clock`
+/// executes on both legs — `Duration` arithmetic (pure, but its
+/// `Option[Duration]` returns cross function boundaries), `Instant` over
+/// the monotonic bind, `SystemTime` over the wall-clock bind. The native
+/// leg is the one that bit: an aggregate stored into an enum payload was
+/// stack storage in the constructing frame and dangled after `ret`
+/// (`-O2` folded the payload load to poison; see `escaping_values` in
+/// `lattice-llvm`).
+#[test]
+fn time_facade_executes_over_sys() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("time-facade");
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"timefacade\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.lat"),
+        "use std::time::{Duration, Instant, SystemTime};\n\n\
+         pub fn main(cap: &Cap[clock]) -> i64 eff(clock) cost(time <= 512, work <= 512, mem <= 64) {\n    \
+         let a = Duration::from_millis(1500u64);\n    \
+         let b = Duration::from_secs_nanos(0u64, 500_000_000u32);\n    \
+         let t0 = Instant::now(cap);\n    \
+         let later = match t0.checked_add(Duration::from_secs(2u64)) {\n        \
+         Some(t) => t,\n        \
+         None => t0,\n    \
+         };\n    \
+         let s0 = SystemTime::now(cap);\n    \
+         let e = t0.elapsed(cap);\n    \
+         if e.as_secs() > 3600u64 { return -4i64; }\n    \
+         match a.checked_sub(b) {\n        \
+         Some(dd) => {\n            \
+         if dd.as_millis() != 1000u64 { return -1i64; }\n            \
+         if later.duration_since(t0).as_millis() != 2000u64 { return -3i64; }\n            \
+         match s0.duration_since(s0) {\n                \
+         Result::Ok(sp) => { if sp.is_zero() { 42i64 } else { -5i64 } }\n                \
+         Result::Err(_) => -6i64,\n            \
+         }\n        \
+         }\n        \
+         None => -2i64,\n    \
+         }\n}\n",
+    )
+    .unwrap();
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+
+    // Three crossings: Instant::now, SystemTime::now, Instant::elapsed.
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(
+        trace.matches("b1|clock_gettime|").count(),
+        3,
+        "trace:\n{trace}"
+    );
+
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+
+    let exe = dir.join("timefacade_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}

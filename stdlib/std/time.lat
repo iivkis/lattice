@@ -1,0 +1,326 @@
+//! `std::time` — the time facade (SPEC §12.2 *Time*): `Duration`, `Instant`,
+//! `SystemTime` over the sealed reads of `std::sys::clock`.
+//!
+//! The facade split of §12.2: this module declares no bind of its own.
+//! Every read of the world goes through `std::sys::clock`, so when the
+//! `Cap[k]` elaboration lands (D-119) the sys side is substituted underneath
+//! this surface and nothing here moves — exactly the seam a provider
+//! (`std::sim::clock`) answers from the other side.
+//!
+//! Two measured deviations from the SPEC text, both forced by the current
+//! build and both value-preserving on SPEC-admitted inputs:
+//!
+//! * `Duration::ZERO` is the associated function `Duration::zero()`. An
+//!   associated const does not resolve by path in this build (`E1004`), and
+//!   an aggregate module const does not materialise in the VM (`E5005`).
+//! * `Duration::from_secs_nanos` normalises a `nanos >= 1_000_000_000`
+//!   argument by carry instead of requiring it away. The SPEC contract
+//!   admits only `nanos < 1e9`, where the two behaviours coincide; outside
+//!   it the constructor stays total rather than silently breaking the
+//!   `nanos < 1e9` invariant every other method relies on.
+//!
+//! The `as_*` projections saturate at `u64::MAX` on overflow (they have no
+//! `Option` in their SPEC spelling, and wrapping would be a silent lie).
+
+/// A span of time (SPEC §12.2): whole seconds plus a nanosecond remainder,
+/// with the invariant `nanos < 1_000_000_000` maintained by every
+/// constructor — the fields are private so the invariant cannot be broken
+/// from outside. `Copy` by derivation (§4.1): two words, no linear part.
+#[example(r#"use std::time::Duration;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  let a = Duration::from_millis(1500u64);
+  let b = Duration::from_secs_nanos(0u64, 500_000_000u32);
+  match a.checked_sub(b) {
+    Some(d) => { if d.as_millis() == 1000u64 { 0 } else { 1 } }
+    None => 2,
+  }
+}"#)]
+pub struct Duration { secs: u64, nanos: u32 }
+
+/// The result of a checked `Duration` operation — spelled once, as the
+/// module's repeated composite type (§12.4 `TYPE_REPEAT`).
+pub type OptionDuration = Option[Duration];
+
+impl Duration {
+    /// The zero duration (`Duration::ZERO` in SPEC spelling — see the file
+    /// header for why this is a function in this build).
+    fn zero() -> Duration eff() cost(time <= 2, work <= 2, mem = 0) {
+        Duration { secs: 0u64, nanos: 0u32 }
+    }
+
+    /// `secs` whole seconds.
+    fn from_secs(secs: u64) -> Duration eff() cost(time <= 2, work <= 2, mem = 0) {
+        Duration { secs: secs, nanos: 0u32 }
+    }
+
+    /// `millis` milliseconds. Saturates at the largest duration when the
+    /// millisecond count itself overflows a nanosecond total (past
+    /// `u64::MAX` milliseconds ≈ 584 million years — a constructor has no
+    /// `Option` to refuse with, and saturating beats wrapping).
+    fn from_millis(millis: u64) -> Duration eff() cost(time <= 16, work <= 16, mem = 0) {
+        match core::numeric::checked_mul_u64(millis, 1_000_000u64) {
+            Some(t) => Duration::from_total_nanos(t),
+            None => Duration { secs: 18446744073709551615u64, nanos: 999_999_999u32 },
+        }
+    }
+
+    /// `micros` microseconds, saturating like `from_millis`.
+    fn from_micros(micros: u64) -> Duration eff() cost(time <= 16, work <= 16, mem = 0) {
+        match core::numeric::checked_mul_u64(micros, 1000u64) {
+            Some(t) => Duration::from_total_nanos(t),
+            None => Duration { secs: 18446744073709551615u64, nanos: 999_999_999u32 },
+        }
+    }
+
+    /// `secs` seconds and `nanos` nanoseconds. A `nanos` at or past one
+    /// second is carried into `secs` (SPEC admits only `nanos < 1e9`; see
+    /// the file header), so the invariant holds for every argument.
+    fn from_secs_nanos(secs: u64, nanos: u32) -> Duration
+        eff() cost(time <= 8, work <= 8, mem = 0)
+    {
+        let extra = (nanos / 1_000_000_000u32) as u64;
+        let secs = match core::numeric::checked_add_u64(secs, extra) {
+            Some(s) => s,
+            None => 18446744073709551615u64,
+        };
+        Duration { secs: secs, nanos: nanos % 1_000_000_000u32 }
+    }
+
+    /// The total this duration represents, in nanoseconds — the one
+    /// constructor the arithmetic below is phrased over.
+    ///
+    /// The narrowing cast sits behind an explicit guard: the checker does
+    /// not use the `% 1e9` bound on its own (`E2002`), and the else arm is
+    /// unreachable (`rem < 1e9 < 2^32` by construction) — it answers `0`
+    /// so the function stays total without asserting anything false.
+    fn from_total_nanos(total: u64) -> Duration eff() cost(time <= 8, work <= 8, mem = 0) {
+        let rem = total % 1_000_000_000u64;
+        let nanos = if rem < 4_294_967_296u64 { rem as u32 } else { 0u32 };
+        Duration { secs: total / 1_000_000_000u64, nanos: nanos }
+    }
+
+    /// The whole-seconds part.
+    fn as_secs(&self) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) { self.secs }
+
+    /// The whole-milliseconds part, saturating at `u64::MAX`.
+    fn as_millis(&self) -> u64 eff() cost(time <= 16, work <= 16, mem = 0) {
+        match core::numeric::checked_mul_u64(self.secs, 1000u64) {
+            Some(s) => match core::numeric::checked_add_u64(s, (self.nanos / 1_000_000u32) as u64) {
+                Some(t) => t,
+                None => 18446744073709551615u64,
+            },
+            None => 18446744073709551615u64,
+        }
+    }
+
+    /// The whole-microseconds part, saturating at `u64::MAX`.
+    fn as_micros(&self) -> u64 eff() cost(time <= 16, work <= 16, mem = 0) {
+        match core::numeric::checked_mul_u64(self.secs, 1_000_000u64) {
+            Some(s) => match core::numeric::checked_add_u64(s, (self.nanos / 1000u32) as u64) {
+                Some(t) => t,
+                None => 18446744073709551615u64,
+            },
+            None => 18446744073709551615u64,
+        }
+    }
+
+    /// The total in nanoseconds, or `None` when it does not fit a `u64` —
+    /// there is no `u128` (§4.1), so an unrepresentable total is `None`,
+    /// never a wrap.
+    fn checked_as_nanos(&self) -> Option[u64] eff() cost(time <= 16, work <= 16, mem = 0) {
+        match core::numeric::checked_mul_u64(self.secs, 1_000_000_000u64) {
+            Some(s) => core::numeric::checked_add_u64(s, self.nanos as u64),
+            None => None,
+        }
+    }
+
+    /// `self + other`, or `None` on overflow.
+    fn checked_add(self, other: Duration) -> OptionDuration
+        eff() cost(time <= 16, work <= 16, mem = 0)
+    {
+        let n = self.nanos + other.nanos;
+        let (carry, rem) = if n >= 1_000_000_000u32 {
+            (1u64, n - 1_000_000_000u32)
+        } else {
+            (0u64, n)
+        };
+        match core::numeric::checked_add_u64(self.secs, other.secs) {
+            Some(s) => match core::numeric::checked_add_u64(s, carry) {
+                Some(t) => Some(Duration { secs: t, nanos: rem }),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// `self - other`, or `None` when `other` is the larger.
+    fn checked_sub(self, other: Duration) -> OptionDuration
+        eff() cost(time <= 8, work <= 8, mem = 0)
+    {
+        if self.secs > other.secs || (self.secs == other.secs && self.nanos >= other.nanos) {
+            if self.nanos >= other.nanos {
+                Some(Duration {
+                    secs: self.secs - other.secs,
+                    nanos: self.nanos - other.nanos,
+                })
+            } else {
+                Some(Duration {
+                    secs: self.secs - other.secs - 1u64,
+                    nanos: self.nanos + 1_000_000_000u32 - other.nanos,
+                })
+            }
+        } else {
+            None
+        }
+    }
+
+    /// `self + other`, clamped at the largest representable duration.
+    fn saturating_add(self, other: Duration) -> Duration
+        eff() cost(time <= 16, work <= 16, mem = 0)
+    {
+        match self.checked_add(other) {
+            Some(d) => d,
+            None => Duration { secs: 18446744073709551615u64, nanos: 999_999_999u32 },
+        }
+    }
+
+    /// `self - other`, clamped at zero.
+    fn saturating_sub(self, other: Duration) -> Duration
+        eff() cost(time <= 8, work <= 8, mem = 0)
+    {
+        match self.checked_sub(other) {
+            Some(d) => d,
+            None => Duration { secs: 0u64, nanos: 0u32 },
+        }
+    }
+
+    /// `self * k`, or `None` on overflow. `k == 0` is zero however large
+    /// `self` is — there is no overflow in multiplying by nothing.
+    fn checked_mul_u64(self, k: u64) -> OptionDuration
+        eff() cost(time <= 32, work <= 32, mem = 0)
+    {
+        if k == 0u64 {
+            Some(Duration { secs: 0u64, nanos: 0u32 })
+        } else {
+            match self.checked_as_nanos() {
+                Some(total) => match core::numeric::checked_mul_u64(total, k) {
+                    Some(p) => Some(Duration::from_total_nanos(p)),
+                    None => None,
+                },
+                None => None,
+            }
+        }
+    }
+
+    /// Whether this is the zero duration.
+    fn is_zero(&self) -> bool eff() cost(time <= 4, work <= 4, mem = 0) {
+        self.secs == 0u64 && self.nanos == 0u32
+    }
+}
+
+/// A monotonic clock reading (SPEC §12.2): opaque, `Copy`, ordered by the
+/// readings it wraps. Only differences between readings mean anything —
+/// which is what `elapsed`/`duration_since` expose.
+///
+/// No `#[example]` on the type: the only way to obtain an `Instant` is
+/// `Instant::now`, whose example program would splice the sys bind block
+/// and be refused headless (E5003 — see `std::sys`). The executing form is
+/// regression-tested in `bind_execution::time_facade_executes_over_sys`.
+pub struct Instant { nanos: u64 }
+
+impl Instant {
+    /// Read the monotonic clock now. This is the one place the facade
+    /// touches the world; the read itself is `std::sys::clock::now_nanos`.
+    fn now(cap: &Cap[clock]) -> Instant eff(clock) cost(time <= 32, work <= 32, mem <= 16) {
+        Instant { nanos: std::sys::clock::now_nanos(cap) }
+    }
+
+    /// How much monotonic time has passed since this reading. Saturates at
+    /// zero if the clock ever disagrees with itself.
+    fn elapsed(&self, cap: &Cap[clock]) -> Duration
+        eff(clock) cost(time <= 32, work <= 32, mem <= 16)
+    {
+        let now = std::sys::clock::now_nanos(cap);
+        if now >= self.nanos {
+            Duration::from_total_nanos(now - self.nanos)
+        } else {
+            Duration::zero()
+        }
+    }
+
+    /// The span from `earlier` to this reading, saturating at zero when
+    /// `earlier` is the later reading. Pure: two readings, no clock read.
+    fn duration_since(&self, earlier: Instant) -> Duration
+        eff() cost(time <= 8, work <= 8, mem = 0)
+    {
+        if self.nanos >= earlier.nanos {
+            Duration::from_total_nanos(self.nanos - earlier.nanos)
+        } else {
+            Duration::zero()
+        }
+    }
+
+    /// The reading `d` after this one, or `None` past the last representable
+    /// nanosecond.
+    fn checked_add(self, d: Duration) -> Option[Instant]
+        eff() cost(time <= 24, work <= 24, mem = 0)
+    {
+        match d.checked_as_nanos() {
+            Some(n) => match core::numeric::checked_add_u64(self.nanos, n) {
+                Some(t) => Some(Instant { nanos: t }),
+                None => None,
+            },
+            None => None,
+        }
+    }
+}
+
+/// Why a `SystemTime` difference has no `Duration`: the earlier reading is
+/// the later one, so the span would be negative.
+pub enum SystemTimeError { EarlierIsLater }
+
+/// A wall-clock reading (SPEC §12.2): seconds since the epoch plus the
+/// nanosecond remainder. Wall-clock fields are `eff(clock)` data, never
+/// measures (§12.3) — this type is for timestamps, `Instant` for spans.
+///
+/// No `#[example]` for the reason `Instant` carries above.
+pub struct SystemTime { secs: i64, nanos: u32 }
+
+impl SystemTime {
+    /// Read the wall clock now, as one sys read so the two halves agree.
+    fn now(cap: &Cap[clock]) -> SystemTime eff(clock) cost(time <= 32, work <= 32, mem <= 16) {
+        let (secs, nanos) = std::sys::clock::wall_clock(cap);
+        // `wall_clock` answers a remainder below one second by construction
+        // (`tv_nsec`); the guard keeps the narrowing cast provable and the
+        // invariant intact even if a sys read ever answered otherwise.
+        let nanos = if nanos < 4_294_967_296u64 { nanos as u32 } else { 999_999_999u32 };
+        SystemTime { secs: secs, nanos: nanos }
+    }
+
+    /// The span from `earlier` to this reading, or `Err` when `earlier` is
+    /// after this reading. Pure: two readings, no clock read.
+    fn duration_since(&self, earlier: SystemTime) -> Result[Duration, SystemTimeError]
+        eff() cost(time <= 16, work <= 16, mem = 0)
+    {
+        let after = self.secs > earlier.secs
+            || (self.secs == earlier.secs && self.nanos >= earlier.nanos);
+        if after {
+            if self.nanos >= earlier.nanos {
+                Result::Ok(Duration {
+                    secs: (self.secs - earlier.secs) as u64,
+                    nanos: self.nanos - earlier.nanos,
+                })
+            } else {
+                Result::Ok(Duration {
+                    secs: (self.secs - earlier.secs - 1i64) as u64,
+                    nanos: self.nanos + 1_000_000_000u32 - earlier.nanos,
+                })
+            }
+        } else {
+            Result::Err(SystemTimeError::EarlierIsLater)
+        }
+    }
+}

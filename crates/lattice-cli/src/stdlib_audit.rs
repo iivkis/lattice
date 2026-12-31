@@ -100,6 +100,7 @@ const EXAMPLE_BLOCKED: &[(&str, &str)] = &[
     // `bind_execution::sys_clock_executes_through_the_stdlib_link`.
     ("std::sys::clock::now_nanos", "D-119/D-105"),
     ("std::sys::clock::now_sec", "D-119/D-105"),
+    ("std::sys::clock::wall_clock", "D-119/D-105"),
 ];
 
 /// Every public function has an `#[example]` — the §12.4 half that makes

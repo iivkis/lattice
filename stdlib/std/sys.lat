@@ -59,6 +59,21 @@ pub mod clock {
         }
     }
 
+    /// The wall clock (`CLOCK_REALTIME`): whole seconds since the epoch and
+    /// the nanosecond remainder, as one read — the pair `std::time::SystemTime`
+    /// is built from, so the two halves can never disagree. A failed read
+    /// answers the epoch `(0, 0)`, for the same reason `now_nanos` answers `0`.
+    // No `#[example]` for the reason `now_nanos` carries above.
+    pub fn wall_clock(cap: &Cap[clock]) -> (i64, u64)
+        requires true
+        ensures true
+        eff(clock) cost(time <= 16, work <= 16, mem <= 16)
+    {
+        let mut ts = Timespec { tv_sec: 0i64, tv_nsec: 0i64 };
+        let rc = clock_gettime(0i32, &mut ts);
+        if rc == 0i32 { (ts.tv_sec, ts.tv_nsec as u64) } else { (0i64, 0u64) }
+    }
+
     /// Whole seconds on the monotonic clock, or `-1` when the read failed.
     // No `#[example]` for the reason `now_nanos` carries above.
     pub fn now_sec(cap: &Cap[clock]) -> i64
