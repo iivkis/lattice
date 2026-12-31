@@ -77,6 +77,7 @@ pub const ALL: &[&str] = &[
     "FMT_SPEC",
     "FMT_UNSUPPORTED",
     "FNPTR_CAPTURE_LEAVES_FRAME",
+    "FNPTR_SIGNATURE",
     "FNPTR_UNEXECUTED",
     "FORMAT",
     "FREESTANDING_ALLOC",
