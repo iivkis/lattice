@@ -487,7 +487,12 @@ fn derive(
     for region in &f.regions {
         for ins in &region.instrs {
             match &ins.op {
-                Op::Alloc { .. } | Op::TryAlloc { .. } | Op::AllocFill { .. } => allocs = true,
+                Op::Alloc { .. }
+                | Op::TryAlloc { .. }
+                | Op::AllocFill { .. }
+                // Building a closure value allocates its environment block in
+                // both executors (D-93).
+                | Op::MakeClosure { .. } => allocs = true,
                 Op::FfiCall { .. } => ffi = true,
                 Op::Call { target, .. } => {
                     let name = match target {
@@ -497,6 +502,10 @@ fn derive(
                             ffi = true;
                             Some(s.clone())
                         }
+                        // A `FnPtr` call's target is a runtime value, not a
+                        // symbol this audit can price: it falls through to the
+                        // unknown-call accounting below (D-93).
+                        CallTarget::Indirect => None,
                     };
                     if let Some(n) = &name {
                         let symbol = n.split(':').next().unwrap_or(n);

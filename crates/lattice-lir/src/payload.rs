@@ -526,6 +526,46 @@ impl W {
                 self.ty_opt(ty)?;
                 self.fields(fields)?;
             }
+            LirInstr::MakeClosure {
+                target,
+                trampoline,
+                sig_params,
+                sig_rets,
+                captures,
+            } => {
+                self.u8(28);
+                self.str(target);
+                self.str(trampoline);
+                self.u32(sig_params.len() as u32);
+                for ty in sig_params {
+                    self.ty(ty)?;
+                }
+                self.u32(sig_rets.len() as u32);
+                for ty in sig_rets {
+                    self.ty(ty)?;
+                }
+                self.slots(captures)?;
+            }
+            LirInstr::CallIndirect {
+                callee,
+                sig_params,
+                sig_rets,
+                args,
+                aggregate,
+            } => {
+                self.u8(29);
+                self.u32(*callee);
+                self.u32(sig_params.len() as u32);
+                for ty in sig_params {
+                    self.ty(ty)?;
+                }
+                self.u32(sig_rets.len() as u32);
+                for ty in sig_rets {
+                    self.ty(ty)?;
+                }
+                self.slots(args)?;
+                self.bool(*aggregate);
+            }
         }
         Ok(())
     }
@@ -1032,6 +1072,59 @@ impl<'a> R<'a> {
                 ty: self.ty_opt()?,
                 fields: self.fields()?,
             },
+            28 => {
+                let target = self.str()?;
+                let trampoline = self.str()?;
+                let n = self.u32()? as usize;
+                if n > self.b.len() {
+                    return Err(truncated());
+                }
+                let mut sig_params = Vec::with_capacity(n);
+                for _ in 0..n {
+                    sig_params.push(self.ty()?);
+                }
+                let n = self.u32()? as usize;
+                if n > self.b.len() {
+                    return Err(truncated());
+                }
+                let mut sig_rets = Vec::with_capacity(n);
+                for _ in 0..n {
+                    sig_rets.push(self.ty()?);
+                }
+                LirInstr::MakeClosure {
+                    target,
+                    trampoline,
+                    sig_params,
+                    sig_rets,
+                    captures: self.slots()?,
+                }
+            }
+            29 => {
+                let callee = self.u32()?;
+                let n = self.u32()? as usize;
+                if n > self.b.len() {
+                    return Err(truncated());
+                }
+                let mut sig_params = Vec::with_capacity(n);
+                for _ in 0..n {
+                    sig_params.push(self.ty()?);
+                }
+                let n = self.u32()? as usize;
+                if n > self.b.len() {
+                    return Err(truncated());
+                }
+                let mut sig_rets = Vec::with_capacity(n);
+                for _ in 0..n {
+                    sig_rets.push(self.ty()?);
+                }
+                LirInstr::CallIndirect {
+                    callee,
+                    sig_params,
+                    sig_rets,
+                    args: self.slots()?,
+                    aggregate: self.bool()?,
+                }
+            }
             other => return Err(unknown(other, "instruction")),
         })
     }
@@ -1317,6 +1410,24 @@ where
                             walk(t, f)?;
                         }
                         tys(rets, f)?;
+                    }
+                    LirInstr::MakeClosure {
+                        sig_params,
+                        sig_rets,
+                        captures,
+                        ..
+                    }
+                    | LirInstr::CallIndirect {
+                        sig_params,
+                        sig_rets,
+                        args: captures,
+                        ..
+                    } => {
+                        tys(sig_params, f)?;
+                        tys(sig_rets, f)?;
+                        for (_, t) in captures {
+                            walk(t, f)?;
+                        }
                     }
                     LirInstr::Reduce { ty: t, .. } => walk(t, f)?,
                     LirInstr::ValuedParJoin { ty: t, fields, .. } => {

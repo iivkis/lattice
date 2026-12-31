@@ -18,8 +18,8 @@ are negatives; the swap's native backend result is pinned separately.
 | leak by overwriting a live binding | `leak_overwrite.lat` | `E3003/LEAK` | §4.2 |
 | leak by never consuming an `own` binding | `leak_unused.lat` | `E3003/LEAK` | **D-27**; §4.2 forbids it too |
 | borrow and reuse, not an escape | `borrow_escape.lat` | clean | `take(&s)` and `s.len()` borrow; no owner is consumed |
-| capture matrix: `Fn` (read-only capture, called twice) | `capture_fn.lat` | `E5006/FNPTR_UNEXECUTED` (D-93, D-108) | §4.5 |
-| capture matrix: `move` by value | `capture_move.lat` | `E5006/FNPTR_UNEXECUTED` (D-93, D-108) | §4.5 |
+| capture matrix: `Fn` (read-only capture, called twice) | `capture_fn.lat` | executes on VM and native (21 at `--arg 5`) | §4.5; D-93 |
+| capture matrix: `move` by value | `capture_move.lat` | executes on VM and native (21 at `--arg 5`) | §4.5; D-93 |
 | capture matrix: mutation without `move` | `capture_mut_no_move.lat` | `E2007/CAPTURE` | §4.5's table row: mutation requires `move` |
 | `CaptureCert` forgery | `crates/lattice-core/src/cert_check.rs`, `a_forged_capture_certificate_is_rejected` | rejected (5 forgeries) | unmentioned capture, borrow claimed for `move`, move-out claimed as borrow, mutation claimed as non-mutating, non-`Send` capture in a spawned closure |
 

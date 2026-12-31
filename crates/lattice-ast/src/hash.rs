@@ -361,6 +361,9 @@ fn encode_op(e: &mut Encoder, op: &Op) {
                     e.tag(3);
                     e.str(b);
                 }
+                CallTarget::Indirect => {
+                    e.tag(4);
+                }
             }
             e.u32(*nargs);
         }
@@ -376,6 +379,9 @@ fn encode_op(e: &mut Encoder, op: &Op) {
             CallTarget::Bind(b) => {
                 e.tag(3);
                 e.str(b);
+            }
+            CallTarget::Indirect => {
+                e.tag(4);
             }
         },
         _ => {

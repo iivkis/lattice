@@ -634,6 +634,10 @@ fn lower_one(
     if let Some(f) = f {
         out.funcs.push(f);
     }
+    // Closure bodies lowered inside this function are functions of the same
+    // program (D-93): they join the function list here, where every consumer
+    // (obligations, monomorphisation, erasure, both executors) already looks.
+    out.funcs.extend(lowerer.take_closures());
     out.diags.extend(lowerer.take_diags());
     out.reqs.extend(lowerer.take_requests());
     out.captures.extend(lowerer.take_captures());

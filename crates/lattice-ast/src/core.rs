@@ -298,6 +298,11 @@ pub enum CallTarget {
     Builtin(String),
     /// extern "C" bind symbol
     Bind(String),
+    /// Indirect call through a `FnPtr` value: operand 0 is the closure value,
+    /// the remaining operands are the visible arguments (DEVIATIONS D-93).
+    /// The signature travels on the instruction (`CoreInstr::signature`), so
+    /// erasure needs no name to resolve.
+    Indirect,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -496,6 +501,13 @@ pub enum Op {
         target: CallTarget,
         nargs: u32,
     },
+    /// Build a `FnPtr` value for the closure function `target` (DEVIATIONS
+    /// D-93): the operands are the captured values, in capture order, and the
+    /// result is typed `FnPtr[ret]`. A named function used as a value is the
+    /// zero-capture case. The visible signature travels on the instruction.
+    MakeClosure {
+        target: String,
+    },
     FoldBegin {
         decay: Decay,
         state_slots: u32,
@@ -618,6 +630,7 @@ impl Op {
             Pack => "pack",
             Unpack => "unpack",
             Call { .. } => "call",
+            MakeClosure { .. } => "closure",
             FoldBegin { .. } => "fold",
             FoldNext { .. } => "fold_next",
             FoldDone => "fold_done",

@@ -13,7 +13,9 @@ use lattice_ast::core::RegionId;
 use lattice_ast::core::{CmpPred, LitVal, ReduceOrder};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
-use lattice_lir::lir::{reduction_plan, LirFn, LirInstr, LirProgram, LirTerm, LirTy, LirValue};
+use lattice_lir::lir::{
+    closure_env_layout, reduction_plan, LirFn, LirInstr, LirProgram, LirTerm, LirTy, LirValue,
+};
 use lattice_runtime::record::{RecordKind, TraceRecord};
 use lattice_runtime::recorder::Recorder;
 use std::collections::BTreeMap;
@@ -871,6 +873,14 @@ pub struct Machine<'p> {
     /// (§12.2 `Vec[T]`). The object header carries the length; the values live
     /// here because an aggregate element has no byte encoding of its own.
     vectors: std::collections::BTreeMap<u32, Vec<Value>>,
+    /// Live closure environments, keyed by the environment block's arena
+    /// address (D-93). The block is a real allocation — a `FnPtr` field in a
+    /// `repr(C)` aggregate stores its address like any other handle — and the
+    /// captures live here for the same reason vector elements do: an
+    /// aggregate capture has no byte encoding in this executor. The target is
+    /// the closure function's index, fixed when the value was built; an
+    /// indirect call resolves through this table, never through a name.
+    closures: std::collections::BTreeMap<u32, ClosureData>,
     /// Bytes a program wrote through the `print!` family (§12.2). The machine
     /// collects them instead of writing to the process streams directly, so a
     /// caller that is itself producing structured output (`--json`, the test
@@ -976,6 +986,13 @@ impl crate::derive::DerivedHost for Machine<'_> {
     }
 }
 
+/// One live closure environment (D-93): the closure function it calls and the
+/// captured values, in the order that function's leading parameters declare.
+struct ClosureData {
+    target: usize,
+    captures: Vec<Value>,
+}
+
 const MAX_DEPTH: usize = 256;
 
 /// Whether a type fits a 64-bit lane, i.e. whether a compiled body can take it
@@ -1049,6 +1066,7 @@ impl<'p> Machine<'p> {
             slots: Vec::new(),
             widths: Vec::new(),
             vectors: std::collections::BTreeMap::new(),
+            closures: std::collections::BTreeMap::new(),
             out: Vec::new(),
             err: Vec::new(),
             text: std::collections::BTreeMap::new(),
@@ -2334,6 +2352,144 @@ impl<'p> Machine<'p> {
                     // `Cap` returned above; a `Chain` that the classification
                     // above could not resolve is a program error.
                     _ => return Err(Trap::NoSuchFunction(target.clone())),
+                }
+            }
+            LirInstr::MakeClosure {
+                target,
+                sig_params,
+                captures,
+                ..
+            } => {
+                // The target is resolved when the value is built, not when it
+                // is called: a `FnPtr` that names no function in this program
+                // is refused here, where the name still travels with the
+                // instruction (D-93).
+                let index = self
+                    .index_of(target)
+                    .ok_or_else(|| Trap::NoSuchFunction(target.clone()))?;
+                let f = self.exec[index];
+                let visible: Vec<LirTy> = f
+                    .params
+                    .iter()
+                    .skip(captures.len())
+                    .map(|(_, t)| t.clone())
+                    .collect();
+                if captures.len() > f.params.len() || visible != *sig_params {
+                    return Err(Trap::Unsupported(format!(
+                        "closure `{target}` signature mismatch: the value carries {} capture(s) \
+                         and visible signature {sig_params:?}, the function declares {} \
+                         parameter(s) ({:?})",
+                        captures.len(),
+                        f.params.len(),
+                        f.params
+                    )));
+                }
+                let mut vals = Vec::with_capacity(captures.len());
+                for (v, _) in captures {
+                    vals.push(self.value(*v)?);
+                }
+                let capture_tys: Vec<LirTy> = captures.iter().map(|(_, t)| t.clone()).collect();
+                let (size, _) = closure_env_layout(&capture_tys).unwrap_or((8, Vec::new()));
+                let env = self.arena.alloc(size as usize)?;
+                self.closures.insert(
+                    env,
+                    ClosureData {
+                        target: index,
+                        captures: vals,
+                    },
+                );
+                Some(Value::Ptr(env))
+            }
+            LirInstr::CallIndirect {
+                callee,
+                sig_params,
+                sig_rets,
+                args,
+                aggregate,
+            } => {
+                let callee_v = self.value(*callee)?;
+                let (target_index, captures, env) = match &callee_v {
+                    Value::Ptr(env) => {
+                        let data = self.closures.get(env).ok_or_else(|| {
+                            Trap::Unsupported(
+                                "indirect call through a pointer that is not a closure \
+                                 environment"
+                                    .into(),
+                            )
+                        })?;
+                        (data.target, data.captures.clone(), Some(*env))
+                    }
+                    Value::Sym(name) => {
+                        // A hand-built program may still carry a named
+                        // function as a symbol; the compiler's own path builds
+                        // an env block instead (D-93).
+                        let index = self
+                            .index_of(name)
+                            .ok_or_else(|| Trap::NoSuchFunction(name.clone()))?;
+                        (index, Vec::new(), None)
+                    }
+                    other => {
+                        return Err(Trap::Unsupported(format!(
+                            "indirect call through {other:?}, which is not a closure value"
+                        )));
+                    }
+                };
+                let f = self.exec[target_index];
+                // The signature is checked before the callee runs — before
+                // any argument is moved, any capture is read, any step of the
+                // body is charged. A mismatch discovered after the call would
+                // be a side effect the caller never agreed to (the Wasm
+                // `call_indirect` discipline; `docs/SPECIALISATION.md` §9).
+                let visible: Vec<LirTy> = f
+                    .params
+                    .iter()
+                    .skip(captures.len())
+                    .map(|(_, t)| t.clone())
+                    .collect();
+                if visible != *sig_params || f.rets != *sig_rets {
+                    return Err(Trap::Unsupported(format!(
+                        "indirect call signature mismatch: `{}` declares visible parameters \
+                         {visible:?} -> {:?}, this call site checked {sig_params:?} -> \
+                         {sig_rets:?}; the callee was not called",
+                        f.name, f.rets
+                    )));
+                }
+                let mut vals = captures.clone();
+                for (a, _) in args {
+                    vals.push(self.value(*a)?);
+                }
+                let out = match self.run_compiled_function(target_index, &vals)? {
+                    Some(out) => out,
+                    None => self.call(target_index, &vals)?,
+                };
+                // A `&mut` capture the body wrote travels back into the
+                // environment, so the next call through this value sees it —
+                // the same write-back a direct call applies to its caller.
+                if let Some(env) = env {
+                    for (index, value) in &out.updates {
+                        if *index < captures.len() {
+                            if let Some(data) = self.closures.get_mut(&env) {
+                                if let Some(slot) = data.captures.get_mut(*index) {
+                                    *slot = value.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                let return_count = out.rets.len();
+                let value = match return_count {
+                    0 => Value::Unit,
+                    1 => out.rets.first().cloned().unwrap_or(Value::Unit),
+                    _ => Value::Agg(out.rets),
+                };
+                if *aggregate && return_count <= 1 {
+                    Some(match value {
+                        Value::Agg(_) => value,
+                        Value::Unit if return_count == 0 => Value::Agg(Vec::new()),
+                        other => Value::Agg(vec![other]),
+                    })
+                } else {
+                    Some(value)
                 }
             }
             LirInstr::Zeroize(v) => {

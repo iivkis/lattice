@@ -9,7 +9,8 @@ use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
 use lattice_lir::exports::CStruct;
 use lattice_lir::lir::{
-    multi_return_layout, reduction_plan, LirFn, LirInstr, LirProgram, LirTerm, LirTy,
+    closure_env_layout, fn_sig_id, multi_return_layout, reduction_plan, LirFn, LirInstr,
+    LirProgram, LirTerm, LirTy,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -2561,6 +2562,166 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 );
             } else {
                 let _ = writeln!(e.out, "  {v} = add {} %v{ptr}, 0", ir_ty(result));
+            }
+        }
+        LirInstr::MakeClosure {
+            trampoline,
+            sig_rets,
+            captures,
+            ..
+        } => {
+            // The environment block mirrors the VM's (D-93): a heap block
+            // whose word 0 is the trampoline's code pointer and whose
+            // captures sit at `closure_env_layout` offsets. It goes through
+            // `lat_alloc`, so a program that builds a closure takes the
+            // hosted runtime like every other heap block in the program.
+            let v = d("closure");
+            if let Some(dst) = dst {
+                e.types.insert(
+                    dst,
+                    LirTy::Fn {
+                        sig: fn_sig_id(sig_rets),
+                    },
+                );
+            }
+            let capture_tys: Vec<LirTy> = captures.iter().map(|(_, t)| t.clone()).collect();
+            let Some((size, offsets)) = closure_env_layout(&capture_tys) else {
+                e.fail("closure capture has no stored layout for an environment block");
+                return;
+            };
+            let f = e.need_intrinsic("lat_alloc", "ptr", &["i64"]);
+            let _ = writeln!(e.out, "  {v} = call ptr @{f}(i64 {size})");
+            let sym = e.symbol(trampoline);
+            let _ = writeln!(e.out, "  store ptr @{sym}, ptr {v}, align 8");
+            for (i, ((value, ty), offset)) in captures.iter().zip(offsets.iter()).enumerate() {
+                let _ = writeln!(
+                    e.out,
+                    "  %envcap{tag}_{i} = getelementptr inbounds i8, ptr {v}, i64 {offset}"
+                );
+                let _ = writeln!(
+                    e.out,
+                    "  store {} %v{value}, ptr %envcap{tag}_{i}, align {}",
+                    ir_ty(ty),
+                    ty.align().unwrap_or(1).max(1)
+                );
+            }
+        }
+        LirInstr::CallIndirect {
+            callee,
+            sig_rets,
+            args,
+            aggregate,
+            ..
+        } => {
+            // The code pointer is word 0 of the environment block, and the
+            // block itself is the trampoline's first argument: one uniform
+            // `(env, visible…)` ABI for every closure value, captured or not
+            // (D-93). The visible signature was checked by erasure against
+            // the trampoline this callee was built with, so the call site
+            // needs no further check of its own.
+            let code = format!("%fncode{tag}");
+            let _ = writeln!(e.out, "  {code} = load ptr, ptr %v{callee}, align 8");
+            let mut a: Vec<String> = vec![format!("ptr %v{callee}")];
+            for (x, ty) in args {
+                a.push(format!("{} %v{x}", ir_ty(ty)));
+            }
+            let single_struct = matches!(sig_rets.as_slice(), [LirTy::Struct { .. }]);
+            let multi = sig_rets.len() > 1;
+            if multi || single_struct {
+                // The trampoline's internal ABI: a leading caller-owned
+                // result block, exactly as a direct call to a function with
+                // these returns would be emitted.
+                let Some((size, _slots)) = multi_return_layout(sig_rets) else {
+                    e.fail("indirect call has no computable result layout");
+                    return;
+                };
+                let slot = match dst {
+                    Some(value) => value,
+                    None => {
+                        let Some(value) = e.fresh_value() else {
+                            e.fail("no fresh SSA id for indirect call result");
+                            return;
+                        };
+                        value
+                    }
+                };
+                e.spill(format!(
+                    "%v{slot} = alloca i8, i64 {size}, align 64 ; indirect multi-return"
+                ));
+                if let Some(dst) = dst {
+                    if single_struct {
+                        e.types.insert(dst, sig_rets[0].clone());
+                    } else {
+                        e.types.insert(
+                            dst,
+                            LirTy::Ptr {
+                                to: Box::new(LirTy::int(8, false)),
+                                mutable: false,
+                            },
+                        );
+                    }
+                }
+                a.insert(0, format!("ptr %v{slot}"));
+                let _ = writeln!(e.out, "  call void {code}({})", a.join(", "));
+            } else if *aggregate && sig_rets.len() == 1 {
+                // One surviving scalar of a flattened aggregate return: the
+                // trampoline returns it normally, and the caller's aggregate
+                // block boxes it at its single slot, as for a direct call.
+                let Some((size, slots)) = multi_return_layout(sig_rets) else {
+                    e.fail("indirect call has no computable result layout");
+                    return;
+                };
+                let Some(temp) = e.fresh_value() else {
+                    e.fail("no fresh SSA id for indirect call result");
+                    return;
+                };
+                let slot = match dst {
+                    Some(value) => value,
+                    None => {
+                        let Some(value) = e.fresh_value() else {
+                            e.fail("no fresh SSA id for indirect call result");
+                            return;
+                        };
+                        value
+                    }
+                };
+                e.spill(format!(
+                    "%v{slot} = alloca i8, i64 {size}, align 64 ; indirect aggregate"
+                ));
+                if let Some(dst) = dst {
+                    e.types.insert(
+                        dst,
+                        LirTy::Ptr {
+                            to: Box::new(LirTy::int(8, false)),
+                            mutable: false,
+                        },
+                    );
+                }
+                let ret = ir_ty(&sig_rets[0]);
+                let _ = writeln!(e.out, "  %v{temp} = call {ret} {code}({})", a.join(", "));
+                let Some((offset, ty)) = slots.first() else {
+                    e.fail("indirect aggregate call result has no return slot");
+                    return;
+                };
+                let _ = writeln!(
+                    e.out,
+                    "  %fnslot{slot} = getelementptr inbounds i8, ptr %v{slot}, i64 {offset}"
+                );
+                let _ = writeln!(
+                    e.out,
+                    "  store {} %v{temp}, ptr %fnslot{slot}, align {}",
+                    ir_ty(ty),
+                    ty.align().unwrap_or(1).max(1)
+                );
+            } else if sig_rets.is_empty() {
+                let _ = writeln!(e.out, "  call void {code}({})", a.join(", "));
+            } else {
+                let v = d("call");
+                if let Some(dst) = dst {
+                    e.types.insert(dst, sig_rets[0].clone());
+                }
+                let ret = ir_ty(&sig_rets[0]);
+                let _ = writeln!(e.out, "  {v} = call {ret} {code}({})", a.join(", "));
             }
         }
         LirInstr::Call {

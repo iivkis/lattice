@@ -393,6 +393,23 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
                     mutable: true,
                 },
                 "Arr" => return array_lir_ty(args, env),
+                // A `FnPtr` value is one address — its environment block
+                // (D-93). The tag is a pure function of the declared result
+                // type, the only part `FnPtr[ret]` names; the visible
+                // parameters are checked on the call instruction itself.
+                "FnPtr" => {
+                    let rets: Vec<LirTy> = args
+                        .first()
+                        .and_then(|arg| match arg {
+                            lattice_ast::surface::TypeArg::Type(t) => stored_lir_ty(t, env),
+                            _ => None,
+                        })
+                        .into_iter()
+                        .collect();
+                    LirTy::Fn {
+                        sig: crate::lir::fn_sig_id(&rets),
+                    }
+                }
                 "Secret" => match args.first() {
                     Some(lattice_ast::surface::TypeArg::Type(t)) => stored_lir_ty(t, env)?,
                     _ => return None,
@@ -1269,9 +1286,25 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
     let mut calls: Vec<String> = Vec::new();
     for r in &regions {
         for i in &r.instrs {
-            if let LirInstr::Call { target, .. } = i {
-                if !calls.contains(target) {
-                    calls.push(target.clone());
+            let named = match i {
+                LirInstr::Call { target, .. } => Some(target.as_str()),
+                LirInstr::MakeClosure {
+                    target, trampoline, ..
+                } => {
+                    // The closure body is called through its trampoline, and
+                    // both names belong in the link table (D-93).
+                    for name in [target.as_str(), trampoline.as_str()] {
+                        if !calls.contains(&name.to_string()) {
+                            calls.push(name.to_string());
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            };
+            if let Some(target) = named {
+                if !calls.contains(&target.to_string()) {
+                    calls.push(target.to_string());
                 }
             }
         }
@@ -2146,11 +2179,156 @@ fn translate(
             },
             true,
         ),
+        MakeClosure { target } => {
+            // The operands are the captures, in the order the closure
+            // function's parameters declare them (D-93). A capture whose type
+            // erases (a `()` capture, a token) has no operand in the block —
+            // the closure function's parameter erases with it, in the same
+            // lockstep `Call` uses for erased formals.
+            let formal = ins.signature.as_ref().map(|s| s.params.clone());
+            let returns: Vec<Type> = ins
+                .signature
+                .as_ref()
+                .map(|s| s.rets.clone())
+                .or_else(|| {
+                    // A named function used as a value may arrive without a
+                    // signature (hand-built Core): the `FnPtr[ret]` result
+                    // type still names the return.
+                    ins.result_ty.as_ref().and_then(|ty| match &ty.kind {
+                        TypeKind::Path { args, .. } => args.first().and_then(|arg| match arg {
+                            lattice_ast::surface::TypeArg::Type(t) => Some(vec![t.clone()]),
+                            _ => None,
+                        }),
+                        _ => None,
+                    })
+                })
+                .unwrap_or_default();
+            let mut captures = Vec::new();
+            for (i, operand) in ins.operands.iter().enumerate() {
+                let formal_ty = formal
+                    .as_ref()
+                    .and_then(|ps| ps.get(i))
+                    .or_else(|| value_types.get(operand));
+                let actual_ty = value_types.get(operand);
+                let lir_ty = formal_ty
+                    .and_then(|t| stored_lir_ty(t, &opts.layout))
+                    .or_else(|| actual_ty.and_then(|t| stored_lir_ty(t, &opts.layout)));
+                let Some(lir_ty) = lir_ty else {
+                    if formal_ty.map(definitely_erased_type).unwrap_or(false) {
+                        continue;
+                    }
+                    return None;
+                };
+                if let Some(value) = ctx.value(*operand) {
+                    captures.push((value, lir_ty));
+                } else if !formal_ty.map(definitely_erased_type).unwrap_or(false) {
+                    return None;
+                }
+            }
+            // The signature is the closure function's own: the first
+            // `operands.len()` entries are its captures (typed above), the
+            // rest are the visible parameters. A hand-built instruction with
+            // no signature carries no visible list to check against.
+            let sig_params: Vec<LirTy> = ins
+                .signature
+                .as_ref()
+                .map(|s| {
+                    s.params
+                        .iter()
+                        .skip(ins.operands.len())
+                        .filter_map(|t| stored_lir_ty(t, &opts.layout))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let sig_rets: Vec<LirTy> = returns
+                .iter()
+                .filter_map(|t| stored_lir_ty(t, &opts.layout))
+                .collect();
+            let trampoline = crate::lir::closure_trampoline_name(target, &sig_params, &sig_rets);
+            (
+                LirInstr::MakeClosure {
+                    target: target.clone(),
+                    trampoline,
+                    sig_params,
+                    sig_rets,
+                    captures,
+                },
+                true,
+            )
+        }
         Call { target, nargs } => {
+            if matches!(target, CallTarget::Indirect) {
+                // Operand 0 is the `FnPtr` value; the rest are the visible
+                // arguments (D-93). The signature on the instruction is the
+                // contract both executors check before the callee runs.
+                let &callee_core = ins.operands.first()?;
+                let callee = ctx.value(callee_core)?;
+                let formal = ins.signature.as_ref().map(|s| s.params.clone());
+                let returns: Vec<Type> = ins
+                    .signature
+                    .as_ref()
+                    .map(|s| s.rets.clone())
+                    .or_else(|| {
+                        ins.result_ty
+                            .clone()
+                            .or_else(|| ins.result.and_then(|v| value_types.get(&v)).cloned())
+                            .map(|t| vec![t])
+                    })
+                    .unwrap_or_default();
+                let mut args = Vec::new();
+                let mut sig_params = Vec::new();
+                for (i, operand) in ins
+                    .operands
+                    .iter()
+                    .skip(1)
+                    .take((*nargs as usize).min(ins.operands.len().saturating_sub(1)))
+                    .enumerate()
+                {
+                    let formal_ty = formal
+                        .as_ref()
+                        .and_then(|ps| ps.get(i + 1))
+                        .or_else(|| value_types.get(operand));
+                    let actual_ty = value_types.get(operand);
+                    let lir_ty = formal_ty
+                        .and_then(|t| stored_lir_ty(t, &opts.layout))
+                        .or_else(|| actual_ty.and_then(|t| stored_lir_ty(t, &opts.layout)));
+                    let Some(lir_ty) = lir_ty else {
+                        if formal_ty.map(definitely_erased_type).unwrap_or(false) {
+                            continue;
+                        }
+                        return None;
+                    };
+                    if let Some(value) = ctx.value(*operand) {
+                        args.push((value, lir_ty.clone()));
+                        sig_params.push(lir_ty);
+                    } else if !formal_ty.map(definitely_erased_type).unwrap_or(false) {
+                        return None;
+                    }
+                }
+                let aggregate = returns.len() > 1;
+                let sig_rets: Vec<LirTy> = returns
+                    .iter()
+                    .filter_map(|t| stored_lir_ty(t, &opts.layout))
+                    .collect();
+                let result = out_val(ctx, ins);
+                return Some((
+                    LirInstr::CallIndirect {
+                        callee,
+                        sig_params,
+                        sig_rets,
+                        args,
+                        aggregate,
+                    },
+                    result,
+                ));
+            }
             let sym = match target {
                 CallTarget::Hash(h) => format!("#{h}"),
                 CallTarget::Builtin(b) => b.clone(),
                 CallTarget::Bind(b) => b.clone(),
+                // Handled by the branch above; the string only keeps this
+                // match total without a panic path.
+                CallTarget::Indirect => "#fnptr".to_string(),
             };
             let formal = ins.signature.as_ref().map(|s| s.params.clone());
             let returns = ins
@@ -2565,12 +2743,146 @@ fn make_poll(mut polls: Vec<LirFn>, _f: LirFn) -> LirFn {
 }
 
 /// Erase a whole program.
+/// The uniform `(env, visible…)` trampoline for one closure target (D-93).
+///
+/// A `FnPtr` value's captures are known only to the value, so no call site can
+/// pass them; the trampoline is the one function that *does* know them: it
+/// loads each capture out of the environment block and calls the closure
+/// function with captures first, exactly as the function's parameters declare
+/// them. Built here, in erasure, so the trampoline is part of the immutable
+/// LIR program both executors run — never a runtime invention.
+fn closure_trampoline(
+    target_fn: &LirFn,
+    sig_params: &[LirTy],
+    sig_rets: &[LirTy],
+    captures: &[(LirValue, LirTy)],
+) -> Option<LirFn> {
+    let capture_tys: Vec<LirTy> = captures.iter().map(|(_, t)| t.clone()).collect();
+    let expected_visible = target_fn.params.len().checked_sub(capture_tys.len())?;
+    if sig_params.len() != expected_visible {
+        return None;
+    }
+    let visible: Vec<LirTy> = target_fn.params[capture_tys.len()..]
+        .iter()
+        .map(|(_, t)| t.clone())
+        .collect();
+    if visible != sig_params {
+        return None;
+    }
+    let (_, offsets) = crate::lir::closure_env_layout(&capture_tys)?;
+    // Value ids: 0 is the environment, 1..=n the visible parameters, then one
+    // load per capture, then the call result.
+    let env = 0u32;
+    let mut next = 1u32;
+    let mut params = vec![(
+        env,
+        LirTy::Ptr {
+            to: Box::new(LirTy::Fn {
+                sig: crate::lir::fn_sig_id(&target_fn.rets),
+            }),
+            mutable: false,
+        },
+    )];
+    for ty in &visible {
+        params.push((next, ty.clone()));
+        next += 1;
+    }
+    let mut instrs = Vec::new();
+    let mut results = Vec::new();
+    let mut call_args: Vec<(LirValue, LirTy)> = Vec::new();
+    for (i, (ty, offset)) in capture_tys.iter().zip(offsets.iter()).enumerate() {
+        instrs.push(LirInstr::Field {
+            base: env,
+            index: i as u32,
+            ty: ty.clone(),
+            offset: *offset,
+        });
+        results.push(Some(next));
+        call_args.push((next, ty.clone()));
+        next += 1;
+    }
+    for (i, ty) in visible.iter().enumerate() {
+        call_args.push((1 + i as u32, ty.clone()));
+    }
+    instrs.push(LirInstr::Call {
+        target: target_fn.name.clone(),
+        args: call_args,
+        rets: target_fn.rets.clone(),
+        aggregate: false,
+    });
+    let call_result = next;
+    let has_result = !target_fn.rets.is_empty();
+    results.push(has_result.then_some(call_result));
+    let ret_values = if has_result {
+        vec![call_result]
+    } else {
+        Vec::new()
+    };
+    let _ = sig_rets;
+    let mut f = LirFn {
+        name: crate::lir::closure_trampoline_name(&target_fn.name, sig_params, sig_rets),
+        core_hash: target_fn.core_hash.clone(),
+        hash: Hash::zero(),
+        params,
+        rets: target_fn.rets.clone(),
+        entry: 0,
+        regions: vec![LirRegion {
+            id: 0,
+            label: "fnptr.trampoline".to_string(),
+            params: Vec::new(),
+            instrs,
+            results,
+            term: LirTerm::Ret(ret_values, Vec::new()),
+        }],
+        is_poll: false,
+        state_slots: Vec::new(),
+        calls: vec![target_fn.name.clone()],
+    };
+    f.compute_hash();
+    Some(f)
+}
+
 pub fn erase_program(prog: &CoreProgram, opts: &EraseOptions) -> (LirProgram, EraseReport) {
     let mut report = EraseReport::default();
     let mut functions = Vec::new();
     for f in &prog.functions {
         functions.push(erase_fn(f, opts, &mut report));
     }
+    // One trampoline per (closure target, visible signature) pair the program
+    // builds (D-93). A `MakeClosure` whose target or signature does not line
+    // up with the erased closure function gets none: `validate_program`
+    // refuses the program below with the name in the message, which is the
+    // failure a missing trampoline would otherwise become at link time.
+    let mut trampolines: Vec<LirFn> = Vec::new();
+    for f in &functions {
+        for r in &f.regions {
+            for ins in &r.instrs {
+                if let LirInstr::MakeClosure {
+                    target,
+                    trampoline,
+                    sig_params,
+                    sig_rets,
+                    captures,
+                } = ins
+                {
+                    if trampolines.iter().any(|t| &t.name == trampoline)
+                        || functions.iter().any(|t| &t.name == trampoline)
+                    {
+                        continue;
+                    }
+                    let Some(target_fn) = functions.iter().find(|t| &t.name == target) else {
+                        continue;
+                    };
+                    if let Some(tramp) =
+                        closure_trampoline(target_fn, sig_params, sig_rets, captures)
+                    {
+                        trampolines.push(tramp);
+                    }
+                }
+            }
+        }
+    }
+    functions.extend(trampolines);
     let exports = crate::exports::ExportTable::build(&functions, opts);
     let mut program = LirProgram {
         functions,
@@ -2767,6 +3079,44 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
                 reads.clear();
                 ins.reads_into(&mut reads);
                 check_lir_values(defined, &f.name, r.id, reads.iter().copied(), &site)?;
+                // A closure value is only honest if both its body and its
+                // trampoline are in the program, and the captures it stores
+                // are exactly the body's leading parameters (D-93). A missing
+                // trampoline would otherwise surface as a link error in one
+                // executor and a trap in the other.
+                if let LirInstr::MakeClosure {
+                    target,
+                    trampoline,
+                    sig_params,
+                    captures,
+                    ..
+                } = ins
+                {
+                    let body = program.by_name(target);
+                    let tramp = program.by_name(trampoline);
+                    let fits = match (body, tramp) {
+                        (Some(body), Some(_)) => {
+                            body.params.len() == captures.len() + sig_params.len()
+                                && captures
+                                    .iter()
+                                    .zip(body.params.iter())
+                                    .all(|((_, cap_ty), (_, param_ty))| cap_ty == param_ty)
+                        }
+                        _ => false,
+                    };
+                    if !fits {
+                        return Err(erasure_diagnostic(
+                            &f.name,
+                            format!(
+                                "closure target `{target}` and trampoline `{trampoline}` do not \
+                                 line up with {} capture(s) and {} visible parameter(s) \
+                                 (DEVIATIONS D-93)",
+                                captures.len(),
+                                sig_params.len()
+                            ),
+                        ));
+                    }
+                }
             }
 
             match &r.term {

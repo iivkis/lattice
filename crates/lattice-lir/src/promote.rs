@@ -145,6 +145,20 @@ fn escaping_allocations(f: &LirFn) -> BTreeSet<LirValue> {
                         mark(*value);
                     }
                 }
+                // Captures are retained by the environment block and the
+                // callee pointer is dereferenced by the dispatch, so neither
+                // may be stack-promoted (D-93).
+                LirInstr::MakeClosure { captures, .. } => {
+                    for (value, _) in captures {
+                        mark(*value);
+                    }
+                }
+                LirInstr::CallIndirect { callee, args, .. } => {
+                    mark(*callee);
+                    for (value, _) in args {
+                        mark(*value);
+                    }
+                }
                 LirInstr::Bin { lhs, rhs, .. } => {
                     mark(*lhs);
                     mark(*rhs);
