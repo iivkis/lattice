@@ -143,7 +143,7 @@ pub fn main() -> u64 {
 fn a_generic_caller_instantiates_its_generic_callee() {
     let path = scratch(
         "generic_calls_generic",
-        r#"pub fn swap_at(a: Arr[u32, n], i: usize, j: usize, n: usize) -> Arr[u32, n] requires i < n requires j < n eff() cost(time <= 4, work <= 4, mem = 0) {
+        r#"pub fn swap_at(a: own Arr[u32, n], i: usize, j: usize, n: usize) -> Arr[u32, n] requires i < n requires j < n eff() cost(time <= 4, work <= 4, mem = 0) {
     let vi = a[i];
     let vj = a[j];
     a.with(i, vj).with(j, vi)

@@ -10283,6 +10283,23 @@ impl<'a> Lowerer<'a> {
         label: Label,
     ) -> Result<(), Diagnostic> {
         self.rebound_ghost.clear();
+        // A bound array is a value of its own (D-132): `let b = a` must not
+        // leave `b` and `a` naming one buffer, or `a[i] = v` would show
+        // through `b`. `own`/borrow bindings name a handle, not a value, and
+        // keep it as it is.
+        if matches!(pattern, Pattern::Bind(_)) && is_plain_array(&ty) {
+            let t = Typed { op, ty, label };
+            let v = self.materialise(&t);
+            let copy = self.emit_typed(
+                Op::CopyArr {
+                    ty: type_key(&t.ty),
+                },
+                vec![v],
+                vec![],
+                t.ty.clone(),
+            );
+            return self.bind_pattern_inner(pattern, t.ty, Operand::Value(copy), label);
+        }
         self.bind_pattern_inner(pattern, ty, op, label)
     }
 
@@ -10757,6 +10774,29 @@ impl<'a> Lowerer<'a> {
             }
         }
         let t = self.lower_expr_expected(e, expected)?;
+        // An `own Arr` parameter is the callee's licence to write into the
+        // storage it is handed, so a *value* argument must be duplicated first
+        // (D-132): otherwise a callee could rewrite an array its caller still
+        // holds under another name. An `own` argument is already the single
+        // handle on its storage and moves as it is.
+        if let Some(want) = expected {
+            if self.takes_array_storage(want) && is_plain_array(&t.ty) {
+                let v = self.materialise(&t);
+                let copy = self.emit_typed(
+                    Op::CopyArr {
+                        ty: type_key(&t.ty),
+                    },
+                    vec![v],
+                    vec![],
+                    t.ty.clone(),
+                );
+                return Ok(Typed {
+                    op: Operand::Value(copy),
+                    ty: t.ty,
+                    label: t.label,
+                });
+            }
+        }
         // Closed existential (D-118 step 4): a concrete member packs
         // into the synthetic enum where the formal parameter is `any`.
         match expected {
@@ -10941,6 +10981,9 @@ impl<'a> Lowerer<'a> {
                         _ => None,
                     });
                     let t = self.lower_expr_expected(x, formal)?;
+                    // A tuple element is a place that outlives the expression
+                    // (D-132): a plain `Arr` goes in as a copy, like a field.
+                    let t = self.field_value(t);
                     label = label.join(t.label);
                     tys.push(t.ty.clone());
                     ops.push(self.materialise(&t));
@@ -11262,12 +11305,13 @@ impl<'a> Lowerer<'a> {
                     }
                     let ft = declared.map(|t| substitute(t, &subs));
                     let t = self.lower_expr_expected(&f.value, ft.as_ref())?;
-                    if let Some(ft) = ft {
-                        self.check_typed(&ft, &t, &f.value)?;
+                    if let Some(ft) = ft.as_ref() {
+                        self.check_typed(ft, &t, &f.value)?;
                     }
                     if let Some(declared) = declared {
                         infer_types(declared, &t.ty, &names, &mut subs);
                     }
+                    let t = self.field_value(t);
                     label = label.join(t.label);
                     ops.push(self.materialise(&t));
                 }
@@ -13546,6 +13590,17 @@ fn common_float_kind(a: &Type, b: &Type) -> Option<lattice_ast::core::FloatTy> {
     })
 }
 
+/// Whether `ty` is a plain `Arr[…]` value: `Copy`/`Pod`, not a mode and not a
+/// view. A plain array argument is duplicated before a callee can write into it
+/// (D-132); `own`/borrow forms pass their storage as it is.
+fn is_plain_array(ty: &Type) -> bool {
+    head_name(ty) == "Arr"
+        && !matches!(
+            ty.kind,
+            TypeKind::Own(_) | TypeKind::Borrow { .. } | TypeKind::Slice(_)
+        )
+}
+
 /// The element type of an indexable type, looking through `own` and `&`.
 /// Indexing reads *through* a borrow and does not consume an `own` array
 /// (§4.3), so neither wrapper changes what one element is.
@@ -14113,6 +14168,59 @@ fn ty_var(t: &Typed) -> String {
 }
 
 impl<'a> Lowerer<'a> {
+    /// The storage a consuming array update (`with`/`set`) writes into.
+    ///
+    /// `Arr[T, n]` is a `Copy`/`Pod` value (§4.1): two names for one array are two
+    /// *values*, so an update through one must not reach the other. The array a
+    /// plain (non-`own`) receiver names is therefore duplicated first and the write
+    /// lands in the copy — `a.with(i, v)` leaves `a` alone and a callee's update
+    /// never rewrites its caller's array (D-132). An `own` receiver is the only
+    /// handle on its storage (the caller moved it), so it is updated in place: that
+    /// is the whole point of `own`. A borrow is excluded for the same reason `own`
+    /// is included — `&mut Arr` exists to reach the original.
+    fn update_receiver(&mut self, base: ValueId, ty: &Type) -> ValueId {
+        if !is_plain_array(ty) {
+            return base;
+        }
+        self.emit_typed(
+            Op::CopyArr { ty: type_key(ty) },
+            vec![base],
+            vec![],
+            ty.clone(),
+        )
+    }
+
+    /// Whether `ty` is an `own Arr[…]` parameter: the callee may write into
+    /// the storage it receives, so a value argument has to be copied first.
+    fn takes_array_storage(&self, ty: &Type) -> bool {
+        matches!(ty.kind, TypeKind::Own(_)) && head_name(ty) == "Arr"
+    }
+
+    /// A value on its way into an aggregate field (D-132).
+    ///
+    /// A field is a place that outlives the expression that fills it, so a plain
+    /// `Arr` goes in as a copy: otherwise `Holder { arr: a }` and `a` would name
+    /// one buffer and `a[i] = v` would show through the record.
+    fn field_value(&mut self, t: Typed) -> Typed {
+        if !is_plain_array(&t.ty) {
+            return t;
+        }
+        let v = self.materialise(&t);
+        let copy = self.emit_typed(
+            Op::CopyArr {
+                ty: type_key(&t.ty),
+            },
+            vec![v],
+            vec![],
+            t.ty.clone(),
+        );
+        Typed {
+            op: Operand::Value(copy),
+            ty: t.ty,
+            label: t.label,
+        }
+    }
+
     fn fixed_array(ty: &Type) -> Option<(Type, u32)> {
         let args = type_args(ty);
         let elem = match args.first() {
@@ -19828,6 +19936,7 @@ impl<'a> Lowerer<'a> {
             let value = self.lower_expr_expected(&initializer.value, Some(&formal))?;
             self.check_typed(&formal, &value, &initializer.value)?;
             infer_types(field_ty, &value.ty, &info.generics, &mut subs);
+            let value = self.field_value(value);
             label = label.join(value.label);
             payload.push(self.materialise(&value));
             initializers.push(initializer.value.clone());
@@ -21393,13 +21502,29 @@ impl<'a> Lowerer<'a> {
         let mut actual = Vec::new();
         let mut lowered_args = Vec::new();
         let offset = usize::from(sig.as_ref().is_some_and(|s| s.has_self()));
+        // `with`/`set` have no declared signature (they are the §4.2 consuming
+        // array update), so their arguments used to be lowered with no expected
+        // type: an unsuffixed literal became `i64` and the update wrote eight
+        // bytes at an `i64` stride into a `u32` element array — outside the
+        // slot it named, which is how `a.with(1, 99)` lost its write (D-132).
+        // The element type is the formal type of the value; the index is a
+        // `usize`, as for indexing.
+        let update_formals: Vec<Type> = match (name, head.as_str()) {
+            ("with" | "set", "Arr") => vec![
+                path_type("usize", span),
+                elem_of(&r.ty).unwrap_or_else(|| path_type("?", span)),
+            ],
+            _ => Vec::new(),
+        };
         for (i, a) in args.iter().enumerate() {
-            let formal = sig.as_ref().and_then(|s| {
-                self.instantiate(s, type_args, &actual, Some(&r.ty))
-                    .1
-                    .get(offset + i)
-                    .cloned()
-                    .flatten()
+            let formal = update_formals.get(i).cloned().or_else(|| {
+                sig.as_ref().and_then(|s| {
+                    self.instantiate(s, type_args, &actual, Some(&r.ty))
+                        .1
+                        .get(offset + i)
+                        .cloned()
+                        .flatten()
+                })
             });
             if let Some(t) = &formal {
                 check_literal_against(t, a)?;
@@ -21690,6 +21815,9 @@ impl<'a> Lowerer<'a> {
             }
             "with" => {
                 let elem_ty = elem_of(&r.ty).unwrap_or_else(|| path_type("?", span));
+                if let Some(slot) = ops.first_mut() {
+                    *slot = self.update_receiver(*slot, &r.ty);
+                }
                 let v = self.emit_typed(
                     Op::Write {
                         ty: type_key(&elem_ty),
@@ -21831,6 +21959,9 @@ impl<'a> Lowerer<'a> {
                 // update as `with`; it is a typed Write, never a call to an
                 // undeclared `Arr::set` symbol (L3/L4).
                 let elem_ty = elem_of(&r.ty).unwrap_or_else(|| path_type("?", span));
+                if let Some(slot) = ops.first_mut() {
+                    *slot = self.update_receiver(*slot, &r.ty);
+                }
                 let v = self.emit_typed(
                     Op::Write {
                         ty: type_key(&elem_ty),
