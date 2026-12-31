@@ -4093,6 +4093,24 @@ impl<'p> Machine<'p> {
                 };
                 Some(Value::Ptr(self.arena.alloc(size.saturating_mul(n).max(1))?))
             }
+            LirInstr::CopyArr { src, ty } => {
+                // A deep array copy (D-132). The length is closed in the type, so
+                // the byte count is the same constant the native backend copies.
+                let value = self.value(*src)?;
+                let size = ty.size().unwrap_or(1).max(1) as usize;
+                let source = match value {
+                    Value::Ptr(p) | Value::Slice { ptr: p, .. } => p,
+                    other => {
+                        return Err(Trap::Unsupported(format!(
+                            "an array copy needs an array value, not {other:?}"
+                        )))
+                    }
+                };
+                let dst = self.arena.alloc(size)?;
+                let bytes = self.arena.read(source, 0, size)?.to_vec();
+                self.arena.write(dst, 0, &bytes)?;
+                Some(Value::Ptr(dst))
+            }
             LirInstr::Free(v) => {
                 let value = self.value(*v)?;
                 self.free_value(value)?;

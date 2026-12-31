@@ -44,6 +44,7 @@ use lattice_ast::core::{CallTarget, CoreFn, FnKind, Op, Terminator};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
     Block, CostDim, Expr, ExprKind, FnDecl, ImplItem, Item, ItemKind, Param, ParamKind, TraitItem,
+    Type, TypeArg, TypeKind,
 };
 use lattice_ast::Span;
 use std::cmp::Reverse;
@@ -1163,6 +1164,35 @@ fn sizeof_prim(ty: &str) -> Option<u64> {
     })
 }
 
+/// Bytes of a closed `Arr[T, n]` value whose element has a scalar size.
+///
+/// `None` when the length or the element size is not a constant this pass can
+/// read — the same honesty the `Alloc` arm applies to an aggregate element.
+fn array_bytes(ty: &Type) -> Option<u64> {
+    let TypeKind::Path { path, args } = &ty.kind else {
+        return None;
+    };
+    if path.segments.last()?.name != "Arr" {
+        return None;
+    }
+    let elem = match args.first()? {
+        TypeArg::Type(t) => t,
+        _ => return None,
+    };
+    let len = match args.get(1)? {
+        TypeArg::Const(e) => crate::types::const_int(e)?,
+        TypeArg::Type(t) => match &t.kind {
+            TypeKind::Path { path, args } if args.is_empty() => {
+                path.segments.last()?.name.parse::<i128>().ok()?
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let each = sizeof_prim(&crate::types::type_key(elem))?;
+    Some(each.saturating_mul(u64::try_from(len).ok()?))
+}
+
 /// §4.7's `round_up_64`: heap allocations are 64-byte aligned, so a
 /// live allocation's size counts rounded up to the alignment.
 fn round_up_64(bytes: u64) -> u64 {
@@ -1436,6 +1466,17 @@ impl<'a> SynthCtx<'a> {
                 }
             }
             Op::CopySlice => None,
+            // A deep array copy (D-132) allocates the array's own bytes: `n` is
+            // closed in the type, so the size is a constant of the program, and
+            // `mem` counts it like any other live allocation.
+            Op::CopyArr { .. } => {
+                if dim != SynthDim::Mem {
+                    sb_const(1)
+                } else {
+                    let bytes = ins.result_ty.as_ref().and_then(array_bytes);
+                    sb_const(round_up_64(bytes?) as i128)
+                }
+            }
             // `mem` counts live bytes: only allocation-shaped operations
             // add any; everything else is zero bytes in this dimension.
             _ if dim == SynthDim::Mem => sb_const(0),

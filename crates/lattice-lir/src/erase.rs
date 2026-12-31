@@ -277,6 +277,27 @@ fn elem_lir_ty(key: &str) -> LirTy {
     }
 }
 
+/// The `Arr { elem, len }` shape of a type key spelled `Arr[T, n]`.
+///
+/// `None` unless both parts are closed and the element has a size: a copy whose
+/// byte count is not known must not be guessed (that is the difference between a
+/// value and a wrong value).
+fn array_key_lir_ty(key: &str) -> Option<LirTy> {
+    let inner = key.strip_prefix("Arr[")?.strip_suffix(']')?;
+    let (elem, len) = inner.split_once(',')?;
+    let elem = elem_lir_ty(elem.trim());
+    if matches!(elem, LirTy::Struct { .. }) {
+        // An element this erasure only knows as an opaque word cannot be copied
+        // by size; the array is not closed.
+        return None;
+    }
+    let len: u32 = len.trim().parse().ok()?;
+    Some(LirTy::Arr {
+        elem: Box::new(elem),
+        len,
+    })
+}
+
 /// The runtime representation of a type that erases *unless a value is used*:
 /// §4.1 gives `Fin[n]` and `Nat` a `u64` representation, and §11.1 erases them
 /// only when nothing observes the value. `None` here means "no runtime
@@ -2054,6 +2075,39 @@ fn translate(
                     false,
                 )
             }
+        }
+        CopyArr { ty } => {
+            // A deep array copy (D-132): the size is the closed array type's own
+            // size, so the LIR instruction carries the type and nothing else.
+            let declared = ins
+                .result_ty
+                .as_ref()
+                .or_else(|| ins.result.and_then(|v| value_types.get(&v)))
+                .and_then(|t| stored_lir_ty(t, &opts.layout));
+            // The copy's own `ty` is spelled `Arr[T, n]`, so a closed key carries
+            // the closed size even when the erasure named no array type for the
+            // value (an `Arr::from_static` result, for one).
+            let arr = match declared {
+                Some(arr @ LirTy::Arr { .. }) => Some(arr),
+                _ => array_key_lir_ty(ty),
+            };
+            let Some(ty) = arr else {
+                // Fail closed: an array copy whose size is unknown cannot be
+                // executed, and guessing a size would copy the wrong bytes.
+                drop_value(ctx, ins);
+                ctx.layout_errors.push(format!(
+                    "array copy {} of `{ty}` has no closed `Arr[T, n]` result type",
+                    ins.result.unwrap_or(0)
+                ));
+                return None;
+            };
+            (
+                LirInstr::CopyArr {
+                    src: a(ctx, 0)?,
+                    ty,
+                },
+                true,
+            )
         }
         Copy { .. } => {
             // A value copy is the operand under a fresh SSA name. Its LIR form is

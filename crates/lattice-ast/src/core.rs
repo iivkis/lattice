@@ -572,6 +572,19 @@ pub enum Op {
     Write {
         ty: String,
     },
+    /// Deep copy of a fixed-size array value: operand 0 is an `Arr[T, n]` and
+    /// the result is a *different* array with the same elements.
+    ///
+    /// `Arr[T, n]` is a `Copy`/`Pod` value (§4.1): a copy is a value, not a
+    /// second handle on the same storage, so `a.with(i, v)` must not write
+    /// through to `a` and a by-value argument must not let the callee mutate
+    /// its caller's array (D-132). `n` is closed, so the size is a constant of
+    /// the type and both executors copy exactly that many bytes. A plain
+    /// `Copy` (the no-op of the SSA form) is *not* this: it duplicates a name,
+    /// not storage.
+    CopyArr {
+        ty: String,
+    },
     /// Value copy: the result is the operand's value under a fresh SSA name.
     ///
     /// Semantically a no-op, but a *typed* one: a derived `Clone` for a generic
@@ -781,6 +794,7 @@ impl Op {
             Len => "len",
             Read { .. } => "read",
             Write { .. } => "write",
+            CopyArr { .. } => "copy_arr",
             Copy { .. } => "copy",
             SliceView => "slice_view",
             Offset { .. } => "offset",

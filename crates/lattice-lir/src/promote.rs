@@ -116,6 +116,9 @@ fn escaping_allocations(f: &LirFn) -> BTreeSet<LirValue> {
                     mark(*value);
                 }
                 LirInstr::Copy(value) | LirInstr::Free(value) => mark(*value),
+                // A copy reads the source's bytes and returns fresh storage, so
+                // the source keeps its identity (it is not promoted to the stack).
+                LirInstr::CopyArr { src, .. } => mark(*src),
                 // A slice value holds the address of its first element, so the
                 // base keeps its identity for as long as the slice can be used.
                 LirInstr::MakeSlice { base, .. } | LirInstr::SliceAt { base, .. } => mark(*base),

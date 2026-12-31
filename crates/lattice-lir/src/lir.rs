@@ -386,6 +386,16 @@ pub enum LirInstr {
         /// the backends use this to preserve tuple-field projection.
         aggregate: bool,
     },
+    /// Deep copy of a fixed-size array value (D-132): operand 0 is the source
+    /// `Arr[T, n]` and the result is a fresh block with the same bytes.
+    ///
+    /// `Arr[T, n]` is a `Copy`/`Pod` value (§4.1), so a copy must not alias the
+    /// source. The length is closed in the type, so `ty.size()` is the exact
+    /// number of bytes both executors copy — no length operand, no estimate.
+    CopyArr {
+        src: LirValue,
+        ty: LirTy,
+    },
     /// `ExplicitZeroize`: overwrite a `Secret` temporary before it dies.
     Zeroize(LirValue),
     /// An ordered scalar reduction. Unlike `Runtime`, this is a real LIR
@@ -468,6 +478,7 @@ impl LirInstr {
                 "aggregate"
             }
             LirInstr::Call { .. } => "call",
+            LirInstr::CopyArr { .. } => "copy_arr",
             LirInstr::FfiCall { .. } => "ffi_call",
             LirInstr::Zeroize(_) => "zeroize",
             LirInstr::Reduce { .. } => "reduce",
@@ -502,6 +513,7 @@ impl LirInstr {
             | LirInstr::Free(value)
             | LirInstr::Len(value)
             | LirInstr::Zeroize(value) => out.push(*value),
+            LirInstr::CopyArr { src, .. } => out.push(*src),
             LirInstr::Offset { base, index, .. }
             | LirInstr::Load {
                 ptr: base, index, ..

@@ -4533,6 +4533,19 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             let f = e.need_intrinsic("lat_alloc", "ptr", &["i64"]);
             let _ = writeln!(e.out, "  {v} = call ptr @{f}(i64 {size})");
         }
+        LirInstr::CopyArr { src, ty } => {
+            // A deep array copy (D-132): the length is closed in the type, so the
+            // byte count is a constant here and the VM copies the same number.
+            let v = d("copy_arr");
+            if let Some(dst) = dst {
+                e.types.insert(dst, ty.clone());
+            }
+            let size = u64::from(ty.size().unwrap_or(1).max(1));
+            let f = e.need_intrinsic("lat_alloc", "ptr", &["i64"]);
+            let _ = writeln!(e.out, "  {v} = call ptr @{f}(i64 {size})");
+            let source = operand_ptr(e, *src, &tag);
+            emit_memcpy(e, &v, &source, size);
+        }
         LirInstr::Free(v0) => {
             // A view borrows the bytes it points into; releasing it would free
             // a block the view does not own (the VM's `free_value` says the

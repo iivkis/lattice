@@ -505,6 +505,11 @@ impl W {
                 }
                 self.bool(*aggregate);
             }
+            LirInstr::CopyArr { src, ty } => {
+                self.u8(29);
+                self.u32(*src);
+                self.ty(ty)?;
+            }
             LirInstr::Zeroize(v) => {
                 self.u8(21);
                 self.u32(*v);
@@ -1087,6 +1092,10 @@ impl<'a> R<'a> {
                     aggregate: self.bool()?,
                 }
             }
+            29 => LirInstr::CopyArr {
+                src: self.u32()?,
+                ty: self.ty()?,
+            },
             21 => LirInstr::Zeroize(self.u32()?),
             22 => {
                 let op = self.str()?;
@@ -1481,6 +1490,7 @@ where
                         tys(params, f)?;
                         tys(rets, f)?;
                     }
+                    LirInstr::CopyArr { ty: t, .. } => walk(t, f)?,
                     LirInstr::Reduce { ty: t, .. } => walk(t, f)?,
                     LirInstr::ValuedParJoin { ty: t, fields, .. } => {
                         if let Some(t) = t {
