@@ -143,8 +143,6 @@ impl Op {
                 results: vec![Some(result)],
                 term: LirTerm::Ret(vec![result], Vec::new()),
             }],
-            is_poll: false,
-            state_slots: Vec::new(),
             calls: Vec::new(),
         };
         f.compute_hash();

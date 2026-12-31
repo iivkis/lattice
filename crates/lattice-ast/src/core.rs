@@ -515,13 +515,6 @@ pub enum Op {
     ParJoin {
         lanes: u32,
     },
-    FutureNew {
-        target: CallTarget,
-    },
-    Poll,
-    Spawn,
-    Join,
-    Cancel,
     Send {
         src: String,
         dst: String,
@@ -629,11 +622,6 @@ impl Op {
             FoldNext { .. } => "fold_next",
             FoldDone => "fold_done",
             ParJoin { .. } => "par_join",
-            FutureNew { .. } => "future_new",
-            Poll => "poll",
-            Spawn => "spawn",
-            Join => "join",
-            Cancel => "cancel",
             Send { .. } => "send",
             SendTag { .. } => "send_tag",
             FfiCall { .. } => "ffi_call",
@@ -697,8 +685,6 @@ pub enum Terminator {
     FoldBrk(RegionId),
     /// `par.join R`
     ParJoin(RegionId),
-    /// `suspend R`
-    Suspend(RegionId),
     Yield(Vec<ValueId>),
     Stop(Vec<ValueId>),
     Unreachable,
@@ -713,7 +699,7 @@ impl Terminator {
                 ..
             } => vec![*then_region, *else_region],
             Terminator::Jmp { target, .. } => vec![*target],
-            Terminator::FoldBrk(r) | Terminator::ParJoin(r) | Terminator::Suspend(r) => vec![*r],
+            Terminator::FoldBrk(r) | Terminator::ParJoin(r) => vec![*r],
             _ => vec![],
         }
     }
@@ -725,7 +711,6 @@ impl Terminator {
             Terminator::Ret(..) => "ret",
             Terminator::FoldBrk(_) => "fold.brk",
             Terminator::ParJoin(_) => "par.join",
-            Terminator::Suspend(_) => "suspend",
             Terminator::Yield(_) => "yield",
             Terminator::Stop(_) => "stop",
             Terminator::Unreachable => "unreachable",
@@ -765,7 +750,6 @@ pub struct CoreRegion {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FnKind {
     Sync,
-    Async,
     Stream,
     Chor,
     Extern,
@@ -857,7 +841,6 @@ impl fmt::Display for CoreFn {
                 )?,
                 Terminator::FoldBrk(r) => writeln!(f, "    fold.brk y{}", r)?,
                 Terminator::ParJoin(r) => writeln!(f, "    par.join y{}", r)?,
-                Terminator::Suspend(r) => writeln!(f, "    suspend y{}", r)?,
                 Terminator::Yield(vs) => writeln!(
                     f,
                     "    yield {}",

@@ -296,8 +296,6 @@ mod tests {
                 results: vec![Some(0)],
                 term,
             }],
-            is_poll: false,
-            state_slots: Vec::new(),
             calls: Vec::new(),
         }
     }

@@ -149,8 +149,6 @@ fn unsupported_lir_is_an_error_not_a_fallback() {
                 results: vec![Some(0)],
                 term: LirTerm::Ret(vec![0], Vec::new()),
             }],
-            is_poll: false,
-            state_slots: vec![],
             calls: vec![],
         }],
         exports: Default::default(),

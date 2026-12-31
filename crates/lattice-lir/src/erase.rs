@@ -9,7 +9,7 @@
 use crate::layout::{Layout, LayoutEnv};
 use crate::lir::{LirField, LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy, LirValue};
 use lattice_ast::core::{
-    ArithKind, CallTarget, CoreFn, CoreInstr, CoreProgram, FloatTy, FnKind, LitVal, Op, PrimTy,
+    ArithKind, CallTarget, CoreFn, CoreInstr, CoreProgram, FloatTy, LitVal, Op, PrimTy,
     RegionId, Terminator,
 };
 use lattice_ast::surface::{Type, TypeKind};
@@ -66,7 +66,6 @@ pub struct EraseReport {
     pub dropped_indices: usize,
     pub zeroized: usize,
     pub promoted_arrays: usize,
-    pub poll_functions: usize,
     pub runtime_primitives: usize,
     /// Known enum layouts that could not be resolved. These are errors, not
     /// permission to emit a partial function or an opaque fallback layout.
@@ -1318,8 +1317,6 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
         rets,
         entry: core.entry,
         regions,
-        is_poll: false,
-        state_slots: Vec::new(),
         calls,
     };
     // S2: a header region whose body is the comparison stops being a region, so
@@ -1337,14 +1334,6 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
     report.runtime_primitives += ctx.runtime;
     report.promoted_arrays += ctx.promoted;
     report.zeroized += ctx.zeroized;
-
-    if core.kind == FnKind::Async {
-        let polls = state_machines(&f, core);
-        if !polls.is_empty() {
-            report.poll_functions += polls.len();
-            return make_poll(polls, f);
-        }
-    }
     f
 }
 
@@ -2415,11 +2404,6 @@ fn translate(
         | BoxNew
         | BoxIntoInner
         | Atomic { .. }
-        | FutureNew { .. }
-        | Poll
-        | Spawn
-        | Join
-        | Cancel
         | Grad { .. } => {
             ctx.runtime += 1;
             (
@@ -2603,11 +2587,6 @@ fn op_primitive(op: &Op) -> String {
         Op::BoxNew => "box.new".into(),
         Op::BoxIntoInner => "box.into_inner".into(),
         Op::Atomic { op, .. } => format!("atomic:{op:?}"),
-        Op::FutureNew { .. } => "future.new".into(),
-        Op::Poll => "future.poll".into(),
-        Op::Spawn => "task.spawn".into(),
-        Op::Join => "task.join".into(),
-        Op::Cancel => "task.cancel".into(),
         Op::Grad { .. } => "grad".into(),
         other => format!("op:{}", other.family()),
     }
@@ -2684,10 +2663,6 @@ fn translate_term(
             )
         }
         Terminator::Unreachable => LirTerm::Unreachable,
-        Terminator::Suspend(target) => LirTerm::Jmp {
-            target: *target,
-            args: Vec::new(),
-        },
         Terminator::FoldBrk(t) | Terminator::ParJoin(t) => LirTerm::Jmp {
             target: *t,
             args: Vec::new(),
@@ -2696,53 +2671,6 @@ fn translate_term(
     }
 }
 
-/// Split an async function at its suspension points (§11.1).
-fn state_machines(f: &LirFn, core: &CoreFn) -> Vec<LirFn> {
-    let suspend_targets: Vec<RegionId> = core
-        .regions
-        .iter()
-        .filter_map(|r| match r.term {
-            Terminator::Suspend(t) => Some(t),
-            _ => None,
-        })
-        .collect();
-    if suspend_targets.is_empty() {
-        return Vec::new();
-    }
-    // The future state holds every region parameter of a resume target.
-    let mut slots: Vec<(String, u32, LirTy)> = Vec::new();
-    let mut offset = 0u32;
-    for r in &f.regions {
-        if suspend_targets.contains(&r.id) {
-            for (v, t) in &r.params {
-                slots.push((format!("R{}_v{}", r.id, v), offset, t.clone()));
-                offset += t.size().unwrap_or(8);
-            }
-        }
-    }
-    let mut polls = vec![LirFn {
-        name: format!("{}$poll", f.name),
-        core_hash: f.core_hash.clone(),
-        hash: Hash::zero(),
-        params: f.params.clone(),
-        rets: vec![LirTy::u64()],
-        entry: f.entry,
-        regions: f.regions.clone(),
-        is_poll: true,
-        state_slots: slots,
-        calls: f.calls.clone(),
-    }];
-    for p in &mut polls {
-        p.compute_hash();
-    }
-    polls
-}
-
-fn make_poll(mut polls: Vec<LirFn>, _f: LirFn) -> LirFn {
-    polls.remove(0)
-}
-
-/// Erase a whole program.
 /// The uniform `(env, visible…)` trampoline for one closure target (D-93).
 ///
 /// A `FnPtr` value's captures are known only to the value, so no call site can
@@ -2834,8 +2762,6 @@ fn closure_trampoline(
             results,
             term: LirTerm::Ret(ret_values, Vec::new()),
         }],
-        is_poll: false,
-        state_slots: Vec::new(),
         calls: vec![target_fn.name.clone()],
     };
     f.compute_hash();
@@ -3005,7 +2931,6 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
         }
     }
     for f in &program.functions {
-        let poll = f.is_poll;
         let mut defined = BTreeSet::new();
         for (v, _) in &f.params {
             defined.insert(*v);
@@ -3136,10 +3061,7 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
                 }
                 LirTerm::Ret(values, _) => {
                     check_lir_values(defined, &f.name, r.id, values.iter().copied(), "return")?;
-                    // Generated poll functions retain the original region bodies
-                    // but expose an encoded-state return ABI, so their original
-                    // return lists are intentionally not the poll signature.
-                    if !poll && reachable.contains(&r.id) && values.len() != f.rets.len() {
+                    if reachable.contains(&r.id) && values.len() != f.rets.len() {
                         return Err(erasure_diagnostic(
                             &f.name,
                             format!(
@@ -3163,7 +3085,7 @@ mod tests {
     use super::*;
     use crate::lir::{LirInstr, LirTerm};
     use lattice_ast::core::{
-        ArithMode, CoreParam, CoreRegion, Decay, FloatTy, LitVal, RegionId, Terminator,
+        ArithMode, CoreParam, CoreRegion, Decay, FloatTy, FnKind, LitVal, RegionId, Terminator,
     };
     use lattice_ast::surface::Mode;
     use lattice_ast::Hash;
@@ -3470,45 +3392,6 @@ mod tests {
         renamed.name = "add2".into();
         let c = erase_fn(&renamed, &EraseOptions::default(), &mut report);
         assert_ne!(a.hash.hex, c.hash.hex, "the name participates in the hash");
-    }
-
-    #[test]
-    fn async_functions_get_a_poll_function() {
-        let f = CoreFn {
-            hash: Hash::zero(),
-            name: "fetch".into(),
-            params: vec![param("x", "u32")],
-            rets: vec![crate::test_type("u32")],
-            entry: 0,
-            regions: vec![
-                region(0, vec![], Terminator::Suspend(1)),
-                CoreRegion {
-                    id: 1,
-                    label: "resume".into(),
-                    params: vec![(5, crate::test_type("u32"))],
-                    instrs: vec![],
-                    term: Terminator::Ret(vec![5], Vec::new()),
-                },
-            ],
-            kind: FnKind::Async,
-            eff: vec![],
-            cost: vec![],
-        };
-        let mut report = EraseReport::default();
-        let lir = erase_fn(&f, &EraseOptions::default(), &mut report);
-        assert!(lir.is_poll);
-        assert_eq!(lir.name, "fetch$poll");
-        assert_eq!(report.poll_functions, 1);
-        assert_eq!(
-            lir.state_slots.len(),
-            1,
-            "the resume region's parameter is live"
-        );
-        assert_eq!(
-            lir.rets,
-            vec![LirTy::u64()],
-            "poll returns an encoded state"
-        );
     }
 
     #[test]

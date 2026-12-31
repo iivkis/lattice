@@ -2721,7 +2721,6 @@ fn kind_text(k: &lattice_ast::core::FnKind) -> &'static str {
     use lattice_ast::core::FnKind::*;
     match k {
         Sync => "sync",
-        Async => "async",
         Stream => "stream",
         Chor => "chor",
         Extern => "extern",

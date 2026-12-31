@@ -366,7 +366,7 @@ fn encode_op(e: &mut Encoder, op: &Op) {
             }
             e.u32(*nargs);
         }
-        Op::FutureNew { target } | Op::Grad { target } => match target {
+        Op::Grad { target } => match target {
             CallTarget::Hash(h) => {
                 e.tag(1);
                 e.str(h);
@@ -395,9 +395,10 @@ pub fn canonical_fn(f: &CoreFn) -> Hash {
     let mut e = Encoder::new();
     e.tag(0x40); // corefn
     e.str(&f.name);
+    // Slot 1 was `Async`, removed with the async model (§4.6.3); the other
+    // slots keep their numbers so existing hashes do not move.
     e.u8(match f.kind {
         FnKind::Sync => 0,
-        FnKind::Async => 1,
         FnKind::Stream => 2,
         FnKind::Chor => 3,
         FnKind::Extern => 4,
@@ -535,10 +536,6 @@ pub fn canonical_fn(f: &CoreFn) -> Hash {
             }
             Terminator::ParJoin(r) => {
                 e.tag(4);
-                e.u32(idx(*r));
-            }
-            Terminator::Suspend(r) => {
-                e.tag(5);
                 e.u32(idx(*r));
             }
             Terminator::Yield(vs) => {

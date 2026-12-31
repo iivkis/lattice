@@ -377,13 +377,12 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
         }
     }
 
-    // §4.6.3/H-2: `async` on a trait method. The parser used to discard the
-    // prefix (`FnSig` had no field for it), so an async trait method was
-    // dispatched synchronously and the per-impl `Self::m::Fut` the spec
-    // names was claimed and not provided. There is no executor driver to
-    // poll such a future with (D-104), so both sites refuse loudly until
-    // there is (D-121). Inherent `async fn` methods are unaffected: they
-    // make futures (§4.6.2), and polling one is refused at the `.await`.
+    // §4.6.3: the language has no async model — no futures, no executor, no
+    // `.await`. The `async` prefix used to be parsed and silently dropped in
+    // trait position (`FnSig` had no field for it), and free `async fn`s were
+    // accepted as future constructors nobody could poll (D-104/D-121). Every
+    // site now refuses the prefix by name instead of claiming semantics the
+    // language does not have.
     fn async_trait_diag(span: Span, declaration: bool) -> Diagnostic {
         let site = if declaration {
             "a trait method"
@@ -394,14 +393,22 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
             ErrorCode::Name,
             span,
             format!(
-                "`async` on {site} is §4.6.3 surface and this build has no \
-                 executor driver for it (D-121, D-104): the method would be \
-                 dispatched synchronously, so the per-impl `Self::m::Fut` \
-                 §4.6.3 names would be claimed and not provided. Declare the \
-                 method sync; inherent `async fn` methods (§4.6.2) are unaffected"
+                "`async` on {site} names a future type this language does \
+                 not have (SPEC §4.6.3): there is no executor and no per-impl \
+                 future. Declare the method sync"
             ),
         )
         .with_subcode("ASYNC_TRAIT_UNSUPPORTED")
+    }
+    fn async_decl_diag(span: Span) -> Diagnostic {
+        Diagnostic::new(
+            ErrorCode::Name,
+            span,
+            "`async fn` is not part of this language (SPEC §4.6.3): there \
+             are no futures and no executor to poll them. Write a plain \
+             `fn` — blocking I/O forms are §12.2, threads are §4.6.2",
+        )
+        .with_subcode("ASYNC_DECL_UNSUPPORTED")
     }
     for item in &flat_items {
         match &item.kind {
@@ -419,6 +426,18 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
                     if let ImplItem::Fn(f) = impl_item {
                         if f.is_async {
                             ex.diagnostics.push(async_trait_diag(f.span, false));
+                        }
+                    }
+                }
+            }
+            ItemKind::Fn(f) if f.is_async => {
+                ex.diagnostics.push(async_decl_diag(f.span));
+            }
+            ItemKind::Impl(imp) if imp.trait_ref.is_none() => {
+                for impl_item in &imp.items {
+                    if let ImplItem::Fn(f) = impl_item {
+                        if f.is_async {
+                            ex.diagnostics.push(async_decl_diag(f.span));
                         }
                     }
                 }

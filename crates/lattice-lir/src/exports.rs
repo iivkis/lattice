@@ -366,8 +366,6 @@ mod tests {
             rets: vec![LirTy::int(32, false)],
             entry: 0,
             regions: Vec::new(),
-            is_poll: false,
-            state_slots: Vec::new(),
             calls: Vec::new(),
         }
     }

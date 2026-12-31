@@ -11294,32 +11294,17 @@ impl<'a> Lowerer<'a> {
                     label: t.label,
                 })
             }
-            ExprKind::Await(inner) => {
-                if !self.ctx.contains(&Ctx::Fn) {
-                    return Err(Diagnostic::new(
-                        ErrorCode::Concurrency,
-                        e.span,
-                        "`.await` outside an async context",
-                    )
-                    .with_subcode("AWAIT_CONTEXT"));
-                }
-                // `.await` is a suspension point, and a suspension point needs a
-                // driver. This build has none: `Op::Poll` erases to
-                // `LirTerm::PollPending`, the VM answers `pending` and nobody
-                // polls again (`E3007/VM: future.poll requires the runtime`), so
-                // the program checked clean and refused at run time (D-104).
-                // `check` is where a program that cannot run must be refused.
-                let _ = inner;
-                Err(Diagnostic::new(
-                    ErrorCode::Concurrency,
-                    e.span,
-                    "`.await` needs an executor, and no leg of this build attaches one \
-                     (D-104): the poll erases to `PollPending`, the machine returns `pending`, \
-                     and the next poll never happens. Run the work synchronously, or wait for \
-                     the suspension driver named in `docs/WEB.md` P4",
-                )
-                .with_subcode("SUSPEND_UNEXECUTED"))
-            }
+            // §4.6.3: `.await` is not an operator of this language. There are
+            // no futures and no executor; the surface is refused wherever it
+            // appears rather than lowered to a poll nobody drives.
+            ExprKind::Await(_) => Err(Diagnostic::new(
+                ErrorCode::Concurrency,
+                e.span,
+                "`.await` has no meaning in this language (SPEC §4.6.3): \
+                 there are no futures and no executor. Call the blocking \
+                 form instead (§12.2), or move the work to a thread (§4.6.2)",
+            )
+            .with_subcode("ASYNC_EXPRESSION")),
             ExprKind::MacroCall { name, tokens, .. } => {
                 // The five builtin formatting forms are not user macros: the
                 // parser validates them at the literal (§3.4) and this pass
@@ -16842,13 +16827,14 @@ impl<'a> Lowerer<'a> {
                     ErrorCode::Concurrency,
                     span,
                     format!(
-                        "`{}` is a `stream fn`: its body runs only to the first `yield` and no \
-                         driver in this build resumes it (D-104), so the call would return a \
-                         placeholder instead of the value the body computes",
+                        "`{}` is a `stream fn`: calling it directly would run its body \
+                         only to the first `yield` and return a placeholder instead of \
+                         the value the body computes. Drive the stream through its \
+                         step loop (§4.6.6), or compose it through a channel",
                         signature.symbol
                     ),
                 )
-                .with_subcode("SUSPEND_UNEXECUTED"));
+                .with_subcode("STREAM_CALL"));
             }
         }
         // A trait associated function is a declaration, not a runtime symbol.

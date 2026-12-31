@@ -121,8 +121,6 @@ fn program(op: &str) -> LirProgram {
                 LirTerm::Ret(vec![10], Vec::new()),
             ),
         ],
-        is_poll: false,
-        state_slots: Vec::new(),
         calls: Vec::new(),
     };
     LirProgram {
@@ -342,8 +340,6 @@ fn program_cmp(pred: &str) -> LirProgram {
                 LirTerm::Ret(vec![10], Vec::new()),
             ),
         ],
-        is_poll: false,
-        state_slots: Vec::new(),
         calls: Vec::new(),
     };
     LirProgram {

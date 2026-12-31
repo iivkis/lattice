@@ -4601,8 +4601,6 @@ mod tests {
                 results,
                 term,
             }],
-            is_poll: false,
-            state_slots: Vec::new(),
             calls: Vec::new(),
         };
         LirProgram {
@@ -4663,8 +4661,6 @@ mod tests {
                     term,
                 },
             ],
-            is_poll: false,
-            state_slots: Vec::new(),
             calls: Vec::new(),
         };
         LirProgram {
@@ -4968,8 +4964,6 @@ mod tests {
                         results: vec![Some(4)],
                         term: LirTerm::Ret(vec![4], Vec::new()),
                     }],
-                    is_poll: false,
-                    state_slots: Vec::new(),
                     calls: Vec::new(),
                 }],
                 exports: Default::default(),
@@ -5071,8 +5065,6 @@ mod tests {
                     term: LirTerm::Ret(vec![3], Vec::new()),
                 },
             ],
-            is_poll: false,
-            state_slots: Vec::new(),
             calls: Vec::new(),
         };
         let prog = LirProgram {
@@ -5149,8 +5141,6 @@ mod tests {
                 results: vec![Some(1), Some(2)],
                 term: LirTerm::Ret(vec![2], Vec::new()),
             }],
-            is_poll: false,
-            state_slots: Vec::new(),
             calls: Vec::new(),
         };
         let mut main = fn_with(
@@ -5363,8 +5353,6 @@ mod tests {
                     args: vec![],
                 },
             }],
-            is_poll: false,
-            state_slots: Vec::new(),
             calls: Vec::new(),
         };
         let prog = LirProgram {

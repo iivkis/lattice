@@ -647,10 +647,6 @@ pub struct LirFn {
     pub rets: Vec<LirTy>,
     pub entry: RegionId,
     pub regions: Vec<LirRegion>,
-    /// True when this function is a generated `poll` for an async fn.
-    pub is_poll: bool,
-    /// Byte offsets of the live-across-await locals in the future state struct.
-    pub state_slots: Vec<(String, u32, LirTy)>,
     /// Symbols this function calls, for the export/link table.
     pub calls: Vec<String>,
 }

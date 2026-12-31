@@ -1,24 +1,23 @@
-//! A suspension point is refused by `check`, not discovered by `run`.
+//! The language has no async model, and every piece of async surface is
+//! refused by `check` rather than claimed and silently dropped (SPEC
+//! §4.6.3).
 //!
-//! Before this test the two legs disagreed: `.await` erased to
-//! `LirTerm::PollPending`, the machine answered `pending`, and the *runtime* was
-//! the first thing to say no —
+//! History in one paragraph: an earlier draft of the spec modelled futures,
+//! polling and an executor, and this build carried fragments of that model —
+//! `async fn` declarations typechecked as future constructors, `.await`
+//! erased to a poll that answered `pending` forever, and a trait `async`
+//! prefix was parsed and discarded so async trait methods dispatched
+//! synchronously. The model was then cut rather than built (D-104, D-121):
+//! `async fn` (free, inherent, trait declaration, trait impl) is
+//! `E1004/ASYNC_*_UNSUPPORTED`, `.await` is `E3007/ASYNC_EXPRESSION`, an
+//! async closure is `E5006/FNPTR_UNEXECUTED`, and none of it reaches a run
+//! leg.
 //!
-//! ```text
-//! $ lat check a.lat     # rc=0, no diagnostics
-//! $ lat run a.lat
-//! REJECT a.lat:1 [E3007/VM]: future.poll requires the runtime, which is not attached
-//! ```
-//!
-//! — while a `stream fn` *call* was worse than a refusal: `stream fn s(x) ->
-//! u64 { yield x }` called as `s(1) + 1` printed `1`, because the body stops at
-//! the first `yield` and nothing resumes it (D-104).
-//!
-//! The boundary this test draws: the *declaration* of a `stream fn` stays legal
-//! (it is what §14.9 and `corpus/min/cap_in_stream_state.lat` measure — a state
-//! binding's capabilities), and so does creating an `async fn` future, because
-//! an unpolled future is not a wrong answer. What is refused is the construct
-//! that promises a value no leg can produce.
+//! What is *not* async and stays: `stream fn` declarations (a step is a
+//! total segment, §4.6.6), and sync code, which these refusals must not
+//! touch. Calling a `stream fn` directly is still refused
+//! (`E3007/STREAM_CALL`): the body stops at the first `yield`, so the call
+//! would return a placeholder instead of the computed value.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -44,12 +43,13 @@ fn text(o: &Output) -> String {
     )
 }
 
-/// The reproduction from D-104, verbatim.
+/// An `async fn` declaration and a `.await` on its result: both must be
+/// refused by name.
 const AWAIT: &str = "async fn fetch() -> i64 { 41 }\n\
                      pub fn main() -> i64 { fetch().await + 1 }\n";
 
-/// A `stream fn` that is *called*. `s(1) + 1` used to print `1`: the body stops
-/// at `yield 1` and the caller receives a placeholder.
+/// A `stream fn` that is *called*. `s(1) + 1` would return a placeholder:
+/// the body stops at `yield 1` and nothing resumes it.
 const STREAM_CALL: &str = "pub stream fn s(x: u64) -> u64\n\
                            \x20 eff() cost(time <= 2, work <= 2, mem = 0)\n\
                            {\n\
@@ -61,31 +61,82 @@ const STREAM_CALL: &str = "pub stream fn s(x: u64) -> u64\n\
                            }\n";
 
 #[test]
-fn await_is_refused_by_the_frontend() {
+fn async_declaration_and_await_are_refused_by_the_frontend() {
     let out = run("check", "await", AWAIT);
     let t = text(&out);
-    assert!(!out.status.success(), "`.await` was accepted: {t}");
-    assert!(t.contains("E3007/SUSPEND_UNEXECUTED"), "got: {t}");
+    assert!(!out.status.success(), "`async fn` was accepted: {t}");
     assert!(
-        t.contains("docs/WEB.md"),
-        "the refusal must name the plan that closes it: {t}"
+        t.contains("E1004/ASYNC_DECL_UNSUPPORTED"),
+        "the declaration must be refused by name: {t}"
+    );
+    assert!(
+        t.contains("E3007/ASYNC_EXPRESSION"),
+        "the `.await` must be refused by name: {t}"
     );
 }
 
 #[test]
+fn await_in_sync_code_is_refused() {
+    // There is no async context to step outside of: `.await` is refused in
+    // plain sync code too, not reported as a context error.
+    let out = run(
+        "check",
+        "await-sync",
+        "pub fn main() -> u64 {\n\x20 let n = 41u64;\n\x20 n.await\n}\n",
+    );
+    let t = text(&out);
+    assert!(!out.status.success(), "`.await` in sync code accepted: {t}");
+    assert!(t.contains("E3007/ASYNC_EXPRESSION"), "got: {t}");
+}
+
+#[test]
 fn check_refuses_before_run_does() {
-    // The same verdict from both legs, and the frontend one comes first.
+    // The same verdict from both legs, and the frontend one comes first:
+    // `run` must never reach an executor that does not exist.
     let check = text(&run("check", "await-run", AWAIT));
     let run = text(&run("run", "await-run2", AWAIT));
     assert!(
-        check.contains("SUSPEND_UNEXECUTED"),
+        check.contains("ASYNC_DECL_UNSUPPORTED"),
         "check did not refuse: {check}"
     );
     assert!(
         !run.contains("E3007/VM"),
-        "`run` still reached the VM, which means `check` let it through: {run}"
+        "`run` still reached a runtime leg, which means `check` let it through: {run}"
     );
-    assert!(run.contains("SUSPEND_UNEXECUTED"), "run said: {run}");
+    assert!(
+        run.contains("ASYNC_DECL_UNSUPPORTED"),
+        "run said: {run}"
+    );
+}
+
+#[test]
+fn async_fn_declaration_is_refused_everywhere() {
+    // Free function: an unpolled future is no longer a thing the language
+    // can express, so the declaration itself is the refusal site.
+    let free = run(
+        "check",
+        "async-free",
+        "pub async fn f(x: u64) -> u64 {\n\x20 x + 1\n}\n\
+         pub fn main() -> u64 {\n\x20 2u64\n}\n",
+    );
+    let t = text(&free);
+    assert!(!free.status.success(), "free `async fn` accepted: {t}");
+    assert!(t.contains("E1004/ASYNC_DECL_UNSUPPORTED"), "got: {t}");
+
+    // Inherent method: same refusal, same code.
+    let inherent = run(
+        "check",
+        "async-inherent",
+        "struct S { x: u64 }\n\
+         impl S {\n\x20 async fn m(&self, y: u64) -> u64 { self.x + y }\n}\n\
+         fn main() -> u64 { 2u64 }\n",
+    );
+    let t = text(&inherent);
+    assert!(
+        !inherent.status.success(),
+        "inherent `async fn` method accepted: {t}"
+    );
+    assert!(t.contains("E1004/ASYNC_DECL_UNSUPPORTED"), "got: {t}");
 }
 
 #[test]
@@ -96,7 +147,7 @@ fn calling_a_stream_fn_is_refused() {
         !out.status.success(),
         "a `stream fn` call was accepted: {t}"
     );
-    assert!(t.contains("E3007/SUSPEND_UNEXECUTED"), "got: {t}");
+    assert!(t.contains("E3007/STREAM_CALL"), "got: {t}");
     assert!(
         t.contains("stream fn"),
         "the refusal must say what the callee is: {t}"
@@ -130,31 +181,11 @@ fn a_stream_declaration_still_checks() {
 }
 
 #[test]
-fn an_unpolled_future_is_not_a_wrong_answer() {
-    // Creating the future runs nothing; there is no value to get wrong. Refusing
-    // this would be a rule against dead code, which the language has elsewhere
-    // (`E7001`/`E7004`) and not a reason to touch the async type.
-    let out = run(
-        "check",
-        "future",
-        "pub async fn f(x: u64) -> u64 {\n\x20 x + 1\n}\n\
-         pub fn main() -> u64 {\n\x20 let fut = f(1);\n\x20 2u64\n}\n",
-    );
-    assert!(
-        out.status.success(),
-        "an unpolled future was refused: {}",
-        text(&out)
-    );
-}
-
-#[test]
 fn async_trait_methods_are_refused_not_silently_sync() {
-    // D-121: §4.6.3/H-2 promise a per-impl `Self::m::Fut`. There is no
-    // executor driver to poll it with (D-104), and the trait `async` prefix
+    // D-121: §4.6.3 once promised a per-impl `Self::m::Fut`. There is no
+    // such type — the async model was cut — and the trait `async` prefix
     // used to be parsed and discarded, so the call silently returned `Out`.
-    // What the build cannot keep, it now refuses by name: at the trait
-    // declaration and at an async impl of a sync trait method. When §4.6.3
-    // gets real semantics, this pin changes with DEVIATIONS D-121.
+    // Both sites refuse by name now.
     let decl = "trait T {
     async fn m(&self, x: u64) -> u64;
 }

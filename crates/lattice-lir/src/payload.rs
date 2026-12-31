@@ -643,13 +643,6 @@ impl W {
             self.ty(ty)?;
         }
         self.u32(f.entry);
-        self.bool(f.is_poll);
-        self.u32(f.state_slots.len() as u32);
-        for (name, offset, ty) in &f.state_slots {
-            self.str(name);
-            self.u32(*offset);
-            self.ty(ty)?;
-        }
         self.u32(f.regions.len() as u32);
         for r in &f.regions {
             self.region(r)?;
@@ -1206,18 +1199,6 @@ impl<'a> R<'a> {
             rets.push(self.ty()?);
         }
         let entry = self.u32()?;
-        let is_poll = self.bool()?;
-        let nslots = self.u32()? as usize;
-        if nslots > self.b.len() {
-            return Err(truncated());
-        }
-        let mut state_slots = Vec::with_capacity(nslots);
-        for _ in 0..nslots {
-            let name = self.str()?;
-            let offset = self.u32()?;
-            let ty = self.ty()?;
-            state_slots.push((name, offset, ty));
-        }
         let nregions = self.u32()? as usize;
         if nregions > self.b.len() {
             return Err(truncated());
@@ -1249,8 +1230,6 @@ impl<'a> R<'a> {
             rets,
             entry,
             regions,
-            is_poll,
-            state_slots,
             calls,
         };
         function.compute_hash();
@@ -1367,9 +1346,6 @@ where
     for func in &program.functions {
         slots(&func.params, f)?;
         tys(&func.rets, f)?;
-        for (_, _, t) in &func.state_slots {
-            walk(t, f)?;
-        }
         for r in &func.regions {
             slots(&r.params, f)?;
             for ins in &r.instrs {
@@ -1689,9 +1665,7 @@ fn check_flow(program: &LirProgram) -> Result<(), Diagnostic> {
                         }
                         term_reads(std::slice::from_ref(value), "returned parameter")?;
                     }
-                    // A generated poll function exposes an encoded-state ABI, so its
-                    // region returns are deliberately not the signature.
-                    if !f.is_poll && values.len() != f.rets.len() {
+                    if values.len() != f.rets.len() {
                         return Err(bad(format!(
                             "function `{}` region R{} returns {} value(s), the signature declares {}",
                             f.name,

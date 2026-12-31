@@ -108,7 +108,6 @@ fn term_text(
         ),
         T::FoldBrk(t) => format!("fold.brk {}", region(t)),
         T::ParJoin(t) => format!("par.join {}", region(t)),
-        T::Suspend(t) => format!("suspend {}", region(t)),
         T::Yield(vs) => format!("yield {}", values(vs)),
         T::Stop(vs) => format!("stop {}", values(vs)),
         T::Unreachable => "unreachable".into(),

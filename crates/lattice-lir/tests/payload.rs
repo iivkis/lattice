@@ -39,8 +39,6 @@ fn program() -> LirProgram {
         rets: vec![u64_ty()],
         entry: 1 as RegionId,
         regions: vec![region],
-        is_poll: false,
-        state_slots: Vec::new(),
         calls: Vec::new(),
     };
     function.compute_hash();
