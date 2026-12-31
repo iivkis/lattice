@@ -2059,7 +2059,8 @@ fn standard_constants() -> &'static BTreeMap<String, StandardConst> {
     STANDARD.get_or_init(|| {
         let mut out = BTreeMap::new();
         // A `const` initialiser is an expression in the item, not a statement in
-        // a body, so the declaration-only parse carries it (D-134).
+        // a body, so the declaration-only parse carries it (`docs/perf/BENCH.md`
+        // §2.31: this table is read on every process, and its bodies are not).
         for (module, src) in standard_sources() {
             let parsed = lattice_parser::parse_program_declarations(0, src);
             let mut file_consts: BTreeMap<String, Expr> = BTreeMap::new();
