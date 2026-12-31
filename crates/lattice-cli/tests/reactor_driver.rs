@@ -64,7 +64,26 @@ fn build_native(name: &str, src: &str, port: u16) -> PathBuf {
     exe
 }
 
-fn spawn_server_backend(exe: &PathBuf, backend: Option<&str>) -> std::process::Child {
+/// Wait until `port` can be bound on loopback. A just-reaped server's
+/// listening socket can linger briefly; a client that connects to the stale
+/// listener before the new server binds gets `ConnectionReset` instead of a
+/// clear `bind failed` from the new process.
+fn wait_port_free(port: u16) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "port {port} is still unbindable 5 s after the previous server exited"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn spawn_server_backend(exe: &PathBuf, backend: Option<&str>, port: u16) -> std::process::Child {
+    wait_port_free(port);
     let mut cmd = std::process::Command::new(exe);
     cmd.stderr(std::process::Stdio::piped());
     if let Some(b) = backend {
@@ -77,34 +96,12 @@ fn spawn_server_backend(exe: &PathBuf, backend: Option<&str>) -> std::process::C
 /// forced-uring setup aborts when it cannot, so a probe server
 /// still parked in accept after a beat proves the backend usable.
 fn uring_usable(exe: &PathBuf, port: u16) -> bool {
-    let mut child = spawn_server_backend(exe, Some("uring"));
+    let mut child = spawn_server_backend(exe, Some("uring"), port);
     std::thread::sleep(std::time::Duration::from_millis(250));
     let alive = child.try_wait().ok().flatten().is_none();
     let _ = child.kill();
     let _ = child.wait();
-    // The probe *is* this test's binary, so it bound this test's own port. A
-    // `kill` + `wait` reaps the child, but the kernel closes its listening
-    // socket as the process dies, and binding that number in the same instant
-    // lost the race on CI:
-    //
-    //     lat: net: bind failed on port 18500 (port busy?)   -> exit 134 (SIGABRT)
-    //
-    // The server then died, the client's connection landed on whatever held the
-    // port and was reset. Wait for the port to become bindable again — the test
-    // process holds no listener, so a successful bind here is exactly the
-    // condition the program needs — and if it never does, say so instead of
-    // leaving a reset three lines away to explain it.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "port {port} is still unbindable 5 s after the io_uring probe was reaped"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    wait_port_free(port);
     alive
 }
 
@@ -293,6 +290,21 @@ fn wait_code(child: &mut std::process::Child, what: &str) -> i32 {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
+    }
+}
+
+/// `read_exact` with the server's stderr attached on failure: a bare
+/// `ConnectionReset` does not say whether the server died on `bind` or dropped
+/// the connection (the two CI failures this documents were diagnosed blind).
+fn read_or_diag(
+    client: &mut std::net::TcpStream,
+    buf: &mut [u8],
+    child: &mut std::process::Child,
+    what: &str,
+) {
+    use std::io::Read;
+    if let Err(e) = client.read_exact(buf) {
+        panic!("{what}: {e}; {}", diag(child));
     }
 }
 
@@ -658,7 +670,7 @@ fn native_loopback_rearm_cycle_no_byte_loss() {
     let port = next_port();
     let exe = build_native("rearm_cycle", src, port);
     for backend in backends(&exe, port) {
-        let mut child = spawn_server_backend(&exe, backend);
+        let mut child = spawn_server_backend(&exe, backend, port);
         let mut client = connect(port);
         use std::io::Write;
         client.write_all(b"A".repeat(12).as_slice()).unwrap();
@@ -717,7 +729,7 @@ fn native_loopback_burst_contents_and_reply() {
     let port = next_port();
     let exe = build_native("burst_loopback", src, port);
     for backend in backends(&exe, port) {
-        let mut child = spawn_server_backend(&exe, backend);
+        let mut child = spawn_server_backend(&exe, backend, port);
         let mut client = connect(port);
         use std::io::{Read, Write};
         client.write_all(&vec![b'x'; 4096]).unwrap();
@@ -775,7 +787,7 @@ fn native_loopback_copyout_flushes_on_epollout() {
     let port = next_port();
     let exe = build_native("copyout_loopback", &src, port);
     for backend in backends(&exe, port) {
-        let mut child = spawn_server_backend(&exe, backend);
+        let mut child = spawn_server_backend(&exe, backend, port);
         let mut client = connect(port);
         // The slow reader: let the server fill its buffers and park.
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -840,7 +852,7 @@ fn native_loopback_pipelined_requests_reply_in_order() {
     let port = next_port();
     let exe = build_native("pipelined_loopback", src, port);
     for backend in backends(&exe, port) {
-        let mut child = spawn_server_backend(&exe, backend);
+        let mut child = spawn_server_backend(&exe, backend, port);
         let mut client = connect(port);
         use std::io::{Read, Write};
         client.write_all(b"abcdefghi").unwrap();
@@ -922,7 +934,7 @@ fn native_loopback_slowloris_partial_headers() {
             (0, _) | (_, None) => (&exe_full, full),
             (_, Some(rest_exe)) => (rest_exe, rest),
         };
-        let mut child = spawn_server_backend(exe, backend);
+        let mut child = spawn_server_backend(exe, backend, port);
         use std::io::Write;
         // The connections are opened by one thread: `connect` + write is a round
         // trip to the server's accept loop, and a parallel client made it worse,
@@ -1248,7 +1260,7 @@ pub fn main() -> i64
 "#;
     let port = next_port();
     let exe = build_native("slice-turn", src, port);
-    use std::io::{Read, Write};
+    use std::io::Write;
     for slice in [Some("50"), None] {
         let mut cmd = std::process::Command::new(&exe);
         cmd.stderr(std::process::Stdio::piped());
@@ -1263,10 +1275,10 @@ pub fn main() -> i64
         let mut light_client = connect(port);
         light_client.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
         let mut hb = [0u8; 1];
-        heavy_client.read_exact(&mut hb).unwrap();
+        read_or_diag(&mut heavy_client, &mut hb, &mut child, "slice heavy");
         assert_eq!(&hb, b"H", "LAT_SLICE={slice:?}");
         let mut lb = [0u8; 1];
-        light_client.read_exact(&mut lb).unwrap();
+        read_or_diag(&mut light_client, &mut lb, &mut child, "slice light");
         assert_eq!(&lb, b"L", "LAT_SLICE={slice:?}");
         let expected = if slice.is_some() { 7 } else { 8 };
         assert_eq!(
@@ -1305,16 +1317,16 @@ pub fn main() -> i64
     let port = next_port();
     let exe = build_native("stdlib-http-keepalive", src, port);
     for backend in backends(&exe, port) {
-        let mut child = spawn_server_backend(&exe, backend);
+        let mut child = spawn_server_backend(&exe, backend, port);
         let mut client = connect(port);
-        use std::io::{Read, Write};
+        use std::io::Write;
         let head_ok = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
         for _ in 0..3 {
             client
                 .write_all(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
                 .unwrap();
             let mut buf = vec![0u8; 38];
-            client.read_exact(&mut buf).unwrap();
+            read_or_diag(&mut client, &mut buf, &mut child, "keep-alive GET");
             assert_eq!(&buf, head_ok, "backend {backend:?}");
         }
         client
@@ -1323,13 +1335,13 @@ pub fn main() -> i64
             )
             .unwrap();
         let mut head = vec![0u8; 38];
-        client.read_exact(&mut head).unwrap();
+        read_or_diag(&mut client, &mut head, &mut child, "keep-alive POST head");
         assert_eq!(
             &head, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n",
             "backend {backend:?}"
         );
         let mut body = vec![0u8; 5];
-        client.read_exact(&mut body).unwrap();
+        read_or_diag(&mut client, &mut body, &mut child, "keep-alive POST body");
         assert_eq!(&body, b"hello", "backend {backend:?}");
         assert_eq!(
             wait_code(&mut child, "stdlib http keep-alive"),
@@ -1376,8 +1388,8 @@ pub fn main() -> i64
     let port = next_port();
     let exe = build_native("stdlib-http-parallel", src, port);
     for backend in backends(&exe, port) {
-        let mut child = spawn_server_backend(&exe, backend);
-        use std::io::{Read, Write};
+        let mut child = spawn_server_backend(&exe, backend, port);
+        use std::io::Write;
         let mut a = connect(port);
         let mut b = connect(port);
         a.write_all(b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
@@ -1385,8 +1397,8 @@ pub fn main() -> i64
         let head_ok = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
         let mut ra = vec![0u8; 38];
         let mut rb = vec![0u8; 38];
-        a.read_exact(&mut ra).unwrap();
-        b.read_exact(&mut rb).unwrap();
+        read_or_diag(&mut a, &mut ra, &mut child, "parallel conn a");
+        read_or_diag(&mut b, &mut rb, &mut child, "parallel conn b");
         assert_eq!(&ra, head_ok, "backend {backend:?} conn a");
         assert_eq!(&rb, head_ok, "backend {backend:?} conn b");
         assert_eq!(
