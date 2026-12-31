@@ -216,8 +216,9 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   signature, `some`/closed `any` instead of `dyn`, and the three tiers of what
   `lat fmt` may write back (D-118).
 - [`docs/TESTABILITY.md`](docs/TESTABILITY.md) — how a test replaces the world
-  without dependency injection: `eff`/`provides` as dual clauses, providers as a
-  configuration fact with no `dyn`, `std::sim`, and what is still missing.
+  without dependency injection: `Cap[k]` as a handler instance elaborated per
+  root (sys by default, a root-named provider in tests), no `dyn`, `std::sim`,
+  and what is still missing.
 - [`docs/constants.md`](docs/constants.md) — the §2.4 domain constants; the
   binary values are cross-checked by `lat audit-repo`.
 - [`docs/DIAGNOSTICS.md`](docs/DIAGNOSTICS.md) — every error code: what it
