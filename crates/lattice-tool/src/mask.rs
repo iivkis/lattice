@@ -118,9 +118,7 @@ impl OpcodeFamily {
             | "float" => OpcodeFamily::Float,
             "cast" => OpcodeFamily::Cast,
             "alloc" | "try_alloc" | "alloc_fill" | "free" => OpcodeFamily::Alloc,
-            "len" | "read" | "write" | "copy" | "slice_view" | "copy_slice" | "arr_len_set" => {
-                OpcodeFamily::Mem
-            }
+            "len" | "read" | "write" | "copy" | "slice_view" | "copy_slice" => OpcodeFamily::Mem,
             // `reduce` is the whole tensor group after D-10: `matmul`, `scan`,
             // `tensor_shape`, `reshape`, `slice_tensor` and the `vec_*` forms were
             // declarations with no erasure and no executor, and are gone.
@@ -131,8 +129,8 @@ impl OpcodeFamily {
             | "cell_try_acquire" | "cell_release" | "cell_into_inner" | "box_new"
             | "box_into_inner" | "chan_send" | "chan_recv" | "mutex_lock" | "mutex_unlock"
             | "concurrency" => OpcodeFamily::Concurrency,
-            "construct" | "field" | "field_set" | "project" | "inject" | "tuple" | "pack"
-            | "unpack" | "algebraic" => OpcodeFamily::Algebraic,
+            "construct" | "field" | "field_set" | "project" | "tuple" | "pack" | "unpack"
+            | "algebraic" => OpcodeFamily::Algebraic,
             "call" | "if" | "match" | "loop" | "ret" | "unreachable" | "grad" => {
                 OpcodeFamily::Control
             }

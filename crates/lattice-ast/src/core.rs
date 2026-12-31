@@ -396,7 +396,6 @@ pub enum Op {
     },
     SliceView,
     CopySlice,
-    ArrLenSet,
     // --- tensor reduction ---
     //
     // `Reduce` is the one tensor operation the pipeline executes: lowering does
@@ -489,9 +488,6 @@ pub enum Op {
     Project {
         index: u32,
         variants: u32,
-    },
-    Inject {
-        variant: u32,
     },
     Tuple(u32),
     Pack,
@@ -600,7 +596,6 @@ impl Op {
             Slice { .. } => "slice",
             SliceAt { .. } => "slice_at",
             CopySlice => "copy_slice",
-            ArrLenSet => "arr_len_set",
             Reduce { .. } => "reduce",
             PtrLoad { .. } => "ptr_load",
             PtrStore { .. } => "ptr_store",
@@ -625,7 +620,6 @@ impl Op {
             Field { .. } => "field",
             FieldSet { .. } => "field_set",
             Project { .. } => "project",
-            Inject { .. } => "inject",
             Tuple(_) => "tuple",
             Pack => "pack",
             Unpack => "unpack",

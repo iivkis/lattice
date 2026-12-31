@@ -181,8 +181,7 @@ Without a container runtime or a package manager there is still a way to get a
 C/LLVM compiler: `pip install --user ziglang` ships `zig`, whose `zig cc` is a
 clang driver. The local check in `STATUS.md` used the installed clang-compatible
 driver (in this snapshot `clang 22.1.8`, the `ziglang` bootstrap); `llvm-as` was
-absent and is optional. An older snapshot used `clang 18.1.6`, which is history,
-not a claim about the current host. On the current host, `lat conformance --op-matrix all` compares
+absent and is optional. On the current host, `lat conformance --op-matrix all` compares
 **14161** strict cases with LLVM (`green`, exit 0), and `--fp-mode fast`
 compares **14623** cases, including 36 ordered scalar reduction γ-samples.
 Without clang the required native side is reported as `unchecked` (exit 3).
@@ -195,7 +194,7 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
 | `lattice-ast`, `lattice-parser` | spans and the four-digit diagnostic taxonomy (§15), tokens (§2), Surface AST (§3), Core SSMF (§5), `#H` hashing (§2.4) |
 | `lattice-core`, `lattice-solver` | the TCB: linearity/IFC, NbE, cost algebra, certificate checking; eight certifying tactics |
 | `lattice-expand` | `#[cfg]`, macros, visibility, traits, capture analysis, `§4` checks, lowering to Core, policy gates (§8) |
-| `lattice-lir`, `lattice-runtime`, `lattice-exec`, `lattice-vm` | erasure (§11.1), `.latr` v3 traces, executors and timers, the PCC `.latb` container and its interpreter |
+| `lattice-lir`, `lattice-runtime`, `lattice-exec`, `lattice-vm` | erasure (§11.1), `.latr` v3 traces, standalone executor library (not wired into the run legs, D-104), the PCC `.latb` container and its interpreter |
 | `lattice-llvm`, `lattice-chor`, `lattice-diff` | LIR → LLVM IR (§11.2), EPP and the §9 laws, VJP and Revolve (§10) |
 | `lattice-tool`, `lattice-cli` | the §13 tooling contract and the `lat` binary (§15.2) |
 
@@ -275,7 +274,4 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   actually use (regional template JIT with registers, not copy-and-patch), what
   the literature says in numbers, and the staged plan with kill criteria.
 
-The historical stage-by-stage review log lived in `REVIEW.md`, and the pre-fix
-review evidence in `REVIEW-FINDINGS.md`; both were removed once every defect in
-them had become a closed `D-xx` record with its date and evidence. History is
-`git log`; the current state is `STATUS.md`.
+History is `git log`; the current state is `STATUS.md`.
