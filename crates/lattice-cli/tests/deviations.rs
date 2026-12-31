@@ -1,5 +1,7 @@
 //! The index at the top of `DEVIATIONS.md` is a claim about the entries below
-//! it, so it is checked instead of maintained by hand.
+//! it, so it is checked instead of maintained by hand. Closed top-level
+//! records live in `docs/archive/DEVIATIONS-CLOSED.md`; the index lists only
+//! the open entries that remain in the main file.
 //!
 //! The rule the file states is “one deviation — one record”, and the record's
 //! status is the word in its heading: `**закрыто**`, `**частично**`,
@@ -8,6 +10,10 @@
 //! stayed wrong for weeks. Now it is a failing test.
 
 const DOC: &str = include_str!("../../../DEVIATIONS.md");
+
+/// Closed top-level records, split out of the main registry so that it stays
+/// a list of open work instead of an ever-growing chronicle.
+const ARCHIVE: &str = include_str!("../../../docs/archive/DEVIATIONS-CLOSED.md");
 
 const STATUSES: [&str; 4] = ["закрыто", "частично", "не сделано", "осознанно"];
 
@@ -77,7 +83,10 @@ fn index_rows(text: &str, heading: &str) -> Vec<String> {
 }
 
 fn entries() -> Vec<(String, &'static str)> {
-    DOC.lines().filter_map(heading_status).collect()
+    DOC.lines()
+        .chain(ARCHIVE.lines())
+        .filter_map(heading_status)
+        .collect()
 }
 
 #[test]
@@ -96,7 +105,7 @@ fn every_entry_has_one_of_the_four_statuses() {
 
     // A heading with a bold tail that is not one of the four words is invisible
     // to the index, which is exactly how a record goes missing.
-    for line in DOC.lines() {
+    for line in DOC.lines().chain(ARCHIVE.lines()) {
         let Some(number) = heading_number(line) else {
             continue;
         };
@@ -155,6 +164,33 @@ fn closed_entries_are_not_listed_as_open() {
                 !closed.contains(&row),
                 "{row} is closed but still listed under `{status}`"
             );
+        }
+    }
+}
+
+/// The archive holds every closed top-level record: a closed `## D-…` heading
+/// still standing in the main file means the split was not finished, and an
+/// open heading in the archive means a record was archived by mistake.
+/// (`### D-01.1`-style sub-records inside an open record are part of its body
+/// and stay where they are.)
+#[test]
+fn closed_top_level_records_live_only_in_the_archive() {
+    for line in DOC.lines() {
+        if line.starts_with("## ") {
+            if let Some((number, status)) = heading_status(line) {
+                assert!(
+                    status != "закрыто",
+                    "{number} is closed but still in DEVIATIONS.md; \
+                     move it to docs/archive/DEVIATIONS-CLOSED.md"
+                );
+            }
+        }
+    }
+    for line in ARCHIVE.lines() {
+        if line.starts_with("## ") {
+            if let Some((number, status)) = heading_status(line) {
+                assert_eq!(status, "закрыто", "{number} in the archive is not closed");
+            }
         }
     }
 }

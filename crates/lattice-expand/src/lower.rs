@@ -15,6 +15,7 @@
 //! * Terminator contexts are checked, never repaired (`E1004/TERMINATOR_CONTEXT`).
 
 use crate::capture;
+use crate::surfaces::SurfaceTable;
 use crate::types::{
     head_name, index_bound, infer_types, named_type, scalar_primitive, substitute, type_arg_expr,
     type_args, type_key, FnSignature, TypeTable,
@@ -26,7 +27,7 @@ use lattice_ast::core::{
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
     BinOp, Block, Clauses, CostBound, Expr, ExprKind, FieldInit, FnDecl, GenericParam, Ident, Lit,
-    Mode, ParamKind, Path, Pattern, Stmt, Type, TypeArg, TypeKind, UnOp,
+    Mode, ParamKind, Path, Pattern, Stmt, TokenTree, Type, TypeArg, TypeKind, UnOp,
 };
 use lattice_ast::Span;
 use lattice_core::cert_check::{AxiomApp, Farkas, LiaTree, ProofCert};
@@ -109,6 +110,11 @@ enum ContractConstraint {
 #[derive(Clone, Debug, Default)]
 pub struct Lowered {
     pub funcs: Vec<CoreFn>,
+    /// `some` result parameters solved from their defining bodies
+    /// (D-118): hidden generic name → the one concrete type every
+    /// return path produced. Monomorphisation substitutes these
+    /// wherever the name occurs (callee signatures, caller types).
+    pub some_solved: BTreeMap<String, Type>,
     pub reqs: Vec<ObligationRequest>,
     pub diags: Vec<Diagnostic>,
     pub captures: Vec<(String, CaptureCert)>,
@@ -197,6 +203,29 @@ struct Bind {
     param: bool,
 }
 
+/// A `FnPtr` value the lowering can call (D-93).
+///
+/// A closure literal becomes an ordinary Core function whose **leading
+/// parameters are its captures**, so its body is compiled, certified and
+/// executed like any other function. The value itself is still not a runtime
+/// object in this build: what the checker keeps is this record, keyed by the
+/// SSA value the literal produced. A `FnPtr` that did not come from a literal
+/// — a parameter, a struct field, a borrowed one — has no record, and a call
+/// through it is refused rather than mis-executed.
+#[derive(Clone)]
+struct ClosureValue {
+    /// Core symbol of the synthetic function, which is also the call target.
+    symbol: String,
+    /// Captured operands, in the synthetic function's leading parameter order.
+    caps: Vec<Operand>,
+    /// The type of each captured operand.
+    cap_tys: Vec<Type>,
+    /// Literal parameter types of the closure (the captures are not here).
+    params: Vec<Type>,
+    /// Declared or inferred result type.
+    ret: Type,
+}
+
 /// One level of a place store, kept while the walk runs and replayed outwards
 /// (inner projection first) once the new value is known (§3.4 `p.f = e`).
 enum PlaceStore {
@@ -236,6 +265,8 @@ enum IndexPlace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ctx {
     Fn,
+    /// Segmented entry body (D-104 phase 2): `task::sleep` may cut here.
+    Async,
     Fold,
     Loop,
     Stream,
@@ -337,6 +368,42 @@ fn const_int(e: &Expr) -> Option<i128> {
     }
 }
 
+/// `(bits, signed)` for an integer type name (§2.1), `usize`/`isize` at
+/// their 64-bit width; `None` for every non-integer name.
+fn int_type_bits(name: &str) -> Option<(u8, bool)> {
+    Some(match name {
+        "u8" => (8, false),
+        "u16" => (16, false),
+        "u32" => (32, false),
+        "u64" | "usize" => (64, false),
+        "i8" => (8, true),
+        "i16" => (16, true),
+        "i32" => (32, true),
+        "i64" | "isize" => (64, true),
+        _ => return None,
+    })
+}
+
+/// The inclusive range of an integer type, in the `i128` the lexer stores
+/// magnitudes in.
+fn int_range(bits: u8, signed: bool) -> (i128, i128) {
+    if signed {
+        let endpoint = 1i128 << (bits - 1);
+        (-endpoint, endpoint - 1)
+    } else {
+        (0, (1i128 << bits) - 1)
+    }
+}
+
+/// Whether a literal as written fits `(bits, signed)`. `value` is a lexer
+/// magnitude (non-negative) unless negation folded into it. The one
+/// positive value outside the range that can stand is a signed type's
+/// negative-endpoint magnitude, and only where a negation is its sole use.
+fn int_lit_fits(value: i128, bits: u8, signed: bool, negated_only: bool) -> bool {
+    let (min, max) = int_range(bits, signed);
+    (min..=max).contains(&value) || (negated_only && signed && value == -min)
+}
+
 /// A literal expression checked against a declared type (SPEC §3.1). Only
 /// primitive declared types and literal forms whose type is certain are
 /// checked; anything else is left to the rest of the lowering.
@@ -389,6 +456,74 @@ fn check_literal_against(ty: &Type, e: &Expr) -> Result<(), Diagnostic> {
             format!("literal does not have the declared type `{head}`"),
         )
         .with_subcode("LITERAL_MISMATCH"));
+    }
+    // A float literal must fit the format it solves to — its suffix when it
+    // has one, otherwise this annotation (§2.2, `E1001/FLOAT_LIT_RANGE`).
+    // Suffixed literals are also judged in `lower_lit` (they can stand where
+    // no annotation governs them); this is the annotation funnel, and it
+    // runs whether or not the binding is ever used.
+    if let ExprKind::Lit(Lit::Float { value, suffix }) = &e.kind {
+        let kind = match suffix.as_deref() {
+            Some("f16") => Some(lattice_ast::core::FloatTy::F16),
+            Some("bf16") => Some(lattice_ast::core::FloatTy::BF16),
+            Some("f32") => Some(lattice_ast::core::FloatTy::F32),
+            Some("f64") => Some(lattice_ast::core::FloatTy::F64),
+            _ => match head.as_str() {
+                "f16" => Some(lattice_ast::core::FloatTy::F16),
+                "bf16" => Some(lattice_ast::core::FloatTy::BF16),
+                "f32" => Some(lattice_ast::core::FloatTy::F32),
+                "f64" => Some(lattice_ast::core::FloatTy::F64),
+                _ => None,
+            },
+        };
+        if let Some(kind) = kind {
+            if value.is_finite() && kind.round(*value).is_infinite() {
+                return Err(Diagnostic::new(
+                    ErrorCode::Lex,
+                    e.span,
+                    format!(
+                        "float literal `{value}` is not representable as `{}`",
+                        kind.name()
+                    ),
+                )
+                .with_subcode("FLOAT_LIT_RANGE"));
+            }
+        }
+    }
+    // An integer literal must fit the type it solves to — its suffix when it
+    // has one, otherwise this annotation (§2.2, `E1001/INT_LIT_RANGE`). A
+    // written negation is part of the literal as written (`-129` against
+    // `i8`), judged here as well as in the sweep: an unused binding never
+    // materialises, so no instruction carries the annotation's type for the
+    // sweep to read. Suffixed literals are also judged in `lower_lit`.
+    let written: Option<(i128, &Option<String>)> = match &e.kind {
+        ExprKind::Lit(Lit::Int { value, suffix }) => Some((*value, suffix)),
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => match &expr.kind {
+            ExprKind::Lit(Lit::Int { value, suffix }) => Some((-*value, suffix)),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((value, suffix)) = written {
+        let resolved = suffix
+            .as_deref()
+            .and_then(int_type_bits)
+            .map(|range| (suffix.as_deref().unwrap(), range))
+            .or_else(|| int_type_bits(&head).map(|range| (head.as_str(), range)));
+        if let Some((name, (bits, signed))) = resolved {
+            let (min, max) = int_range(bits, signed);
+            if value < min || value > max {
+                return Err(Diagnostic::new(
+                    ErrorCode::Lex,
+                    e.span,
+                    format!("integer literal `{value}` is not representable as `{name}`"),
+                )
+                .with_subcode("INT_LIT_RANGE"));
+            }
+        }
     }
     Ok(())
 }
@@ -476,11 +611,12 @@ fn const_substituted(
     let rebuilt = |kind: ExprKind| Some(Expr::new(kind, term.span));
     match &term.kind {
         ExprKind::Path { path, args } => {
-            if !args.is_empty() || path.segments.len() != 1 {
+            if !args.is_empty() {
                 return None;
             }
-            let name = &path.segments[0].name;
-            if bound.contains(name) {
+            // A multi-segment path cannot be shadowed by a local binding;
+            // only a bare name can, and there the binding wins (D-74).
+            if path.segments.len() == 1 && bound.contains(&path.segments[0].name) {
                 return None;
             }
             let value = table.const_value(module, path)?;
@@ -577,7 +713,15 @@ fn type_holds_borrow(ty: &Type) -> bool {
         TypeKind::Borrow { .. } => true,
         TypeKind::Own(inner) | TypeKind::Slice(inner) => type_holds_borrow(inner),
         TypeKind::Tuple(fields) => fields.iter().any(type_holds_borrow),
-        TypeKind::Exists { ty, body, .. } => type_holds_borrow(ty) || type_holds_borrow(body),
+        TypeKind::Some(bound) | TypeKind::Any(bound) => {
+            bound.args.iter().any(|a| match a {
+                TypeArg::Type(t) => type_holds_borrow(t),
+                _ => false,
+            }) || bound.fn_sugar.as_ref().is_some_and(|(args, ret)| {
+                args.iter().any(type_holds_borrow)
+                    || ret.as_ref().is_some_and(|t| type_holds_borrow(t))
+            })
+        }
         TypeKind::Path { args, .. } => args.iter().any(|arg| match arg {
             TypeArg::Type(inner) => type_holds_borrow(inner),
             _ => false,
@@ -1367,6 +1511,20 @@ pub fn lin_of(e: &Expr) -> Option<LinExpr> {
                 return Some(len);
             }
             Some(LinExpr::var(format!("#len({})", expr_text(recv))))
+        }
+        // The synthetic bound of a text iterate form (§3.3): the parser's
+        // desugar states the range against `coll.len()`, and lowering a text
+        // collection executes the codepoint count instead. It needs its own
+        // atom — a codepoint count is not the byte length `#len` denotes
+        // everywhere else, and conflating them would let the loop's ghost
+        // facts about the index be read as byte-index facts.
+        ExprKind::MethodCall {
+            recv,
+            name,
+            call_args,
+            ..
+        } if name.name == "__lat_str_char_count__" && call_args.is_empty() => {
+            Some(LinExpr::var(format!("#chars({})", expr_text(recv))))
         }
         ExprKind::Index {
             recv,
@@ -2628,7 +2786,7 @@ fn collect_quantifier_candidates(e: &Expr, out: &mut Vec<Expr>) {
         | ExprKind::Fold { .. }
         | ExprKind::Par { .. }
         | ExprKind::Closure { .. }
-        | ExprKind::MacroCall { .. }
+        | ExprKind::SurfaceCall { .. }
         | ExprKind::Builtin(_)
         | ExprKind::Lit(_)
         | ExprKind::Path { .. } => {}
@@ -3397,7 +3555,7 @@ fn assigned_names_in_expr(e: &Expr, leaves_root: LeavesRoot<'_>, out: &mut BTree
         ExprKind::Closure { .. }
         | ExprKind::Quantified { .. }
         | ExprKind::Par { .. }
-        | ExprKind::MacroCall { .. }
+        | ExprKind::SurfaceCall { .. }
         | ExprKind::Builtin(_)
         | ExprKind::Lit(_)
         | ExprKind::Path { .. } => {}
@@ -3619,6 +3777,20 @@ struct FoldDone {
     ranges: BTreeMap<String, VarRange>,
     loop_invariants: Vec<Expr>,
     local_names: BTreeSet<String>,
+}
+
+/// An active text iterate form (§3.3): while its body lowers, the synthetic
+/// item binding (`let x = coll[__iterN]`) decodes a `char` at the byte cursor
+/// instead of indexing bytes. `coll_text` is the `expr_text` of the
+/// collection place the desugar indexed; matches are textual because the
+/// binding is the desugar's own statement, not user code.
+#[derive(Clone)]
+struct TextIter {
+    coll_text: String,
+    var: String,
+    /// The byte-cursor slot the fold carries beside `var` — the item decodes
+    /// at the cursor, not at the character index the desugar wrote.
+    off: String,
 }
 
 struct FoldSpec {
@@ -4050,6 +4222,19 @@ type SummaryPool = std::rc::Rc<lattice_core::term::SummaryPool>;
 
 pub struct Lowerer<'a> {
     table: &'a TypeTable,
+    /// Certified bind blocks collected for this expansion (§7.2, D-105),
+    /// installed by `set_binds` after construction like the other
+    /// per-function facts. Empty until then, so a direct `Lowerer::new`
+    /// in tests lowers bind calls as before (the external fallback).
+    binds: crate::bind::BindTable,
+    /// Declarative macros, for expression-position expansion (D-25). The
+    /// table `check` collected before item expansion; `expand_items` has
+    /// already run on items, this is the same table consulted again here.
+    macros: &'a SurfaceTable,
+    /// Live macro-expansion nesting inside this lowering, so a macro whose
+    /// expansion invokes itself burns the shared depth budget instead of
+    /// recursing forever (§3.4, `MACRO_DEPTH`).
+    macro_depth: usize,
     module: Vec<String>,
     fn_name: String,
     /// The self type of the enclosing `impl`, for `self`, `&self` and `Self`
@@ -4070,6 +4255,14 @@ pub struct Lowerer<'a> {
     destination_pattern: Option<lattice_ast::surface::Pattern>,
     generic_names: BTreeSet<String>,
     generic_bounds: BTreeMap<String, Vec<String>>,
+    /// Solved `some` results accumulated across the functions this
+    /// lowerer lowers (one lowerer per function in the pipeline, so in
+    /// practice one function's worth at a time).
+    some_solved: BTreeMap<String, Type>,
+    /// This function's return-only `__some` generics: named in the
+    /// result, in no parameter. Their concrete type is solved from
+    /// the body (`solve_some_return`), never inferred at a call.
+    some_return_names: BTreeSet<String>,
     leaked: BTreeSet<(String, u32, u32)>,
     regions: Vec<CoreRegion>,
     /// Where each value was produced: `(region position, instruction index)`.
@@ -4123,9 +4316,16 @@ pub struct Lowerer<'a> {
     /// being lowered.  They are kept here so every `return` can instantiate
     /// the result names with the expressions actually returned on that path.
     fn_ensures: Vec<Expr>,
+    /// Kinds the function being lowered provides (`provides(k = …)`, D-119
+    /// Block 10): at such a root the materialised binding named `k` may
+    /// stand where `&Cap[k]` is expected.
+    cap_subst: BTreeSet<String>,
     fn_return_names: Vec<Option<String>>,
     /// Enclosing `fold` bodies, innermost last.
     fold_specs: Vec<FoldSpec>,
+    /// The text iterate form whose body is lowering, innermost last
+    /// (`lower_text_item`).
+    text_iterate: Option<TextIter>,
     /// Done paths collected while lowering a fold body, keyed by its exit.
     fold_done_paths: BTreeMap<RegionId, Vec<FoldDone>>,
     /// Done-path records attached to the SSA value of a completed fold.
@@ -4196,12 +4396,39 @@ pub struct Lowerer<'a> {
     shadow_names: BTreeMap<(String, u32), String>,
     /// Contract definitions immediately before each lexical shadowing site.
     shadow_contract_defs: BTreeMap<(String, u32), BTreeMap<String, Expr>>,
+    /// Active `task::scope` frames (D-104 phase 3): per spawn, the result
+    /// SSA id, the join result type that task's signature implies, and
+    /// whether an explicit `scope.join` already consumed it. The scope
+    /// exit auto-joins whatever is left (structured concurrency).
+    #[allow(clippy::type_complexity)] // (temp, join type, joined?, binding name) per spawn
+    nursery_frames: Vec<Vec<(u32, Type, bool, Option<String>)>>,
+    /// Names of functions some `scope.spawn(...)` targets (D-104 phase 3,
+    /// collected by `check`): they may be segmented entries, and they may
+    /// not themselves contain a `task::scope`.
+    spawn_targets: BTreeSet<String>,
+    /// Closure bodies lowered into executable Core functions (D-93). They
+    /// leave through `take_closure_fns` and join the program's function list,
+    /// so both executors compile them exactly like a written function.
+    closure_fns: Vec<CoreFn>,
+    /// The `FnPtr` values this function can call: closure literals, keyed by
+    /// the SSA value the literal produced.
+    fnptr_values: BTreeMap<ValueId, ClosureValue>,
+    /// Counter for synthetic closure symbols inside this function.
+    closures: u32,
 }
 
 impl<'a> Lowerer<'a> {
-    pub fn new(table: &'a TypeTable, module: Vec<String>, fn_name: String) -> Lowerer<'a> {
+    pub fn new(
+        table: &'a TypeTable,
+        macros: &'a SurfaceTable,
+        module: Vec<String>,
+        fn_name: String,
+    ) -> Lowerer<'a> {
         Lowerer {
             table,
+            binds: crate::bind::BindTable::default(),
+            macros,
+            macro_depth: 0,
             module,
             fn_name,
             self_ty: None,
@@ -4212,6 +4439,8 @@ impl<'a> Lowerer<'a> {
             destination_pattern: None,
             generic_names: BTreeSet::new(),
             generic_bounds: BTreeMap::new(),
+            some_solved: BTreeMap::new(),
+            some_return_names: BTreeSet::new(),
             leaked: BTreeSet::new(),
             regions: Vec::new(),
             value_site: HashMap::new(),
@@ -4242,8 +4471,10 @@ impl<'a> Lowerer<'a> {
             obligations: 0,
             ret_ty: Vec::new(),
             fn_ensures: Vec::new(),
+            cap_subst: BTreeSet::new(),
             fn_return_names: Vec::new(),
             fold_specs: Vec::new(),
+            text_iterate: None,
             fold_done_paths: BTreeMap::new(),
             fold_results: BTreeMap::new(),
             value_ty: BTreeMap::new(),
@@ -4268,6 +4499,11 @@ impl<'a> Lowerer<'a> {
             proof_context: 0,
             shadow_names: BTreeMap::new(),
             shadow_contract_defs: BTreeMap::new(),
+            nursery_frames: Vec::new(),
+            spawn_targets: BTreeSet::new(),
+            closure_fns: Vec::new(),
+            fnptr_values: BTreeMap::new(),
+            closures: 0,
         }
     }
 
@@ -4291,7 +4527,16 @@ impl<'a> Lowerer<'a> {
         std::mem::take(&mut self.par_discards)
     }
 
+    /// `some` results solved by this lowering (D-118).
+    pub fn take_some_solved(&mut self) -> BTreeMap<String, Type> {
+        std::mem::take(&mut self.some_solved)
+    }
+
     /// Diagnostics accumulated by lowering.
+    pub fn take_closure_fns(&mut self) -> Vec<CoreFn> {
+        std::mem::take(&mut self.closure_fns)
+    }
+
     pub fn take_diags(&mut self) -> Vec<Diagnostic> {
         std::mem::take(&mut self.diags)
     }
@@ -4550,6 +4795,135 @@ impl<'a> Lowerer<'a> {
     }
 
     /// The instruction that produced `value`, by the emitter's index.
+    /// A float literal must be representable in its solved type (§2.2:
+    /// `E1001/FLOAT_LIT_RANGE`). The lexer can only bound the `f64` range;
+    /// the format is known once lowering has solved the literal's type —
+    /// from its suffix, its annotation, or the `f64` default — so the check
+    /// runs over the finished instructions, whose `result_ty` carries that
+    /// solved type. A finite literal that would round to infinity in its
+    /// format is refused here instead of silently becoming an infinity the
+    /// source never wrote; ordinary rounding (including underflow to a
+    /// subnormal or zero) is the value's own business, as it is for `0.1f32`.
+    fn float_lit_range_diag(&mut self, span: Span, value: f64, kind: lattice_ast::core::FloatTy) {
+        if !value.is_finite() || !kind.round(value).is_infinite() {
+            return;
+        }
+        // The suffixed-literal check and the post-lowering sweep can both
+        // see one literal; report it once.
+        if self
+            .diags
+            .iter()
+            .any(|d| d.span == span && d.subcode == Some("FLOAT_LIT_RANGE"))
+        {
+            return;
+        }
+        self.diags.push(
+            Diagnostic::new(
+                ErrorCode::Lex,
+                span,
+                format!(
+                    "float literal `{value}` is not representable as `{}`",
+                    kind.name()
+                ),
+            )
+            .with_subcode("FLOAT_LIT_RANGE"),
+        );
+    }
+
+    fn int_lit_range_diag(&mut self, span: Span, value: i128, ty_name: &str) {
+        // The suffixed-literal check and the post-lowering sweep can both
+        // see one literal; report it once.
+        if self
+            .diags
+            .iter()
+            .any(|d| d.span == span && d.subcode == Some("INT_LIT_RANGE"))
+        {
+            return;
+        }
+        self.diags.push(
+            Diagnostic::new(
+                ErrorCode::Lex,
+                span,
+                format!("integer literal `{value}` is not representable as `{ty_name}`"),
+            )
+            .with_subcode("INT_LIT_RANGE"),
+        );
+    }
+
+    /// An integer literal must be representable in its solved type (§2.2:
+    /// `E1001/INT_LIT_RANGE`). The lexer bounds magnitudes to `i128`; the
+    /// concrete width is known once lowering has solved the literal's type
+    /// — from its suffix, its annotation, or the defaults — so, like the
+    /// float sweep, the check runs over finished instructions. One
+    /// asymmetry the float pair does not have: a signed type's negative
+    /// endpoint is written as a positive magnitude (`128` in `-128i8`), so
+    /// a literal whose only use is a negation may carry that magnitude;
+    /// every other use is read positively and `128i8` alone is refused.
+    fn check_int_literal_ranges(&mut self, f: &CoreFn) {
+        use std::collections::{HashMap, HashSet};
+        let mut uses: HashMap<ValueId, usize> = HashMap::new();
+        let mut negated: HashSet<ValueId> = HashSet::new();
+        for region in &f.regions {
+            for ins in &region.instrs {
+                for operand in &ins.operands {
+                    *uses.entry(*operand).or_default() += 1;
+                }
+                if matches!(ins.op, Op::Neg { .. }) {
+                    if let Some(operand) = ins.operands.first() {
+                        negated.insert(*operand);
+                    }
+                }
+            }
+        }
+        for region in &f.regions {
+            for ins in &region.instrs {
+                let Some(rt) = &ins.result_ty else {
+                    continue;
+                };
+                let name = head_name(rt);
+                let Some((bits, signed)) = int_type_bits(&name) else {
+                    continue;
+                };
+                // Only a pure literal instruction (`Op::Ghost` const) can be
+                // the negated magnitude; a folded BinK literal is read
+                // positively against the operation's type.
+                let negated_only = matches!(ins.op, Op::Ghost { .. })
+                    && ins
+                        .result
+                        .is_some_and(|v| negated.contains(&v) && uses.get(&v) == Some(&1));
+                for lit in &ins.lits {
+                    if let LitVal::Int(value) = lit {
+                        if !int_lit_fits(*value, bits, signed, negated_only) {
+                            self.int_lit_range_diag(rt.span, *value, &name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_float_literal_ranges(&mut self, f: &CoreFn) {
+        for region in &f.regions {
+            for ins in &region.instrs {
+                let Some(rt) = &ins.result_ty else {
+                    continue;
+                };
+                let kind = match head_name(rt).as_str() {
+                    "f16" => lattice_ast::core::FloatTy::F16,
+                    "bf16" => lattice_ast::core::FloatTy::BF16,
+                    "f32" => lattice_ast::core::FloatTy::F32,
+                    "f64" => lattice_ast::core::FloatTy::F64,
+                    _ => continue,
+                };
+                for lit in &ins.lits {
+                    if let LitVal::Float(value) = lit {
+                        self.float_lit_range_diag(rt.span, *value, kind);
+                    }
+                }
+            }
+        }
+    }
+
     fn instruction_of(&self, value: ValueId) -> Option<&CoreInstr> {
         let (region, slot) = *self.value_site.get(&value)?;
         self.regions[region].instrs.get(slot)
@@ -7450,6 +7824,39 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The signature whose contract a call site owes, when the callee names a
+    /// function — directly, or through a value (D-93).
+    ///
+    /// A named function used as a value keeps its symbol as the value's payload
+    /// (`let f = inc;`), and the call through it is a direct call to the same Core
+    /// function. That makes the *contract* the caller's too: proving `requires`
+    /// and assuming `ensures` is the difference between a call and a rename, and
+    /// the value path must not be the one place a precondition goes unchecked.
+    fn callee_signature(&self, callee: &Expr) -> Option<FnSignature> {
+        let ExprKind::Path { path, .. } = &callee.kind else {
+            return None;
+        };
+        if let Some(sig) = self
+            .table
+            .function(&self.module, path)
+            .or_else(|| self.table.standard_in(&self.module, path))
+        {
+            return Some(sig.clone());
+        }
+        if path.segments.len() != 1 {
+            return None;
+        }
+        let binding = self.lookup(&path.text())?;
+        let Operand::Lit(LitVal::Sym(symbol)) = &binding.op else {
+            return None;
+        };
+        self.table
+            .functions
+            .values()
+            .find(|f| &f.symbol == symbol)
+            .cloned()
+    }
+
     /// Link a source pattern to the SSA result of a direct call.  Contract
     /// proofs are recorded at call lowering; this separate step runs after
     /// binding so it cannot accidentally prove them in the new scope.
@@ -7457,12 +7864,10 @@ impl<'a> Lowerer<'a> {
         let ExprKind::Call { callee, .. } = &value.kind else {
             return;
         };
-        let ExprKind::Path { path, .. } = &callee.kind else {
+        let ExprKind::Path { .. } = &callee.kind else {
             return;
         };
-        if self.table.function(&self.module, path).is_none()
-            && self.table.standard_in(&self.module, path).is_none()
-        {
+        if self.callee_signature(callee).is_none() {
             return;
         }
         let Operand::Value(result) = typed.op.clone() else {
@@ -7485,15 +7890,10 @@ impl<'a> Lowerer<'a> {
         let ExprKind::Call { callee, .. } = &value.kind else {
             return;
         };
-        let ExprKind::Path { path, .. } = &callee.kind else {
+        let ExprKind::Path { .. } = &callee.kind else {
             return;
         };
-        let Some(sig) = self
-            .table
-            .function(&self.module, path)
-            .or_else(|| self.table.standard_in(&self.module, path))
-            .cloned()
-        else {
+        let Some(sig) = self.callee_signature(callee) else {
             return;
         };
         let Operand::Value(result) = typed.op.clone() else {
@@ -7845,7 +8245,7 @@ impl<'a> Lowerer<'a> {
     fn diverges(&self) -> bool {
         matches!(
             self.current_term(),
-            Terminator::Ret(_, _) | Terminator::Stop(_) | Terminator::Yield(_)
+            Terminator::Ret(_, _) | Terminator::Stop(_) | Terminator::Yield(..)
         )
     }
 
@@ -8086,6 +8486,17 @@ impl<'a> Lowerer<'a> {
     /// Declare the enclosing impl's self type (D-46).
     pub fn set_self_ty(&mut self, ty: Type) {
         self.self_ty = Some(ty);
+    }
+
+    pub fn set_spawn_targets(&mut self, targets: BTreeSet<String>) {
+        self.spawn_targets = targets;
+    }
+
+    /// Install this expansion's bind blocks (§7.2, D-105) so calls to
+    /// certified binds lower as `Op::FfiCall` instead of the external
+    /// fallback (an ordinary call to a symbol nothing declares).
+    pub fn set_binds(&mut self, binds: crate::bind::BindTable) {
+        self.binds = binds;
     }
 
     pub fn set_impl_generics(&mut self, generics: &lattice_ast::surface::Generics) {
@@ -8385,9 +8796,16 @@ impl<'a> Lowerer<'a> {
         self.ctx = vec![match kind {
             FnKind::Stream => Ctx::Stream,
             FnKind::Chor => Ctx::Chor,
+            FnKind::Async => Ctx::Async,
             _ => Ctx::Fn,
         }];
         self.fn_ensures = decl.clauses.ensures.clone();
+        self.cap_subst = decl
+            .clauses
+            .provides
+            .iter()
+            .map(|entry| entry.kind.name.clone())
+            .collect();
         self.fn_ensures_checked_at_fold_exit = false;
         self.function_tail_fold = false;
         self.entry_names.clear();
@@ -8450,6 +8868,28 @@ impl<'a> Lowerer<'a> {
                 );
             }
         }
+        // D-118: which `__some` generics are *result* parameters of
+        // this function — named in the result, in no parameter. Their
+        // concrete type comes from the body below, never from a call.
+        self.some_return_names = decl
+            .generics
+            .params
+            .iter()
+            .filter_map(|g| match g {
+                lattice_ast::surface::GenericParam::Type(n, _) if n.name.starts_with("__some") => {
+                    Some(n.name.clone())
+                }
+                _ => None,
+            })
+            .filter(|name| {
+                self.rets.iter().any(|r| type_mentions_generic(r, name))
+                    && !decl
+                        .params
+                        .iter()
+                        .filter_map(|p| p.ty())
+                        .any(|t| type_mentions_generic(t, name))
+            })
+            .collect();
         for p in &decl.params {
             let ty = match p.ty() {
                 Some(t) => self.subst_self(t),
@@ -8561,6 +9001,95 @@ impl<'a> Lowerer<'a> {
                     .push(contract_path(name.name.clone(), state.span));
             }
         }
+        // Block 8: `provides(k = <expr>)` materialises the provider value.
+        // The construction is lowered in the root's own scope (it may name
+        // the root's parameters, capability tokens included) and bound
+        // under the kind's name — an ordinary own local the body consumes
+        // or frees like any other, so provider methods (field receivers,
+        // writeback included) work on it with no special case. The binding
+        // also stands where a `&Cap[k]` is expected (`lower_call_argument`,
+        // Block 10); callees that reach a bind through the token stay
+        // refused by the seventh rule. A name clash is refused rather
+        // than silently shadowing the parameter.
+        {
+            let saved_cur = self.cur;
+            self.cur = self.index_of(entry);
+            let mut failure: Option<Diagnostic> = None;
+            for prov in &decl.clauses.provides {
+                let kind = &prov.kind.name;
+                if self.lookup(kind).is_some() {
+                    failure = Some(
+                        Diagnostic::new(
+                            ErrorCode::Capability,
+                            prov.span,
+                            format!(
+                                "`provides({kind} = ...)` binds `{kind}` in this root's body,                                  but that name is already bound; rename the parameter or local"
+                            ),
+                        )
+                        .with_subcode("PROVIDER_NAME"),
+                    );
+                    break;
+                }
+                // A bare type path was already refused by the effects pass
+                // (PROVIDER_VALUE); lowering it would only add an
+                // unknown-name echo, so the injection is skipped.
+                let bare_type = matches!(&prov.value.kind, ExprKind::Path { path, args }
+                if args.is_empty()
+                && path.segments.last().is_some_and(|seg| {
+                    let n = &seg.name;
+                    self.table.structs.keys().any(|k| k == n || k.ends_with(&format!("::{n}")))
+                        || self.table.qualified_structs.keys().any(|k| k == n || k.ends_with(&format!("::{n}")))
+                        || self.table.enums.keys().any(|k| k == n || k.ends_with(&format!("::{n}")))
+                        || self.table.qualified_enums.keys().any(|k| k == n || k.ends_with(&format!("::{n}")))
+                }));
+                if bare_type {
+                    continue;
+                }
+                let value = match self.lower_expr(&prov.value) {
+                    Ok(v) => v,
+                    Err(d) => {
+                        failure = Some(d);
+                        break;
+                    }
+                };
+                if let Some(trait_name) = self.table.provider_traits.get(kind.as_str()) {
+                    let head = head_name(&value.ty);
+                    if !self
+                        .table
+                        .trait_impls
+                        .contains(&(trait_name.clone(), head.clone()))
+                    {
+                        failure = Some(
+                            Diagnostic::new(
+                                ErrorCode::Capability,
+                                prov.span,
+                                format!(
+                                    "`{head}` does not implement `{trait_name}`, the provider                                      trait of `{kind}`; the `provides({kind} = ...)` value                                      must have a type that does"
+                                ),
+                            )
+                            .with_subcode("UNPROVIDED"),
+                        );
+                        break;
+                    }
+                }
+                let op = self.materialise(&value);
+                self.declare(
+                    kind,
+                    value.ty.clone(),
+                    Operand::Value(op),
+                    Label::Public,
+                    false,
+                );
+                self.mark_mutable(kind, true);
+                self.binding_span(kind, prov.kind.span);
+                self.push_binding_facts(kind, &value.ty);
+            }
+            self.cur = saved_cur;
+            if let Some(d) = failure {
+                self.diags.push(d);
+                return None;
+            }
+        }
         // Keep every alternative hypothesis set for a `requires` clause.  In
         // particular, `i != j` means `i < j || j < i`; assuming both would be
         // unsound.  Each emitted obligation is proved once per alternative.
@@ -8658,6 +9187,24 @@ impl<'a> Lowerer<'a> {
                 self.set_term(cur, Terminator::Ret(vec![], Vec::new()));
             }
         }
+        // A `some` result no return path solved (a fold `done` value,
+        // say) has no concrete type to monomorphise: refuse here, at
+        // the function, instead of dropping its template downstream.
+        for name in self.some_return_names.clone() {
+            if !self.some_solved.contains_key(&name) {
+                self.diags.push(
+                    Diagnostic::new(
+                        ErrorCode::Type,
+                        decl.span,
+                        format!(
+                            "the `some` result of `{}` could not be solved from its body (D-118): every return path must produce one concrete type implementing the bound — a fold `done` value is not solved yet, so return the concrete type for now",
+                            self.fn_name
+                        ),
+                    )
+                    .with_subcode("TYPE_MISMATCH"),
+                );
+            }
+        }
         let eff = decl
             .clauses
             .eff
@@ -8704,6 +9251,8 @@ impl<'a> Lowerer<'a> {
         }
         crate::sew::thread_region_params(&mut f, &self.value_ty);
         self.finalize_metadata(&mut f);
+        self.check_float_literal_ranges(&f);
+        self.check_int_literal_ranges(&f);
         if lattice_ast::debug::dump("CORE") {
             eprintln!(
                 "fn {} params {:?}",
@@ -8779,29 +9328,17 @@ impl<'a> Lowerer<'a> {
         self.materialise(&t)
     }
 
-    /// Canonical runtime variant name.  The historical §14.2 spelling uses
-    /// `Lt`/`Eq`/`Gt`, while the core `Ordering` declaration uses
-    /// `Less`/`Equal`/`Greater`; these are source aliases, not extra tags.
+    /// Canonical runtime variant name: the variant as the enum declares
+    /// it. `Ordering` has exactly one spelling set — `Less`/`Equal`/
+    /// `Greater` (§12.1; §14.2 since 3.0.4). The 3.0.3 `Lt`/`Eq`/`Gt`
+    /// aliases were removed under no-legacy (D-126): they resolve to no
+    /// declared variant here, and the caller reports an unknown variant.
     fn canonical_variant_name(&self, enum_name: &str, variant: &str) -> Option<String> {
         self.canonical_variant_name_segs(&[enum_name.to_string()], variant)
     }
 
     fn canonical_variant_name_segs(&self, segs: &[String], variant: &str) -> Option<String> {
         let info = self.table.enum_for_segments(segs, &self.module)?;
-        let core_ordering = segs.len() == 1
-            && segs[0] == "Ordering"
-            && info.variants.len() == 3
-            && ["Less", "Equal", "Greater"]
-                .iter()
-                .all(|name| info.variants.iter().any(|(actual, _)| actual == name));
-        if core_ordering {
-            return match variant {
-                "Lt" | "Less" => Some("Less".to_string()),
-                "Eq" | "Equal" => Some("Equal".to_string()),
-                "Gt" | "Greater" => Some("Greater".to_string()),
-                _ => None,
-            };
-        }
         info.variants
             .iter()
             .any(|(name, _)| name == variant)
@@ -9124,9 +9661,14 @@ impl<'a> Lowerer<'a> {
                     }
                     None => self.lower_expr(t)?,
                 };
+                let r = match &fn_ret {
+                    Some(ret) => self.pack_any_value(r, ret, t.span),
+                    None => r,
+                };
                 if let Some(ret) = &fn_ret {
-                    if let Err(d) = self.check_typed(ret, &r, t) {
-                        self.diags.push(d);
+                    match self.check_typed(ret, &r, t) {
+                        Ok(()) => self.solve_some_return(ret.clone(), &r.ty, t.span),
+                        Err(d) => self.diags.push(d),
                     }
                 }
                 r
@@ -9162,6 +9704,10 @@ impl<'a> Lowerer<'a> {
                 let lowered = self.lower_expr_expected(value, ty.as_ref());
                 self.destination_pattern = None;
                 let v = lowered?;
+                let v = match ty.as_ref() {
+                    Some(t) => self.pack_any_value(v, t, *span),
+                    None => v,
+                };
                 if let Some(t) = ty {
                     self.check_typed(t, &v, value)?;
                 }
@@ -9174,6 +9720,13 @@ impl<'a> Lowerer<'a> {
                     }
                 });
                 let ty = ty.unwrap_or_else(|| Type::unit(*span));
+                // An `any T` annotation (or an alias to it) binds the
+                // desugared enum head: slot layout keys off the binding
+                // type, and only `__AnyT` is registered (D-118).
+                let ty = match self.table.any_enum_name_of(&ty) {
+                    Some(enum_name) if head_name(&ty) != enum_name => path_type(&enum_name, *span),
+                    _ => ty,
+                };
                 self.bind_pattern(pattern, ty.clone(), v.op.clone(), v.label)?;
                 // A view keeps its owner's bytes, so the owner's death is the view's
                 // death. Recorded at the binding because that is where a place gets a
@@ -9404,9 +9957,15 @@ impl<'a> Lowerer<'a> {
                         check_literal_against(ret, v)?;
                     }
                     let t = self.lower_expr_expected(v, ret.as_ref())?;
-                    if let Some(ret) = ret {
-                        self.check_typed(&ret, &t, v)?;
-                    }
+                    let t = match &ret {
+                        Some(ret) => {
+                            let packed = self.pack_any_value(t, ret, v.span);
+                            self.check_typed(ret, &packed, v)?;
+                            self.solve_some_return(ret.clone(), &packed.ty, v.span);
+                            packed
+                        }
+                        None => t,
+                    };
                     if tuple_ret.is_some() && matches!(t.ty.kind, TypeKind::Tuple(_)) {
                         args.extend(self.value_list(&t));
                     } else {
@@ -9619,8 +10178,13 @@ impl<'a> Lowerer<'a> {
                     self.check_typed(&want, &v, value)?;
                 }
                 let arg = self.materialise(&v);
+                // The continuation region: lowering resumes here after
+                // the driver takes the yielded value; the threading
+                // pass wires its inputs (D-104 stream driver).
+                let cont = self.new_region("stream.cont");
                 let cur = self.regions[self.cur].id;
-                self.set_term(cur, Terminator::Yield(vec![arg]));
+                self.set_term(cur, Terminator::Yield(vec![arg], cont, vec![]));
+                self.cur = self.index_of(cont);
                 Ok(Typed::never(*span))
             }
             Stmt::Stop { value, span } => {
@@ -9745,6 +10309,23 @@ impl<'a> Lowerer<'a> {
         label: Label,
     ) -> Result<(), Diagnostic> {
         self.rebound_ghost.clear();
+        // A bound array is a value of its own (D-132): `let b = a` must not
+        // leave `b` and `a` naming one buffer, or `a[i] = v` would show
+        // through `b`. `own`/borrow bindings name a handle, not a value, and
+        // keep it as it is.
+        if matches!(pattern, Pattern::Bind(_)) && is_plain_array(&ty) {
+            let t = Typed { op, ty, label };
+            let v = self.materialise(&t);
+            let copy = self.emit_typed(
+                Op::CopyArr {
+                    ty: type_key(&t.ty),
+                },
+                vec![v],
+                vec![],
+                t.ty.clone(),
+            );
+            return self.bind_pattern_inner(pattern, t.ty, Operand::Value(copy), label);
+        }
         self.bind_pattern_inner(pattern, ty, op, label)
     }
 
@@ -9779,6 +10360,23 @@ impl<'a> Lowerer<'a> {
                     Operand::Value(value) => Some(format!("#v{value}")),
                     _ => None,
                 };
+                // D-104 phase 3: a spawn handle bound to a name keeps
+                // its identity across segment cuts (which rebind
+                // operand ids to resume parameters), so `scope.join`
+                // resolves by binding name; record it on the frame.
+                // Rebinding the name to anything else retires the
+                // registration.
+                if let Operand::Value(v) = &op {
+                    if let Some(frame) = self.nursery_frames.last_mut() {
+                        for (h, _ty, _j, nm) in frame.iter_mut() {
+                            if *h == *v {
+                                *nm = Some(name.name.clone());
+                            } else if nm.as_deref() == Some(name.name.as_str()) {
+                                *nm = None;
+                            }
+                        }
+                    }
+                }
                 self.declare(&name.name, ty.clone(), op, label, false);
                 self.binding_span(&name.name, name.span);
                 self.push_binding_facts(&name.name, &ty);
@@ -9946,6 +10544,28 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Pattern::Struct { path, fields, .. } => {
+                // A generic or `some`-typed value (D-118) has no
+                // fields to destructure by name: the concrete type is
+                // hidden, so a struct pattern against it is a type
+                // error here, not a downstream arithmetic mystery.
+                {
+                    let head = head_name(&ty);
+                    if (self.generic_names.contains(&head)
+                        || self.table.some_bounds.contains_key(&head))
+                        && self.table.struct_for(&ty, &self.module).is_none()
+                        && self.table.enum_for(&ty, &self.module).is_none()
+                    {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Type,
+                            path.span,
+                            format!(
+                                "pattern `{}` does not match `{head}`: a type parameter or `some` result is opaque — its concrete fields are not visible here; use the bound's methods instead",
+                                path.text()
+                            ),
+                        )
+                        .with_subcode("TYPE_MISMATCH"));
+                    }
+                }
                 let base = self.materialise(&Typed {
                     op,
                     ty: ty.clone(),
@@ -10100,6 +10720,29 @@ fn pattern_binding_names(pattern: &lattice_ast::surface::Pattern, out: &mut BTre
 }
 
 impl<'a> Lowerer<'a> {
+    /// The kind of a `&Cap[k]` type, if `ty` is one (D-119 Block 10).
+    fn cap_borrow_kind(ty: &Type) -> Option<String> {
+        let TypeKind::Borrow { inner, .. } = &ty.kind else {
+            return None;
+        };
+        let TypeKind::Path { path, args } = &inner.kind else {
+            return None;
+        };
+        if path.segments.last().map(|seg| seg.name.as_str()) != Some("Cap") {
+            return None;
+        }
+        let TypeArg::Type(inner) = args.first()? else {
+            return None;
+        };
+        let TypeKind::Path { path, args } = &inner.kind else {
+            return None;
+        };
+        if !args.is_empty() {
+            return None;
+        }
+        path.segments.last().map(|seg| seg.name.clone())
+    }
+
     fn lower_call_argument(
         &mut self,
         e: &Expr,
@@ -10124,7 +10767,85 @@ impl<'a> Lowerer<'a> {
             };
             return self.use_binding(&path.segments[0].name, e.span, false);
         }
-        self.lower_expr_expected(e, expected)
+        // D-119 Block 10: at a root that provides kind `k`, the materialised
+        // provider binding (`&k`) stands where `&Cap[k]` is expected. The
+        // token is erased (0 bytes in LIR), so the borrow lowers normally
+        // and only the type is rewritten to the declared `&Cap[k]`; whether
+        // the call may lift the seventh rule is `check_provides`' business
+        // (PROVIDER_LEAK), not the type checker's.
+        if let Some(want) = expected {
+            if let Some(kind) = Self::cap_borrow_kind(want) {
+                if self.cap_subst.contains(&kind)
+                    && self
+                        .lookup(&kind)
+                        .is_some_and(|b| head_name(&b.ty) != "Cap")
+                {
+                    if let ExprKind::Unary {
+                        op: UnOp::Deref,
+                        expr,
+                    } = &e.kind
+                    {
+                        if let ExprKind::Path { path, args } = &expr.kind {
+                            if args.is_empty()
+                                && path.segments.len() == 1
+                                && path.segments[0].name == kind
+                            {
+                                let mut t = self.lower_expr_expected(e, None)?;
+                                t.ty = want.clone();
+                                return Ok(t);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let t = self.lower_expr_expected(e, expected)?;
+        // An `own Arr` parameter is the callee's licence to write into the
+        // storage it is handed, so a *value* argument must be duplicated first
+        // (D-132): otherwise a callee could rewrite an array its caller still
+        // holds under another name. An `own` argument is already the single
+        // handle on its storage and moves as it is.
+        if let Some(want) = expected {
+            if self.takes_array_storage(want) && is_plain_array(&t.ty) {
+                let v = self.materialise(&t);
+                let copy = self.emit_typed(
+                    Op::CopyArr {
+                        ty: type_key(&t.ty),
+                    },
+                    vec![v],
+                    vec![],
+                    t.ty.clone(),
+                );
+                return Ok(Typed {
+                    op: Operand::Value(copy),
+                    ty: t.ty,
+                    label: t.label,
+                });
+            }
+        }
+        // A callable passed where a `FnPtr` is expected becomes a runtime word
+        // (D-93 option (b)): `Op::FnAddr` names the callee, and the word is what
+        // a `call_value` inside the callee's body dispatches on. A closure with
+        // captures cannot cross this boundary — the callee's captures are its
+        // leading parameters and a `call_value` has nowhere to put them — so it
+        // is refused here, where it is still an expression with a span.
+        if expected.is_some_and(|want| head_name(want) == "FnPtr") {
+            if let Some(symbol) = self.callable_symbol(&t, e.span)? {
+                let v =
+                    self.emit_typed(Op::FnAddr { symbol }, Vec::new(), Vec::new(), t.ty.clone());
+                return Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: t.ty,
+                    label: t.label,
+                });
+            }
+        }
+        // Closed existential (D-118 step 4): a concrete member packs
+        // into the synthetic enum where the formal parameter is `any`.
+        match expected {
+            Some(want) => Ok(self.pack_any_value(t, want, e.span)),
+            None => Ok(t),
+        }
     }
 
     /// The `Result`/`Option` shape that a `?`/`try` operand must have, derived
@@ -10257,10 +10978,11 @@ impl<'a> Lowerer<'a> {
                     // An integer constant is its value, everywhere: a symbol here
                     // would leave `ret` opaque to the solver, so `requires x <= M`
                     // would say nothing about the number `M` stands for (D-74).
-                    if path.segments.len() == 1 {
-                        if let Some(value) = self.table.const_value(&self.module, path) {
-                            return Ok(Typed::lit(LitVal::Int(value), ty.clone()));
-                        }
+                    // Every spelling of the const reaches its value the same
+                    // way — bare, qualified in the program, imported from the
+                    // standard library, or by full standard path (D-115).
+                    if let Some(value) = self.table.const_value(&self.module, path) {
+                        return Ok(Typed::lit(LitVal::Int(value), ty.clone()));
                     }
                     return Ok(Typed {
                         op: Operand::Lit(LitVal::Sym(path.text())),
@@ -10302,6 +11024,9 @@ impl<'a> Lowerer<'a> {
                         _ => None,
                     });
                     let t = self.lower_expr_expected(x, formal)?;
+                    // A tuple element is a place that outlives the expression
+                    // (D-132): a plain `Arr` goes in as a copy, like a field.
+                    let t = self.field_value(t);
                     label = label.join(t.label);
                     tys.push(t.ty.clone());
                     ops.push(self.materialise(&t));
@@ -10622,13 +11347,33 @@ impl<'a> Lowerer<'a> {
                         .with_subcode("TYPE_MISMATCH"));
                     }
                     let ft = declared.map(|t| substitute(t, &subs));
-                    let t = self.lower_expr_expected(&f.value, ft.as_ref())?;
-                    if let Some(ft) = ft {
-                        self.check_typed(&ft, &t, &f.value)?;
+                    let mut t = self.lower_expr_expected(&f.value, ft.as_ref())?;
+                    // A `FnPtr` field holds a code word, not a ghost (D-93): the
+                    // same conversion a `FnPtr` argument gets, so `(h.f)(x)` has
+                    // something to dispatch on instead of trapping at run time.
+                    if ft.as_ref().is_some_and(|want| head_name(want) == "FnPtr") {
+                        if let Some(symbol) = self.callable_symbol(&t, f.value.span)? {
+                            let ty = t.ty.clone();
+                            let v = self.emit_typed(
+                                Op::FnAddr { symbol },
+                                Vec::new(),
+                                Vec::new(),
+                                ty.clone(),
+                            );
+                            t = Typed {
+                                op: Operand::Value(v),
+                                ty,
+                                label: t.label,
+                            };
+                        }
+                    }
+                    if let Some(ft) = ft.as_ref() {
+                        self.check_typed(ft, &t, &f.value)?;
                     }
                     if let Some(declared) = declared {
                         infer_types(declared, &t.ty, &names, &mut subs);
                     }
+                    let t = self.field_value(t);
                     label = label.join(t.label);
                     ops.push(self.materialise(&t));
                 }
@@ -10721,12 +11466,11 @@ impl<'a> Lowerer<'a> {
                 self.lower_par(with.as_ref(), lanes, par_destination.as_ref(), e.span)
             }
             ExprKind::Closure {
-                is_async,
                 is_move,
                 params,
                 ret,
                 body,
-            } => self.lower_closure(*is_async, *is_move, params, ret.as_ref(), body, e.span),
+            } => self.lower_closure(*is_move, params, ret.as_ref(), body, e.span),
             ExprKind::TryElse {
                 expr,
                 pattern,
@@ -11025,7 +11769,7 @@ impl<'a> Lowerer<'a> {
                 })
             }
             ExprKind::Propagate(inner) => {
-                if !self.ctx.contains(&Ctx::Fn) {
+                if !self.ctx.contains(&Ctx::Fn) && !self.ctx.contains(&Ctx::Async) {
                     return Err(Diagnostic::new(
                         ErrorCode::Type,
                         e.span,
@@ -11200,47 +11944,46 @@ impl<'a> Lowerer<'a> {
                 })
             }
             ExprKind::Await(inner) => {
-                if !self.ctx.contains(&Ctx::Fn) {
-                    return Err(Diagnostic::new(
-                        ErrorCode::Concurrency,
-                        e.span,
-                        "`.await` outside an async context",
-                    )
-                    .with_subcode("AWAIT_CONTEXT"));
-                }
-                // `.await` is a suspension point, and a suspension point needs a
-                // driver. This build has none: `Op::Poll` erases to
-                // `LirTerm::PollPending`, the VM answers `pending` and nobody
-                // polls again (`E3007/VM: future.poll requires the runtime`), so
-                // the program checked clean and refused at run time (D-104).
-                // `check` is where a program that cannot run must be refused.
+                // `async`/`await` surface was removed (no-legacy, D-104): the
+                // parser already rejects `.await` in source; this arm is the
+                // same refusal for an Await node built by macro expansion.
+                // Suspension returns with segmented bodies (ASYNC.md phase 2)
+                // as a direct-style effect, not as a postfix.
                 let _ = inner;
                 Err(Diagnostic::new(
-                    ErrorCode::Concurrency,
+                    ErrorCode::Parse,
                     e.span,
-                    "`.await` needs an executor, and no leg of this build attaches one \
-                     (D-104): the poll erases to `PollPending`, the machine returns `pending`, \
-                     and the next poll never happens. Run the work synchronously, or wait for \
-                     the suspension driver named in `docs/WEB.md` P4",
+                    "`async`/`await` were removed (no-legacy, D-104): suspension is \
+                     an effect in the strands model -- call the suspending function \
+                     directly and spawn it in a `task::scope` nursery \
+                     (docs/design/ASYNC.md)",
                 )
-                .with_subcode("SUSPEND_UNEXECUTED"))
+                .with_subcode("ASYNC_REMOVED"))
             }
-            ExprKind::MacroCall { name, tokens, .. } => {
+            ExprKind::SurfaceCall { name, tokens, .. } => {
                 // The five builtin formatting forms are not user macros: the
                 // parser validates them at the literal (§3.4) and this pass
                 // expands them into `String` assembly and one write (§12.2).
                 if lattice_parser::builtin_fmt::is_builtin(&name.name) {
                     return self.lower_builtin_fmt(name, tokens, e.span);
                 }
-                self.diags.push(
-                    Diagnostic::new(
-                        ErrorCode::Macro,
-                        name.span,
-                        format!("macro `{}` was not expanded before lowering", name.name),
-                    )
-                    .with_subcode("UNEXPANDED"),
-                );
-                Ok(Typed::unit(e.span))
+                // A user macro in expression position (§3.1 (c), D-25):
+                // expand it under the same budgets as an item invocation
+                // and lower the fragment in place. The depth counter is
+                // shared across the re-entry, so a self-invoking expansion
+                // burns the §3.4 budget (`MACRO_DEPTH`) instead of looping.
+                match self.expand_macro_expr(&name.name, tokens, e.span) {
+                    Ok(expr) => {
+                        self.macro_depth += 1;
+                        let lowered = self.lower_expr(&expr);
+                        self.macro_depth -= 1;
+                        lowered
+                    }
+                    Err(diag) => {
+                        self.diags.push(diag);
+                        Ok(Typed::unit(e.span))
+                    }
+                }
             }
             ExprKind::Builtin(b) => self.lower_builtin(b, e.span),
             ExprKind::Quantified { .. } | ExprKind::Implies { .. } => {
@@ -11261,6 +12004,52 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Expand one expression-position macro invocation to an `Expr`
+    /// (D-25): the shared token expander (budgets + hygiene marks), then
+    /// the real expression grammar over the expanded trees. A body with
+    /// statements (`{ let tmp = $e; tmp + tmp }`) flattens to a bare token
+    /// stream that is not one expression, so the braced re-parse is tried
+    /// when the bare one fails. An unknown name keeps the honest
+    /// `UNEXPANDED` refusal — never a guess.
+    fn expand_macro_expr(
+        &self,
+        name: &str,
+        tokens: &[TokenTree],
+        span: Span,
+    ) -> Result<Expr, Diagnostic> {
+        if !self.macros.is_surface(name) {
+            return Err(Diagnostic::new(
+                ErrorCode::Macro,
+                span,
+                format!("surface `{name}` was not expanded before lowering"),
+            )
+            .with_subcode("UNEXPANDED"));
+        }
+        let expanded = self.macros.expand_tokens_in(
+            name,
+            tokens,
+            self.macro_depth,
+            span,
+            lattice_ast::surface::SurfaceContext::Expr,
+        )?;
+        if let Ok(expr) = lattice_parser::parse_expr_tokens(&expanded, false, false) {
+            return Ok(expr);
+        }
+        let braced = vec![TokenTree::Delimited {
+            delim: lattice_ast::Punct::LBrace,
+            inner: expanded,
+            span,
+        }];
+        lattice_parser::parse_expr_tokens(&braced, false, false).map_err(|at| {
+            Diagnostic::new(
+                ErrorCode::Macro,
+                at,
+                format!("in expansion of `{name}!`: the expanded tokens are not an expression"),
+            )
+            .with_subcode("MACRO_NO_RULE")
+        })
+    }
+
     fn lower_lit(&mut self, l: &Lit, span: Span) -> Typed {
         match l {
             Lit::Int { value, suffix } => {
@@ -11275,6 +12064,27 @@ impl<'a> Lowerer<'a> {
                     Some("i64") | Some("isize") => "i64",
                     _ => "u64",
                 };
+                // A suffixed literal is judged here, suffix in hand, so even
+                // an unused binding is refused; the post-lowering sweep in
+                // `check_int_literal_ranges` covers the types solved from
+                // annotations, and the two deduplicate by span. The bound
+                // here is the magnitude bound: `128i8` is judged where it
+                // stands (the sweep refuses it unless its only use negates
+                // it), anything beyond the negative endpoint's magnitude is
+                // refused outright.
+                if suffix.is_some() {
+                    if let Some((bits, signed)) = int_type_bits(ty) {
+                        let (min, _) = int_range(bits, signed);
+                        let mag_bound = if signed {
+                            -min
+                        } else {
+                            int_range(bits, signed).1
+                        };
+                        if *value > mag_bound {
+                            self.int_lit_range_diag(span, *value, ty);
+                        }
+                    }
+                }
                 Typed::lit(LitVal::Int(*value), path_type(ty, span))
             }
             Lit::Float { value, suffix } => {
@@ -11284,6 +12094,19 @@ impl<'a> Lowerer<'a> {
                     Some("f32") => "f32",
                     _ => "f64",
                 };
+                // A suffixed literal is judged here, suffix in hand, so even
+                // an unused binding is refused; the post-lowering sweep in
+                // `check_float_literal_ranges` covers the types solved from
+                // annotations, and the two deduplicate by span.
+                if let Some(kind) = match suffix.as_deref() {
+                    Some("f16") => Some(lattice_ast::core::FloatTy::F16),
+                    Some("bf16") => Some(lattice_ast::core::FloatTy::BF16),
+                    Some("f32") => Some(lattice_ast::core::FloatTy::F32),
+                    Some("f64") => Some(lattice_ast::core::FloatTy::F64),
+                    _ => None,
+                } {
+                    self.float_lit_range_diag(span, *value, kind);
+                }
                 Typed::lit(LitVal::Float(*value), path_type(ty, span))
             }
             Lit::Bool(b) => Typed::lit(LitVal::Bool(*b), path_type("bool", span)),
@@ -11881,7 +12704,7 @@ impl<'a> Lowerer<'a> {
     ///
     /// An element that owns a value is refused: replacing it would have to run
     /// the element's `Free` first, and the runtime cannot call a program's glue
-    /// (`docs/BENCH.md` §2.24 records the same boundary for `Vec`'s `drop`).
+    /// (`docs/perf/BENCH.md` §2.24 records the same boundary for `Vec`'s `drop`).
     fn lower_vector_element_assign(
         &mut self,
         root: &str,
@@ -12774,12 +13597,11 @@ impl<'a> Lowerer<'a> {
 fn common_numeric(a: &Type, b: &Type, span: Span) -> Option<Type> {
     let (fa, fb) = (is_float(a), is_float(b));
     if fa && fb {
-        let bits = float_bits(a).max(float_bits(b));
-        return Some(path_type(float_name(bits), span));
+        return Some(path_type(common_float_kind(a, b)?.name(), span));
     }
     if fa != fb {
         let (f, _) = if fa { (a, b) } else { (b, a) };
-        return Some(path_type(float_name(float_bits(f)), span));
+        return Some(path_type(common_float_kind(f, f)?.name(), span));
     }
     let (ba, bb) = (int_bits(a)?, int_bits(b)?);
     let sa = !head_name(a).starts_with('u');
@@ -12796,20 +13618,49 @@ fn common_numeric(a: &Type, b: &Type, span: Span) -> Option<Type> {
     Some(path_type(&name, span))
 }
 
-fn float_bits(ty: &Type) -> u32 {
-    match head_name(ty).as_str() {
-        "f16" | "bf16" => 16,
-        "f32" => 32,
-        _ => 64,
-    }
+/// The common float format of two operand types. Width alone cannot decide
+/// it (D-13): `f16` and `bf16` are both 16 bits and incomparable — neither
+/// holds the other's values — so their common format is `f32`, the least
+/// format both widen to exactly. Every other pair takes the wider operand's
+/// format, and an operation on one format stays in that format: `f16 + f16`
+/// is an `f16` addition, not an `f32` one wearing a narrower name. (The
+/// previous bits-based table mapped both 16-bit formats to `f32`, which is
+/// precisely how a program could write f16 arithmetic that never was.)
+fn common_float_kind(a: &Type, b: &Type) -> Option<lattice_ast::core::FloatTy> {
+    use lattice_ast::core::FloatTy;
+    let kind = |t: &Type| match head_name(t).as_str() {
+        "f16" => Some(FloatTy::F16),
+        "bf16" => Some(FloatTy::BF16),
+        "f32" => Some(FloatTy::F32),
+        "f64" => Some(FloatTy::F64),
+        _ => None,
+    };
+    let rank = |k: FloatTy| match k {
+        FloatTy::F16 | FloatTy::BF16 => 1,
+        FloatTy::F32 => 2,
+        FloatTy::F64 => 3,
+    };
+    let (ka, kb) = (kind(a)?, kind(b)?);
+    Some(if ka == kb {
+        ka
+    } else if rank(ka) == rank(kb) {
+        FloatTy::F32
+    } else if rank(ka) > rank(kb) {
+        ka
+    } else {
+        kb
+    })
 }
 
-fn float_name(bits: u32) -> &'static str {
-    match bits {
-        16 => "f32",
-        32 => "f32",
-        _ => "f64",
-    }
+/// Whether `ty` is a plain `Arr[…]` value: `Copy`/`Pod`, not a mode and not a
+/// view. A plain array argument is duplicated before a callee can write into it
+/// (D-132); `own`/borrow forms pass their storage as it is.
+fn is_plain_array(ty: &Type) -> bool {
+    head_name(ty) == "Arr"
+        && !matches!(
+            ty.kind,
+            TypeKind::Own(_) | TypeKind::Borrow { .. } | TypeKind::Slice(_)
+        )
 }
 
 /// The element type of an indexable type, looking through `own` and `&`.
@@ -12835,6 +13686,33 @@ fn elem_of(ty: &Type) -> Option<Type> {
 /// so an `&T` used where `T` is expected is a read of the same value in both
 /// executors. A borrow of an aggregate is an address, not a value, and stays a
 /// different type (DEVIATIONS D-79).
+/// Does `ty` mention the generic named `name` anywhere (modes, tuple
+/// members, type arguments, a `some`/`any` bound's arguments)?
+fn type_mentions_generic(ty: &Type, name: &str) -> bool {
+    match &ty.kind {
+        TypeKind::Path { path, args } => {
+            path.segments.iter().any(|seg| seg.name == name)
+                || args.iter().any(|a| match a {
+                    TypeArg::Type(t) => type_mentions_generic(t, name),
+                    _ => false,
+                })
+        }
+        TypeKind::Own(inner) | TypeKind::Slice(inner) => type_mentions_generic(inner, name),
+        TypeKind::Borrow { inner, .. } => type_mentions_generic(inner, name),
+        TypeKind::Tuple(ts) => ts.iter().any(|t| type_mentions_generic(t, name)),
+        TypeKind::Some(bound) | TypeKind::Any(bound) => {
+            bound.args.iter().any(|a| match a {
+                TypeArg::Type(t) => type_mentions_generic(t, name),
+                _ => false,
+            }) || bound.fn_sugar.as_ref().is_some_and(|(args, ret)| {
+                args.iter().any(|t| type_mentions_generic(t, name))
+                    || ret.as_ref().is_some_and(|t| type_mentions_generic(t, name))
+            })
+        }
+        _ => false,
+    }
+}
+
 fn scalar_behind_borrow(ty: &Type) -> Option<Type> {
     let TypeKind::Borrow { inner, .. } = &ty.kind else {
         return None;
@@ -12926,6 +13804,10 @@ fn builtin_call(name: &str, span: Span) -> Option<Type> {
     match name {
         "mid" | "min" | "max" | "abs" | "clamp" | "len" | "bitlen" => Some(path_type("u64", span)),
         "sqrt" | "sigmoid" | "math::sigmoid" => Some(path_type("f64", span)),
+        // Direct-style suspension (D-104 phase 2): the VM primitive parks
+        // the strand on the virtual clock; the cut itself is emitted by
+        // `lower_sleep`, not by the generic call path.
+        "task::sleep" => Some(Type::new(TypeKind::Unit, span)),
         // Known operation, but its signature/typing is separately tracked in D-21.
         "vec_splat" => Some(path_type("vec_splat", span)),
         _ => None,
@@ -13011,6 +13893,54 @@ fn path_type(name: &str, span: Span) -> Type {
     )
 }
 
+/// Channel endpoint types (§4.6.4, D-104 phase 2): `Sender[T]`/`Receiver[T]`
+/// are opaque handles; the VM carries them as small integers into its
+/// channel table. The element type rides the type so `recv` can be typed
+/// `Option[T]` and `send` can hand a failed value back typed.
+fn chan_elem_type(name: &str, elem: &Type, span: Span) -> Type {
+    named_type(name, vec![TypeArg::Type(elem.clone())], span)
+}
+
+/// The error kind of a failed channel `send` (seeded beside `Option` in
+/// `types.rs`): `Closed` when the receiver is gone, `Full` for `try_send`.
+fn chan_err_type(span: Span) -> Type {
+    path_type("ChanErr", span)
+}
+
+/// The type a resume parameter is spelled with across a segment cut.
+/// Channel handles are machine integers below LIR (D-104 phase 2):
+/// erasure has no slot type for `Sender[T]`, and a parameter it cannot
+/// store would vanish across the cut. The *binding* keeps its
+/// `Sender[T]` type (typing is unaffected); only the parameter — and the
+/// operand the channel primitive reads — is spelled `u64`.
+fn cut_param_ty(ty: &Type) -> Type {
+    match head_name(ty).as_str() {
+        "Sender" | "Receiver" | "Scope" | "JoinHandle" | "Conn" | "Listener" => {
+            path_type("u64", ty.span)
+        }
+        _ => ty.clone(),
+    }
+}
+
+/// `send`'s result (SPEC §4.6.4, direct style): the value comes back on
+/// failure, so nothing is silently lost when the peer is gone.
+fn chan_send_result_type(elem: &Type, span: Span) -> Type {
+    named_type(
+        "Result",
+        vec![
+            TypeArg::Type(Type::unit(span)),
+            TypeArg::Type(Type::new(
+                TypeKind::Tuple(vec![
+                    Type::new(TypeKind::Own(Box::new(elem.clone())), span),
+                    chan_err_type(span),
+                ]),
+                span,
+            )),
+        ],
+        span,
+    )
+}
+
 fn is_plain_type_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -13084,6 +14014,195 @@ fn normalize_return_types(rets: Vec<Type>) -> Vec<Type> {
     }
 }
 
+/// Heads that cross a bind boundary as one machine word or a float
+/// (§7.2): the integer/float scalars, the C aliases, ghost indices with a
+/// stored `u64` form, and the channel/connection handles `lir_ty` spells
+/// as `u64`.
+fn bind_scalar_head(head: &str) -> bool {
+    matches!(
+        head,
+        "bool"
+            | "char"
+            | "u8"
+            | "i8"
+            | "u16"
+            | "i16"
+            | "u32"
+            | "i32"
+            | "u64"
+            | "i64"
+            | "u128"
+            | "i128"
+            | "f32"
+            | "f64"
+            | "usize"
+            | "isize"
+            | "c_int"
+            | "c_uint"
+            | "c_long"
+            | "c_ulong"
+            | "c_size_t"
+            | "c_ssize_t"
+            | "Fin"
+            | "Nat"
+            | "Sender"
+            | "Receiver"
+            | "Scope"
+            | "JoinHandle"
+            | "Conn"
+            | "Listener"
+    )
+}
+
+fn bind_foreign_head(table: &TypeTable, head: &str) -> bool {
+    table.foreign.contains_key(head)
+        || table
+            .foreign
+            .keys()
+            .any(|k| k.rsplit("::").next() == Some(head))
+}
+
+fn bind_struct_head(table: &TypeTable, head: &str) -> bool {
+    table.structs.contains_key(head)
+        || table
+            .qualified_structs
+            .keys()
+            .any(|k| k.rsplit("::").next() == Some(head))
+}
+
+fn bind_enum_head(table: &TypeTable, head: &str) -> bool {
+    table.enums.contains_key(head)
+        || table
+            .qualified_enums
+            .keys()
+            .any(|k| k.rsplit("::").next() == Some(head))
+}
+
+/// Why a by-value bind position (parameter or slot 0) cannot be
+/// dispatched, if it cannot (D-105). `allow_ptr` permits pointer-shaped
+/// heads (`own CStr` parameters); slot 0 passes `false` because
+/// pointer-shaped returns have no decode yet.
+fn bind_value_refusal(ty: &Type, table: &TypeTable, allow_ptr: bool) -> Option<String> {
+    match &ty.kind {
+        TypeKind::Unit => None,
+        TypeKind::Own(inner) => bind_value_refusal(inner, table, allow_ptr),
+        TypeKind::Borrow { .. } => Some(
+            "a borrowed value cannot cross by value here; declare it by value or use #[out]"
+                .into(),
+        ),
+        TypeKind::Slice(_) => Some(
+            "slice parameters expand to (ptr, len) pairs, which dispatch does not marshal yet (write an explicit trampoline bind, \u{00a7}7.2)"
+                .into(),
+        ),
+        TypeKind::Tuple(_) => Some("tuple values have no C shape at a bind boundary".into()),
+        TypeKind::Path { .. } => {
+            let head = head_name(ty);
+            match head.as_str() {
+                "Secret" => crate::types::type_args(ty)
+                    .first()
+                    .and_then(|a| match a {
+                        TypeArg::Type(t) => bind_value_refusal(t, table, allow_ptr),
+                        _ => None,
+                    })
+                    .or_else(|| Some("`Secret` without a payload type".into())),
+                "Option" => Some("nullable `Option` values are not dispatched yet".into()),
+                "Arr" | "Vec" | "VecDeque" | "DynVec" => Some(format!(
+                    "`{head}` expands to a (ptr, len) pair, which dispatch does not marshal yet (write an explicit trampoline bind, \u{00a7}7.2)"
+                )),
+                "Box" => Some("`Box` values are not dispatched yet".into()),
+                "f16" | "bf16" => Some("half-precision floats have no dispatch case yet".into()),
+                "CStr" | "String" | "StringBuf" | "ByteBuf" | "Ptr" => {
+                    if allow_ptr {
+                        None
+                    } else {
+                        Some("pointer-shaped returns are not dispatched yet".into())
+                    }
+                }
+                _ if bind_scalar_head(&head) || bind_foreign_head(table, &head) => None,
+                _ if bind_struct_head(table, &head) => Some(
+                    "aggregate by-value shapes are not dispatched yet; pass by borrow or return through #[out]"
+                        .into(),
+                ),
+                _ if bind_enum_head(table, &head) => {
+                    Some("enum by-value shapes are not dispatched yet".into())
+                }
+                _ => Some(format!(
+                    "type `{head}` has no dispatch case at a bind boundary"
+                )),
+            }
+        }
+        _ => Some("this type has no dispatch case at a bind boundary".into()),
+    }
+}
+
+/// Why a behind-a-pointer bind position cannot be dispatched, if it
+/// cannot (D-105). Aggregates cross as their image address; `is_out`
+/// additionally refuses pointer-shaped pointees (no decode for
+/// `char**` cells yet).
+fn bind_pointee_refusal(ty: &Type, table: &TypeTable, is_out: bool) -> Option<String> {
+    match &ty.kind {
+        TypeKind::Unit => None,
+        TypeKind::Own(inner) => bind_pointee_refusal(inner, table, is_out),
+        TypeKind::Borrow { .. } => Some("a pointer to a pointer is not dispatched yet".into()),
+        TypeKind::Slice(_) => Some(
+            "slice pointees expand to (ptr, len) pairs, which dispatch does not marshal yet".into(),
+        ),
+        TypeKind::Tuple(_) => Some("tuple pointees have no C shape at a bind boundary".into()),
+        TypeKind::Path { .. } => {
+            let head = head_name(ty);
+            match head.as_str() {
+                "Secret" => crate::types::type_args(ty)
+                    .first()
+                    .and_then(|a| match a {
+                        TypeArg::Type(t) => bind_pointee_refusal(t, table, is_out),
+                        _ => None,
+                    })
+                    .or_else(|| Some("`Secret` without a payload type".into())),
+                "Option" => Some("nullable `Option` slots are not dispatched yet".into()),
+                "Arr" | "Vec" | "VecDeque" | "DynVec" => Some(format!(
+                    "`{head}` expands to a (ptr, len) pair, which dispatch does not marshal yet"
+                )),
+                "Box" => Some("`Box` pointees are not dispatched yet".into()),
+                "f16" | "bf16" => Some("half-precision floats have no dispatch case yet".into()),
+                "CStr" | "String" | "StringBuf" | "ByteBuf" | "Ptr" => {
+                    if is_out {
+                        Some("pointer-shaped out slots are not dispatched yet".into())
+                    } else {
+                        None
+                    }
+                }
+                _ if bind_scalar_head(&head) || bind_foreign_head(table, &head) => None,
+                _ if bind_struct_head(table, &head) => None,
+                _ if bind_enum_head(table, &head) => {
+                    Some("enum pointees are not dispatched yet".into())
+                }
+                _ => Some(format!(
+                    "type `{head}` has no dispatch case at a bind boundary"
+                )),
+            }
+        }
+        _ => Some("this type has no dispatch case at a bind boundary".into()),
+    }
+}
+
+/// Why one caller parameter cannot be dispatched, if it cannot
+/// (D-105). Borrows cross by pointer (§7.2 rule 2); a plain `&mut` has
+/// no write-back slot — that channel is `#[out]`.
+fn bind_param_refusal(p: &crate::bind::BindParam, table: &TypeTable) -> Option<String> {
+    match &p.ty.kind {
+        TypeKind::Borrow { mutable, inner, .. } => {
+            if *mutable {
+                return Some(
+                    "a plain `&mut` bind parameter has no write-back slot; declare it `#[out]` so the value returns through its slot (\u{00a7}7.2)"
+                        .into(),
+                );
+            }
+            bind_pointee_refusal(inner, table, false)
+        }
+        _ => bind_value_refusal(&p.ty, table, true),
+    }
+}
+
 fn signature_result_type(signature: &CoreSignature) -> Option<Type> {
     let span = Span::dummy();
     match signature.rets.as_slice() {
@@ -13111,6 +14230,59 @@ fn ty_var(t: &Typed) -> String {
 }
 
 impl<'a> Lowerer<'a> {
+    /// The storage a consuming array update (`with`/`set`) writes into.
+    ///
+    /// `Arr[T, n]` is a `Copy`/`Pod` value (§4.1): two names for one array are two
+    /// *values*, so an update through one must not reach the other. The array a
+    /// plain (non-`own`) receiver names is therefore duplicated first and the write
+    /// lands in the copy — `a.with(i, v)` leaves `a` alone and a callee's update
+    /// never rewrites its caller's array (D-132). An `own` receiver is the only
+    /// handle on its storage (the caller moved it), so it is updated in place: that
+    /// is the whole point of `own`. A borrow is excluded for the same reason `own`
+    /// is included — `&mut Arr` exists to reach the original.
+    fn update_receiver(&mut self, base: ValueId, ty: &Type) -> ValueId {
+        if !is_plain_array(ty) {
+            return base;
+        }
+        self.emit_typed(
+            Op::CopyArr { ty: type_key(ty) },
+            vec![base],
+            vec![],
+            ty.clone(),
+        )
+    }
+
+    /// Whether `ty` is an `own Arr[…]` parameter: the callee may write into
+    /// the storage it receives, so a value argument has to be copied first.
+    fn takes_array_storage(&self, ty: &Type) -> bool {
+        matches!(ty.kind, TypeKind::Own(_)) && head_name(ty) == "Arr"
+    }
+
+    /// A value on its way into an aggregate field (D-132).
+    ///
+    /// A field is a place that outlives the expression that fills it, so a plain
+    /// `Arr` goes in as a copy: otherwise `Holder { arr: a }` and `a` would name
+    /// one buffer and `a[i] = v` would show through the record.
+    fn field_value(&mut self, t: Typed) -> Typed {
+        if !is_plain_array(&t.ty) {
+            return t;
+        }
+        let v = self.materialise(&t);
+        let copy = self.emit_typed(
+            Op::CopyArr {
+                ty: type_key(&t.ty),
+            },
+            vec![v],
+            vec![],
+            t.ty.clone(),
+        );
+        Typed {
+            op: Operand::Value(copy),
+            ty: t.ty,
+            label: t.label,
+        }
+    }
+
     fn fixed_array(ty: &Type) -> Option<(Type, u32)> {
         let args = type_args(ty);
         let elem = match args.first() {
@@ -13353,9 +14525,9 @@ impl<'a> Lowerer<'a> {
     /// The copy is a runtime primitive rather than a lowering loop: the source
     /// is a `&str`, which the VM carries as a value and the native runtime as a
     /// pointer with its own header, and a byte-at-a-time loop would have to
-    /// agree with both. The primitive answers the copied length, or `-1` when
-    /// the text does not fit — in which case the fresh block is released and
-    /// the capacity is handed back.
+    /// agree with both. The primitive answers the copied length, or the
+    /// `u64::MAX` refusal sentinel when the text does not fit — in which case
+    /// the fresh block is released and the capacity is handed back.
     fn lower_buffer_from_str(
         &mut self,
         callee: &Expr,
@@ -13466,7 +14638,11 @@ impl<'a> Lowerer<'a> {
             vec![path_type("u64", span)],
             BTreeMap::new(),
         );
-        let refused = self.const_operand(-1, path_type("u64", span));
+        // The refusal sentinel is all-ones: spelled `u64::MAX`, the value
+        // the runtime's `-1` answer carries in the `u64` comparison below
+        // (an out-of-range `-1` literal typed `u64` is refused §2.2 — the
+        // bits are the same, the spelling is the type's own).
+        let refused = self.const_operand(u64::MAX as i128, path_type("u64", span));
         let cond = self.emit(
             Op::Cmp(lattice_ast::core::CmpPred::Ne),
             vec![copied, refused],
@@ -15700,6 +16876,13 @@ impl<'a> Lowerer<'a> {
                 }
             }
             "as_str" => builtin("__lat_str_as_str", vec![ops[0]], str_ref()),
+            // §12.2 `String::as_bytes(&self) -> &[u8]`: the same view as
+            // `as_str`, with the byte kind in the type (and in the VM value).
+            "as_bytes" => builtin(
+                "__lat_str_as_bytes",
+                vec![ops[0]],
+                slice_view_ty(path_type("u8", span), span),
+            ),
             "push_str" => {
                 if ops.len() != 2 {
                     return Err(Diagnostic::new(
@@ -16290,12 +17473,1550 @@ impl<'a> Lowerer<'a> {
         }))
     }
 
+    /// `task::sleep(ns)` (D-104 phase 2): register the duration with the
+    /// VM primitive, then cut the segment. Legal only in a segmented entry
+    /// body (`Ctx::Async`, D-104 phase 2a); anywhere else the honest answer
+    /// is a refusal, not a silent no-op sleep.
+    /// `net::listen(port) -> Listener` (REACTOR.md §1/§7): in R1 the
+    /// listener is the fake reactor's single accept source; the port is
+    /// evaluated and ignored until the epoll backend (R2).
+    fn lower_net_listen(&mut self, args: &[Expr], span: Span) -> Result<Typed, Diagnostic> {
+        if args.len() != 1 {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                "`net::listen` takes exactly one argument (port)",
+            ));
+        }
+        let arg = self.lower_call_argument(&args[0], Some(&path_type("u16", span)))?;
+        let argv = self.materialise(&arg);
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("net.listen".into()),
+                nargs: 1,
+            },
+            vec![argv],
+            vec![],
+        );
+        let ty = named_type("Listener", vec![], span);
+        self.set_result_ty(v, ty.clone());
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty,
+            label: Label::Public,
+        })
+    }
+
+    /// `net::setup(pool_slots, slot_bytes, cap_acc, cap_acc_out, k_burst)`:
+    /// fake-reactor sizing from the server's const contract (§3).
+    fn lower_net_setup(&mut self, args: &[Expr], span: Span) -> Result<Typed, Diagnostic> {
+        if args.len() != 5 {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                "`net::setup` takes five arguments (pool_slots, slot_bytes, cap_acc, cap_acc_out, k_burst)",
+            ));
+        }
+        let mut operands = Vec::with_capacity(5);
+        for arg in args {
+            let a = self.lower_call_argument(arg, Some(&path_type("u64", span)))?;
+            operands.push(self.materialise(&a));
+        }
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("net.setup".into()),
+                nargs: 5,
+            },
+            operands,
+            vec![],
+        );
+        self.set_result_ty(v, Type::new(TypeKind::Unit, span));
+        Ok(Typed::unit(span))
+    }
+
+    /// Scripting the fake reactor (REACTOR.md §7): `net::script_accept()`,
+    /// `net::script_arrive(conn, generation, bytes)`,
+    /// `net::script_send_done(conn, generation, n)`, `net::set_slow(conn, on)`.
+    /// Synchronous, legal anywhere; events apply at scheduler-idle points.
+    fn lower_net_script(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let arity = |want: usize| -> Result<(), Diagnostic> {
+            if args.len() == want {
+                Ok(())
+            } else {
+                Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!("`net::{name}` takes {want} argument(s), got {}", args.len()),
+                ))
+            }
+        };
+        let u64_arg = |lowerer: &mut Lowerer<'a>, arg: &Expr| -> Result<ValueId, Diagnostic> {
+            let a = lowerer.lower_call_argument(arg, Some(&path_type("u64", span)))?;
+            Ok(lowerer.materialise(&a))
+        };
+        let operands: Vec<ValueId> = match name {
+            "script_accept" => {
+                arity(0)?;
+                Vec::new()
+            }
+            "script_arrive" => {
+                arity(3)?;
+                let bytes_ty = slice_view_ty(path_type("u8", span), span);
+                let data = self.lower_call_argument(&args[2], Some(&bytes_ty))?;
+                vec![
+                    u64_arg(self, &args[0])?,
+                    u64_arg(self, &args[1])?,
+                    self.materialise(&data),
+                ]
+            }
+            "script_close" => {
+                arity(2)?;
+                vec![u64_arg(self, &args[0])?, u64_arg(self, &args[1])?]
+            }
+            "script_send_done" => {
+                arity(3)?;
+                vec![
+                    u64_arg(self, &args[0])?,
+                    u64_arg(self, &args[1])?,
+                    u64_arg(self, &args[2])?,
+                ]
+            }
+            "set_slow" => {
+                arity(2)?;
+                let conn_ty = named_type("Conn", vec![], span);
+                let c = self.lower_call_argument(&args[0], Some(&conn_ty))?;
+                let cval = self.materialise(&c);
+                self.set_result_ty(cval, path_type("u64", span));
+                let on = self.lower_call_argument(&args[1], None)?;
+                vec![cval, self.materialise(&on)]
+            }
+            _ => {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!("unknown fake-reactor script op `net::{name}`"),
+                ));
+            }
+        };
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin(format!("net.{name}")),
+                nargs: operands.len() as u32,
+            },
+            operands,
+            vec![],
+        );
+        self.set_result_ty(v, Type::new(TypeKind::Unit, span));
+        Ok(Typed::unit(span))
+    }
+
+    /// `net::pool_free() -> u64` / `net::conn_generation(conn) -> u64`:
+    /// test-visible fake state (pool occupancy is a §3 invariant).
+    fn lower_net_query(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let want = if name == "pool_free" { 0 } else { 1 };
+        if args.len() != want {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!("`net::{name}` takes {want} argument(s), got {}", args.len()),
+            ));
+        }
+        let mut operands = Vec::with_capacity(want);
+        for arg in args {
+            let a = self.lower_call_argument(arg, Some(&path_type("u64", span)))?;
+            operands.push(self.materialise(&a));
+        }
+        let ty = path_type("u64", span);
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin(format!("net.{name}")),
+                nargs: operands.len() as u32,
+            },
+            operands,
+            vec![],
+        );
+        self.set_result_ty(v, ty.clone());
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty,
+            label: Label::Public,
+        })
+    }
+
+    fn lower_sleep(&mut self, args: &[Expr], span: Span) -> Result<Typed, Diagnostic> {
+        if !self.ctx.contains(&Ctx::Async) {
+            return Err(Diagnostic::new(
+                ErrorCode::Concurrency,
+                span,
+                "`task::sleep` suspends: it is legal only in a segmented entry function (`main`/`#[test]` root, D-104 phase 2a); nursery spawn for helpers arrives with the strand driver (phase 3)",
+            )
+            .with_subcode("SUSPEND_CONTEXT"));
+        }
+        if args.len() != 1 {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                "`task::sleep` takes exactly one argument (nanoseconds)",
+            ));
+        }
+        let arg = self.lower_call_argument(&args[0], None)?;
+        let argv = self.materialise(&arg);
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("task.sleep".into()),
+                nargs: 1,
+            },
+            vec![argv],
+            vec![],
+        );
+        self.set_result_ty(v, Type::new(TypeKind::Unit, span));
+        self.split_segment()?;
+        Ok(Typed::unit(span))
+    }
+
+    /// `chan::bounded[T, CAP]()` (SPEC §4.6.4, D-104 phase 2): create a
+    /// bounded channel in the VM's channel table and hand back both
+    /// endpoints. The capacity is a const generic, exactly as the spec
+    /// spells it; a non-literal capacity is refused rather than guessed.
+    fn lower_chan_bounded(
+        &mut self,
+        type_args: &[TypeArg],
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        if !args.is_empty() {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                "`chan::bounded[T, CAP]()` takes no value arguments; the capacity is a const generic",
+            ));
+        }
+        let elem = match type_args.first() {
+            Some(TypeArg::Type(t)) => t.clone(),
+            _ => {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    "`chan::bounded` needs an element type: `chan::bounded[u64, 16]()`",
+                ));
+            }
+        };
+        let cap_lit = match type_args.get(1) {
+            Some(TypeArg::Const(e)) => match &e.kind {
+                ExprKind::Lit(lit @ Lit::Int { .. }) => lit.clone(),
+                _ => {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`chan::bounded` capacity must be an integer literal for now",
+                    ));
+                }
+            },
+            _ => {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    "`chan::bounded` needs a capacity: `chan::bounded[u64, 16]()`",
+                ));
+            }
+        };
+        let cap_typed = self.lower_lit(&cap_lit, span);
+        let cap = self.materialise(&cap_typed);
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("chan.bounded".into()),
+                nargs: 1,
+            },
+            vec![cap],
+            vec![],
+        );
+        let ty = Type::new(
+            TypeKind::Tuple(vec![
+                Type::new(
+                    TypeKind::Own(Box::new(chan_elem_type("Sender", &elem, span))),
+                    span,
+                ),
+                Type::new(
+                    TypeKind::Own(Box::new(chan_elem_type("Receiver", &elem, span))),
+                    span,
+                ),
+            ]),
+            span,
+        );
+        self.set_result_ty(v, ty.clone());
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty,
+            label: Label::Public,
+        })
+    }
+
+    /// `task::scope(|scope, held| body)` (D-104 phase 3): the structured
+    /// nursery, and the only spawn surface (ASYNC.md §5). The closure is a
+    /// special form, not a value — closures probe only in this language —
+    /// so the body lowers inline in the (segmented) containing function
+    /// with `scope` bound to the nursery token from `nursery.enter`.
+    /// `scope.spawn(f(args))` records a task, `scope.join(h)` suspends
+    /// until it finishes, and the scope exit auto-joins whatever was not
+    /// joined explicitly. One nursery level: nested scopes, and scopes
+    /// inside spawned tasks, are refused (phase-3 v1 limits).
+    fn lower_task_scope(&mut self, args: &[Expr], span: Span) -> Result<Typed, Diagnostic> {
+        let form = |msg: &str| {
+            Diagnostic::new(ErrorCode::Concurrency, span, msg.to_string())
+                .with_subcode("SCOPE_FORM")
+        };
+        if args.len() != 1 {
+            return Err(form(
+                "`task::scope` takes one closure: `task::scope(|scope, held| ...)`",
+            ));
+        }
+        let (params, body) = match &args[0].kind {
+            ExprKind::Closure { params, body, .. } => (params.clone(), (**body).clone()),
+            _ => {
+                return Err(form(
+                    "`task::scope` takes a closure: `task::scope(|scope, held| ...)`",
+                ));
+            }
+        };
+        if !self.ctx.contains(&Ctx::Async) {
+            return Err(Diagnostic::new(
+                ErrorCode::Concurrency,
+                span,
+                "`task::scope` suspends: it is legal only in a segmented entry function (D-104 phase 3)",
+            )
+            .with_subcode("SUSPEND_CONTEXT"));
+        }
+        if !self.nursery_frames.is_empty() {
+            return Err(Diagnostic::new(
+                ErrorCode::Concurrency,
+                span,
+                "nested `task::scope`: the nursery is one level deep (D-104 phase 3)",
+            )
+            .with_subcode("SCOPE_NESTED"));
+        }
+        let tail = self
+            .fn_name
+            .rsplit("::")
+            .next()
+            .unwrap_or(&self.fn_name)
+            .to_string();
+        if self.spawn_targets.contains(&tail) {
+            return Err(Diagnostic::new(
+                ErrorCode::Concurrency,
+                span,
+                "a spawned task may not open its own `task::scope` yet (D-104 phase 3)",
+            )
+            .with_subcode("SCOPE_IN_TASK"));
+        }
+        if params.is_empty() || params.len() > 2 {
+            return Err(form(
+                "`task::scope` closure takes `scope` and optionally `held`: `|scope, held| ...`",
+            ));
+        }
+        if params
+            .iter()
+            .any(|p| !matches!(p.pattern, Pattern::Bind(_)))
+        {
+            return Err(form("`task::scope` parameters must be plain names"));
+        }
+        let scope_ty = path_type("Scope", span);
+        let ev = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("nursery.enter".into()),
+                nargs: 0,
+            },
+            vec![],
+            vec![],
+        );
+        self.set_result_ty(ev, scope_ty.clone());
+        self.push_scope();
+        self.bind_pattern(
+            &params[0].pattern,
+            scope_ty.clone(),
+            Operand::Value(ev),
+            Label::Public,
+        )?;
+        if params.len() == 2 {
+            // `held` is the held-capabilities token of ASYNC.md §5.1;
+            // phase 3 binds it as unit (capability threading through
+            // segments is later work).
+            self.bind_pattern(
+                &params[1].pattern,
+                scope_ty,
+                Operand::Lit(LitVal::Unit),
+                Label::Public,
+            )?;
+        }
+        self.nursery_frames.push(Vec::new());
+        let body_t = self.lower_expr(&body)?;
+        let body_v = self.materialise(&body_t);
+        // Bind the body value before the auto-join cuts: a raw SSA temp
+        // is not an env binding, so `live_params` would not carry it
+        // across a cut and the threading pass would lose it. A control
+        // character keeps the name out of the user's namespace.
+        let body_name = "\u{1}nursery_body".to_string();
+        self.bind_pattern(
+            &Pattern::Bind(Ident::new(&body_name, span)),
+            body_t.ty.clone(),
+            Operand::Value(body_v),
+            Label::Public,
+        )?;
+        let frame = self.nursery_frames.pop().expect("pushed above");
+        for (h, ty, joined, _nm) in &frame {
+            if !joined {
+                self.emit_nursery_join(*h, ty.clone(), span)?;
+            }
+        }
+        let body_t = match self.lookup(&body_name) {
+            Some(b) => Typed {
+                op: b.op.clone(),
+                ty: b.ty.clone(),
+                label: b.label,
+            },
+            None => body_t,
+        };
+        let body_v = self.materialise(&body_t);
+        let xv = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("nursery.exit".into()),
+                nargs: 0,
+            },
+            vec![],
+            vec![],
+        );
+        self.set_result_ty(xv, Type::unit(span));
+        self.pop_scope();
+        Ok(Typed {
+            op: Operand::Value(body_v),
+            ty: body_t.ty.clone(),
+            label: Label::Public,
+        })
+    }
+
+    /// Emit one nursery join (explicit or auto-join at scope exit): cut to
+    /// a wait region carrying the handle, poll `nursery.join` there, and
+    /// branch on the `Pending` tag back to a re-poll region — the channel
+    /// wait pattern (phase 2) with the task table as the wakeup source.
+    /// The ready payload is projected to the bare task result.
+    fn emit_nursery_join(
+        &mut self,
+        handle: ValueId,
+        result_ty: Type,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let handle_ty = path_type("JoinHandle", span);
+        let (wait_id, pids) = self.cut_to_wait_region(&[(handle, handle_ty)], "nursery.wait");
+        let base = pids.len() - 1;
+        let st = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("nursery.join".into()),
+                nargs: 1,
+            },
+            vec![pids[base]],
+            vec![],
+        );
+        // The join poll answers a `JoinOutcome[T]` aggregate (the
+        // prelude enum seeded beside `ChanErr`): erasure needs the
+        // closed enum layout to project slot 1 below.
+        let outcome_ty = named_type("JoinOutcome", vec![TypeArg::Type(result_ty.clone())], span);
+        self.set_result_ty(st, outcome_ty);
+        let pend_id = self.new_region("nursery.pend");
+        let pend_ix = self.index_of(pend_id);
+        self.regions[pend_ix].term = Terminator::Suspend(wait_id, pids);
+        let cont_id = self.new_region("nursery.ready");
+        self.tag_branch(st, "Pending", span, pend_id, cont_id);
+        self.cur = self.index_of(cont_id);
+        let pv = self.emit(
+            Op::Project {
+                // Payload field 0 of the `Ready` variant (the tag slot
+                // is erasure's offset business, as for `Option::Some`).
+                index: 0,
+                variants: 2,
+            },
+            vec![st],
+            vec![LitVal::Sym("Ready".into())],
+        );
+        self.set_result_ty(pv, result_ty.clone());
+        Ok(Typed {
+            op: Operand::Value(pv),
+            ty: result_ty,
+            label: Label::Public,
+        })
+    }
+
+    fn nursery_target_signature(&self, target: &str) -> Option<FnSignature> {
+        // A spawn target names a function, and users name library
+        // workers (`std::net::serve_http`) by tail segment after a
+        // `use` — or by full path. Both spellings take the last
+        // segment above, so resolution tries the bare key and the
+        // exact symbol first, then a monomorphised `@` suffix, then
+        // any module-qualified symbol ending in `::{target}`. A
+        // program-local definition wins through the bare key, so the
+        // suffix rule only ever reaches module-nested items (the
+        // linked standard library); between two such, map order
+        // decides, deterministically.
+        self.table
+            .functions
+            .get(target)
+            .cloned()
+            .or_else(|| {
+                self.table
+                    .functions
+                    .values()
+                    .find(|sig| {
+                        sig.symbol == target
+                            || sig
+                                .symbol
+                                .strip_prefix(target)
+                                .is_some_and(|rest| rest.starts_with('@'))
+                            || sig
+                                .symbol
+                                .rsplit("::")
+                                .next()
+                                .is_some_and(|tail| tail == target)
+                    })
+                    .cloned()
+            })
+            .or_else(|| self.table.standard_by_tail(target).cloned())
+    }
+
+    /// Lower spawn/pump call arguments with transfer semantics: a
+    /// plain binding argument is consumed (`use_binding`), so a value
+    /// handed to a task cannot also be used — or closed — by the body
+    /// strand afterwards (D-104 phases 3/stream). Returns the operand
+    /// ids and their types (for signature instantiation).
+    fn lower_transfer_args(
+        &mut self,
+        cargs: &[Expr],
+    ) -> Result<(Vec<ValueId>, Vec<Type>), Diagnostic> {
+        let mut vals = Vec::new();
+        let mut tys = Vec::new();
+        for a in cargs {
+            let t = match &a.kind {
+                ExprKind::Path { path, args: pargs }
+                    if pargs.is_empty()
+                        && path.segments.len() == 1
+                        && self.lookup(&path.segments[0].name).is_some() =>
+                {
+                    let nm = path.segments[0].name.clone();
+                    self.use_binding(&nm, a.span, true)?
+                }
+                _ => self.lower_expr(a)?,
+            };
+            tys.push(t.ty.clone());
+            vals.push(self.materialise(&t));
+        }
+        Ok((vals, tys))
+    }
+
+    /// `scope.spawn(pump_stream(tx, step(args)))` (D-104 stream
+    /// driver): the spawned strand *is* the stream fn, polled by the
+    /// VM pump — every `yield` sends one value into `tx`, `stop`
+    /// closes it. The join result is the stream's stop value. Only a
+    /// `stream fn` may be pumped, and it must yield single values.
+    fn lower_stream_pump(
+        &mut self,
+        recv: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let form =
+            |msg: String| Diagnostic::new(ErrorCode::Type, span, msg).with_subcode("STREAM_PUMP");
+        if args.len() != 2 {
+            return Err(form(
+                "`pump_stream(tx, step(args))` takes a channel and a stream call".to_string(),
+            ));
+        }
+        let (target, cargs) = match &args[1].kind {
+            ExprKind::Call {
+                callee,
+                args: cargs,
+            } => match &callee.kind {
+                ExprKind::Path { path, .. } => (
+                    path.segments
+                        .last()
+                        .map(|s| s.name.clone())
+                        .unwrap_or_default(),
+                    cargs.clone(),
+                ),
+                _ => {
+                    return Err(form(
+                        "`pump_stream` target must be a named stream fn call".to_string(),
+                    ));
+                }
+            },
+            _ => {
+                return Err(form(
+                    "`pump_stream(tx, step(args))`: the second argument must be a call to a stream fn"
+                        .to_string(),
+                ));
+            }
+        };
+        let Some(sig) = self.nursery_target_signature(&target) else {
+            return Err(Diagnostic::new(
+                ErrorCode::Name,
+                span,
+                format!("`pump_stream` target `{target}` is not a known function"),
+            )
+            .with_subcode("UNKNOWN_NAME"));
+        };
+        if !sig.suspends {
+            return Err(form(format!(
+                "`pump_stream` target `{target}` is not a `stream fn`"
+            )));
+        }
+        let want = sig.params.iter().filter(|p| p.ty().is_some()).count();
+        if want != cargs.len() {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!(
+                    "`pump_stream(tx, {target}(...))`: `{target}` takes {want} argument(s), got {}",
+                    cargs.len()
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let r = self.lower_borrowed_receiver(recv)?;
+        let rval = self.materialise(&r);
+        self.set_result_ty(rval, path_type("u64", span));
+        // The channel endpoint transfers to the pump strand (it is the
+        // pump's sender to close at `stop`).
+        let (txvals, _txtys) = self.lower_transfer_args(&args[..1])?;
+        self.set_result_ty(txvals[0], path_type("u64", span));
+        let (argvals, tys) = self.lower_transfer_args(&cargs)?;
+        let (ret, _inst) = self.instantiate(&sig, &[], &tys, None);
+        let rets = signature_return_types(&ret);
+        if rets.len() != 1 {
+            return Err(form(format!(
+                "`pump_stream` target `{target}` must yield single values (it returns {} components)",
+                rets.len()
+            )));
+        }
+        let join_ty = rets.into_iter().next().expect("checked above");
+        let mut vals = vec![rval, txvals[0]];
+        vals.extend(argvals);
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin(format!("nursery.pump:{}", sig.symbol)),
+                nargs: vals.len() as u32,
+            },
+            vals,
+            vec![],
+        );
+        let handle_ty = path_type("JoinHandle", span);
+        self.set_result_ty(v, handle_ty.clone());
+        if let Some(frame) = self.nursery_frames.last_mut() {
+            frame.push((v, join_ty, false, None));
+        }
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty: handle_ty,
+            label: Label::Public,
+        })
+    }
+
+    /// `scope.spawn(f(args))` / `scope.join(h)` (D-104 phase 3). Spawn
+    /// takes a *call*: the arguments are evaluated in the body strand
+    /// (ordinary moves — an endpoint binding is consumed, so a worker
+    /// that received the `Sender` is its only closer) and recorded with
+    /// the target name for the VM scheduler. Join suspends like `recv`.
+    fn lower_nursery_op(
+        &mut self,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let arity = |want: usize| -> Result<(), Diagnostic> {
+            if args.len() == want {
+                Ok(())
+            } else {
+                Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!(
+                        "`Scope::{name}` takes {want} argument(s), got {}",
+                        args.len()
+                    ),
+                ))
+            }
+        };
+        match name {
+            "spawn" => {
+                arity(1)?;
+                // `pump_stream(tx, step(args))` (D-104 stream driver):
+                // recognised by its two-segment callee path before the
+                // ordinary call-form parse below.
+                if let ExprKind::Call {
+                    callee,
+                    args: pump_args,
+                } = &args[0].kind
+                {
+                    let is_pump = matches!(&callee.kind, ExprKind::Path { path, .. }
+                        if path.segments.len() == 1 && path.segments[0].name == "pump_stream");
+                    if is_pump {
+                        return self.lower_stream_pump(recv, pump_args, span);
+                    }
+                }
+                let (target, cargs) = match &args[0].kind {
+                    ExprKind::Call {
+                        callee,
+                        args: cargs,
+                    } => match &callee.kind {
+                        ExprKind::Path { path, .. } => (
+                            path.segments
+                                .last()
+                                .map(|s| s.name.clone())
+                                .unwrap_or_default(),
+                            cargs.clone(),
+                        ),
+                        _ => {
+                            return Err(Diagnostic::new(
+                                ErrorCode::Type,
+                                span,
+                                "`scope.spawn` target must be a named function call",
+                            )
+                            .with_subcode("SCOPE_FORM"));
+                        }
+                    },
+                    _ => {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Type,
+                            span,
+                            "`scope.spawn` takes a call: `scope.spawn(worker(args))`",
+                        )
+                        .with_subcode("SCOPE_FORM"));
+                    }
+                };
+                let Some(sig) = self.nursery_target_signature(&target) else {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Name,
+                        span,
+                        format!("`scope.spawn` target `{target}` is not a known function"),
+                    )
+                    .with_subcode("UNKNOWN_NAME"));
+                };
+                let want = sig.params.iter().filter(|p| p.ty().is_some()).count();
+                if want != cargs.len() {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!(
+                            "`scope.spawn({target}(...))`: `{target}` takes {want} argument(s), got {}",
+                            cargs.len()
+                        ),
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let r = self.lower_borrowed_receiver(recv)?;
+                let rval = self.materialise(&r);
+                self.set_result_ty(rval, path_type("u64", span));
+                let (mut vals, tys) = self.lower_transfer_args(&cargs)?;
+                vals.insert(0, rval);
+                let (ret, _inst) = self.instantiate(&sig, &[], &tys, None);
+                let rets = signature_return_types(&ret);
+                let join_ty = if rets.len() == 1 {
+                    rets.into_iter().next().expect("checked")
+                } else {
+                    Type::new(TypeKind::Tuple(rets), span)
+                };
+                let v = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin(format!("nursery.spawn:{}", sig.symbol)),
+                        nargs: vals.len() as u32,
+                    },
+                    vals,
+                    vec![],
+                );
+                let handle_ty = path_type("JoinHandle", span);
+                self.set_result_ty(v, handle_ty.clone());
+                if let Some(frame) = self.nursery_frames.last_mut() {
+                    // The binding name (if any) is recorded when the
+                    // result is bound — see `bind_pattern_inner`.
+                    frame.push((v, join_ty, false, None));
+                }
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: handle_ty,
+                    label: Label::Public,
+                })
+            }
+            "join" => {
+                arity(1)?;
+                if !self.ctx.contains(&Ctx::Async) {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Concurrency,
+                        span,
+                        "`scope.join` suspends: it is legal only in a segmented entry function (D-104 phase 3)",
+                    )
+                    .with_subcode("SUSPEND_CONTEXT"));
+                }
+                let ht = self.lower_expr(&args[0])?;
+                let hv = self.materialise(&ht);
+                // Cuts rebind a handle's SSA id to the resume parameter,
+                // so an explicit join resolves by the *binding name*
+                // when it has one (operand ids only match before the
+                // first cut).
+                let arg_name = match &args[0].kind {
+                    ExprKind::Path { path, args: pargs }
+                        if pargs.is_empty() && path.segments.len() == 1 =>
+                    {
+                        Some(path.segments[0].name.clone())
+                    }
+                    _ => None,
+                };
+                let found = self.nursery_frames.last().and_then(|f| {
+                    f.iter()
+                        .position(|(h, _, _, nm)| {
+                            nm.as_deref() == arg_name.as_deref() && arg_name.is_some() || *h == hv
+                        })
+                        .map(|ix| (ix, f[ix].1.clone(), f[ix].0))
+                });
+                let Some((ix, join_ty, _temp)) = found else {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`scope.join` of a handle this scope did not spawn",
+                    )
+                    .with_subcode("JOIN_HANDLE"));
+                };
+                if let Some(frame) = self.nursery_frames.last_mut() {
+                    frame[ix].2 = true;
+                }
+                self.emit_nursery_join(hv, join_ty, span)
+            }
+            _ => Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!("`Scope` has no `{name}` operation"),
+            )),
+        }
+    }
+
+    /// Channel operations on `Sender[T]`/`Receiver[T]` handles (SPEC
+    /// §4.6.4, D-104 phase 2). `send`/`recv` are direct-style suspending
+    /// operations: in a segmented entry they cut the segment, poll the
+    /// channel in a wait region, and re-poll from a `Pending` region
+    /// until the operation is ready. `try_send`/`try_recv` never suspend
+    /// and are legal anywhere. `close`/`free` consume the endpoint;
+    /// `clone` duplicates a `Sender` only.
+    fn lower_chan_op(
+        &mut self,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+        recv_ty: &Type,
+    ) -> Result<Typed, Diagnostic> {
+        let head = head_name(recv_ty);
+        let elem = match type_args(recv_ty).first() {
+            Some(TypeArg::Type(t)) => t.clone(),
+            _ => {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!("`{head}` without an element type: write `{head}[T]`"),
+                ));
+            }
+        };
+        let send_ty = chan_send_result_type(&elem, span);
+        let recv_result_ty = named_type("Option", vec![TypeArg::Type(elem.clone())], span);
+        let suspend_refusal = |op: &str| {
+            Diagnostic::new(
+                ErrorCode::Concurrency,
+                span,
+                format!(
+                    "`{op}` suspends: it is legal only in a segmented entry function (`main`/`#[test]` root, D-104 phase 2); `try_send`/`try_recv` never suspend"
+                ),
+            )
+            .with_subcode("SUSPEND_CONTEXT")
+        };
+        let arity = |want: usize| -> Result<(), Diagnostic> {
+            if args.len() == want {
+                Ok(())
+            } else {
+                Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!("`{name}` takes {want} argument(s), got {}", args.len()),
+                ))
+            }
+        };
+        match name {
+            "clone" => {
+                arity(0)?;
+                if head != "Sender" {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Receiver[T]` is single-consumer (SPEC §4.6.4) and cannot be cloned",
+                    ));
+                }
+                let r = self.lower_borrowed_receiver(recv)?;
+                let rval = self.materialise(&r);
+                // The handle's erased operand type is the machine int it
+                // is (see `cut_param_ty`): erasure drops a call whose
+                // operand it cannot store.
+                self.set_result_ty(rval, path_type("u64", span));
+                let v = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin("chan.clone_tx".into()),
+                        nargs: 1,
+                    },
+                    vec![rval],
+                    vec![],
+                );
+                let ty = Type::new(
+                    TypeKind::Own(Box::new(chan_elem_type("Sender", &elem, span))),
+                    span,
+                );
+                self.set_result_ty(v, ty.clone());
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty,
+                    label: Label::Public,
+                })
+            }
+            "release" | "close" | "free" => {
+                arity(0)?;
+                // `release` is the Sender endpoint's own operation: it
+                // gives up this handle (refcounted), and the channel
+                // closes when the last sender is released — a drained
+                // `recv` then answers `None` instead of blocking. `close`
+                // is the Receiver's: it closes the channel, waking
+                // blocked senders with `ChanErr::Closed`. (`free` keeps
+                // the §12.2 intrinsic spelling for both endpoints.)
+                if name == "release" && head != "Sender" {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Receiver` has no `release`: `close` ends the channel — \
+                         blocked and future senders wake with `ChanErr::Closed`",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                if name == "close" && head != "Receiver" {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Sender::close` does not exist: `release` gives up this \
+                         sender endpoint, and the channel closes when the last \
+                         sender is released (a drained `recv` then answers `None`)",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let r = match &recv.kind {
+                    ExprKind::Path { path, args: pargs }
+                        if pargs.is_empty()
+                            && path.segments.len() == 1
+                            && self.lookup(&path.segments[0].name).is_some() =>
+                    {
+                        let nm = path.segments[0].name.clone();
+                        self.use_binding(&nm, recv.span, true)?
+                    }
+                    _ => self.lower_expr(recv)?,
+                };
+                let rval = self.materialise(&r);
+                // The handle's erased operand type is the machine int it
+                // is (see `cut_param_ty`): erasure drops a call whose
+                // operand it cannot store.
+                self.set_result_ty(rval, path_type("u64", span));
+                let prim = if head == "Sender" {
+                    "chan.close_tx"
+                } else {
+                    "chan.close_rx"
+                };
+                let v = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin(prim.into()),
+                        nargs: 1,
+                    },
+                    vec![rval],
+                    vec![],
+                );
+                self.set_result_ty(v, Type::unit(span));
+                Ok(Typed::unit(span))
+            }
+            "send" | "try_send" => {
+                arity(1)?;
+                let blocking = name == "send";
+                if blocking && !self.ctx.contains(&Ctx::Async) {
+                    return Err(suspend_refusal("Sender::send"));
+                }
+                let r = self.lower_borrowed_receiver(recv)?;
+                let rval = self.materialise(&r);
+                // The handle's erased operand type is the machine int it
+                // is (see `cut_param_ty`): erasure drops a call whose
+                // operand it cannot store.
+                self.set_result_ty(rval, path_type("u64", span));
+                let own_elem = Type::new(TypeKind::Own(Box::new(elem.clone())), span);
+                let varg = self.lower_call_argument(&args[0], Some(&own_elem))?;
+                let vval = self.materialise(&varg);
+                if !blocking {
+                    let st = self.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("chan.try_send".into()),
+                            nargs: 2,
+                        },
+                        vec![rval, vval],
+                        vec![],
+                    );
+                    self.set_result_ty(st, send_ty.clone());
+                    return Ok(Typed {
+                        op: Operand::Value(st),
+                        ty: send_ty,
+                        label: Label::Public,
+                    });
+                }
+                let recv_mode_ty = recv_ty.strip_mode().clone();
+                let (wait_id, pids) =
+                    self.cut_to_wait_region(&[(rval, recv_mode_ty), (vval, own_elem)], "chan.wait");
+                let base = pids.len() - 2;
+                let st = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin("chan.send".into()),
+                        nargs: 2,
+                    },
+                    vec![pids[base], pids[base + 1]],
+                    vec![],
+                );
+                self.set_result_ty(st, send_ty.clone());
+                let pend_id = self.new_region("chan.pend");
+                let pend_ix = self.index_of(pend_id);
+                self.regions[pend_ix].term = Terminator::Suspend(wait_id, pids);
+                let cont_id = self.new_region("chan.ready");
+                self.tag_branch(st, "Pending", span, pend_id, cont_id);
+                self.cur = self.index_of(cont_id);
+                Ok(Typed {
+                    op: Operand::Value(st),
+                    ty: send_ty,
+                    label: Label::Public,
+                })
+            }
+            "recv" | "try_recv" => {
+                arity(0)?;
+                let blocking = name == "recv";
+                if blocking && !self.ctx.contains(&Ctx::Async) {
+                    return Err(suspend_refusal("Receiver::recv"));
+                }
+                let r = self.lower_borrowed_receiver(recv)?;
+                let rval = self.materialise(&r);
+                // The handle's erased operand type is the machine int it
+                // is (see `cut_param_ty`): erasure drops a call whose
+                // operand it cannot store.
+                self.set_result_ty(rval, path_type("u64", span));
+                if !blocking {
+                    let st = self.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("chan.try_recv".into()),
+                            nargs: 1,
+                        },
+                        vec![rval],
+                        vec![],
+                    );
+                    self.set_result_ty(st, recv_result_ty.clone());
+                    return Ok(Typed {
+                        op: Operand::Value(st),
+                        ty: recv_result_ty,
+                        label: Label::Public,
+                    });
+                }
+                let recv_mode_ty = recv_ty.strip_mode().clone();
+                let (wait_id, pids) = self.cut_to_wait_region(&[(rval, recv_mode_ty)], "chan.wait");
+                let base = pids.len() - 1;
+                let st = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin("chan.recv".into()),
+                        nargs: 1,
+                    },
+                    vec![pids[base]],
+                    vec![],
+                );
+                self.set_result_ty(st, recv_result_ty.clone());
+                let pend_id = self.new_region("chan.pend");
+                let pend_ix = self.index_of(pend_id);
+                self.regions[pend_ix].term = Terminator::Suspend(wait_id, pids);
+                let cont_id = self.new_region("chan.ready");
+                self.tag_branch(st, "Pending", span, pend_id, cont_id);
+                self.cur = self.index_of(cont_id);
+                Ok(Typed {
+                    op: Operand::Value(st),
+                    ty: recv_result_ty,
+                    label: Label::Public,
+                })
+            }
+            _ => Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!("`{head}` has no `{name}` operation"),
+            )),
+        }
+    }
+
+    /// A borrowed Conn/Listener receiver as the machine-int operand
+    /// the net primitives read (see `cut_param_ty`).
+    fn net_receiver(&mut self, recv: &Expr, span: Span) -> Result<ValueId, Diagnostic> {
+        let r = self.lower_borrowed_receiver(recv)?;
+        let rval = self.materialise(&r);
+        self.set_result_ty(rval, path_type("u64", span));
+        Ok(rval)
+    }
+
+    fn net_u64_arg(&mut self, arg: &Expr, span: Span) -> Result<ValueId, Diagnostic> {
+        let a = self.lower_call_argument(arg, Some(&path_type("u64", span)))?;
+        Ok(self.materialise(&a))
+    }
+
+    fn net_sync(
+        &mut self,
+        primitive: &str,
+        operands: Vec<ValueId>,
+        ty: Type,
+        _span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin(primitive.into()),
+                nargs: operands.len() as u32,
+            },
+            operands,
+            vec![],
+        );
+        self.set_result_ty(v, ty.clone());
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty,
+            label: Label::Public,
+        })
+    }
+
+    /// Fake-reactor connection/listener operations (REACTOR.md §2/§3/§7,
+    /// R1). The poll protocol mirrors `lower_chan_op`: a blocking op
+    /// cuts to a wait region, branches on the `Pending` tag, and
+    /// re-polls from a pend region until the reactor wakes the strand.
+    /// Handles are machine ints like channel handles.
+    #[allow(clippy::too_many_lines)]
+    fn lower_net_op(
+        &mut self,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+        recv_ty: &Type,
+    ) -> Result<Typed, Diagnostic> {
+        let head = head_name(recv_ty);
+        let conn_ty = named_type("Conn", vec![], span);
+        let opt_conn = named_type("Option", vec![TypeArg::Type(conn_ty.clone())], span);
+        let opt_u64 = named_type("Option", vec![TypeArg::Type(path_type("u64", span))], span);
+        let bytes_ty = slice_view_ty(path_type("u8", span), span);
+        let suspend_refusal = |op: &str| {
+            Diagnostic::new(
+                ErrorCode::Concurrency,
+                span,
+                format!(
+                    "`{op}` suspends: it is legal only in a segmented entry function (`main`/`#[test]` root or a free nursery spawn target, D-104 + REACTOR.md §8); `try_recv`/`try_send`/`try_accept` never suspend"
+                ),
+            )
+            .with_subcode("SUSPEND_CONTEXT")
+        };
+        let arity = |want: usize| -> Result<(), Diagnostic> {
+            if args.len() == want {
+                Ok(())
+            } else {
+                Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!("`{name}` takes {want} argument(s), got {}", args.len()),
+                ))
+            }
+        };
+        let wrong = |want: &str| {
+            Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!("`{name}` is a {want} operation, not `{head}`'s"),
+            )
+            .with_subcode("TYPE_MISMATCH")
+        };
+        match name {
+            "accept" | "try_accept" => {
+                if head != "Listener" {
+                    return Err(wrong("Listener"));
+                }
+                arity(0)?;
+                let blocking = name == "accept";
+                if blocking && !self.ctx.contains(&Ctx::Async) {
+                    return Err(suspend_refusal("Listener::accept"));
+                }
+                let rval = self.net_receiver(recv, span)?;
+                if !blocking {
+                    return self.net_sync("net.try_accept", vec![rval], opt_conn, span);
+                }
+                let recv_mode_ty = recv_ty.strip_mode().clone();
+                let (wait_id, pids) = self.cut_to_wait_region(&[(rval, recv_mode_ty)], "net.wait");
+                let base = pids.len() - 1;
+                let st = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin("net.accept".into()),
+                        nargs: 1,
+                    },
+                    vec![pids[base]],
+                    vec![],
+                );
+                self.set_result_ty(st, opt_conn.clone());
+                let pend_id = self.new_region("net.pend");
+                let pend_ix = self.index_of(pend_id);
+                self.regions[pend_ix].term = Terminator::Suspend(wait_id, pids);
+                let cont_id = self.new_region("net.ready");
+                self.tag_branch(st, "Pending", span, pend_id, cont_id);
+                self.cur = self.index_of(cont_id);
+                Ok(Typed {
+                    op: Operand::Value(st),
+                    ty: opt_conn,
+                    label: Label::Public,
+                })
+            }
+            "recv" | "try_recv" => {
+                if head != "Conn" {
+                    return Err(wrong("Conn"));
+                }
+                arity(0)?;
+                let blocking = name == "recv";
+                if blocking && !self.ctx.contains(&Ctx::Async) {
+                    return Err(suspend_refusal("Conn::recv"));
+                }
+                let rval = self.net_receiver(recv, span)?;
+                if !blocking {
+                    return self.net_sync("net.try_recv", vec![rval], opt_u64, span);
+                }
+                let recv_mode_ty = recv_ty.strip_mode().clone();
+                let (wait_id, pids) = self.cut_to_wait_region(&[(rval, recv_mode_ty)], "net.wait");
+                let base = pids.len() - 1;
+                let st = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin("net.recv".into()),
+                        nargs: 1,
+                    },
+                    vec![pids[base]],
+                    vec![],
+                );
+                self.set_result_ty(st, opt_u64.clone());
+                let pend_id = self.new_region("net.pend");
+                let pend_ix = self.index_of(pend_id);
+                self.regions[pend_ix].term = Terminator::Suspend(wait_id, pids);
+                let cont_id = self.new_region("net.ready");
+                self.tag_branch(st, "Pending", span, pend_id, cont_id);
+                self.cur = self.index_of(cont_id);
+                Ok(Typed {
+                    op: Operand::Value(st),
+                    ty: opt_u64,
+                    label: Label::Public,
+                })
+            }
+            "send" | "try_send" => {
+                if head != "Conn" {
+                    return Err(wrong("Conn"));
+                }
+                arity(1)?;
+                let blocking = name == "send";
+                if blocking && !self.ctx.contains(&Ctx::Async) {
+                    return Err(suspend_refusal("Conn::send"));
+                }
+                let rval = self.net_receiver(recv, span)?;
+                let data = self.lower_call_argument(&args[0], Some(&bytes_ty))?;
+                let dval = self.materialise(&data);
+                if !blocking {
+                    return self.net_sync("net.try_send", vec![rval, dval], opt_u64, span);
+                }
+                let recv_mode_ty = recv_ty.strip_mode().clone();
+                let (wait_id, pids) = self.cut_to_wait_region(
+                    &[(rval, recv_mode_ty), (dval, bytes_ty.clone())],
+                    "net.wait",
+                );
+                let base = pids.len() - 2;
+                let st = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin("net.send".into()),
+                        nargs: 2,
+                    },
+                    vec![pids[base], pids[base + 1]],
+                    vec![],
+                );
+                self.set_result_ty(st, opt_u64.clone());
+                let pend_id = self.new_region("net.pend");
+                let pend_ix = self.index_of(pend_id);
+                self.regions[pend_ix].term = Terminator::Suspend(wait_id, pids);
+                let cont_id = self.new_region("net.ready");
+                self.tag_branch(st, "Pending", span, pend_id, cont_id);
+                self.cur = self.index_of(cont_id);
+                Ok(Typed {
+                    op: Operand::Value(st),
+                    ty: opt_u64,
+                    label: Label::Public,
+                })
+            }
+            "slot_len" => {
+                if head != "Conn" {
+                    return Err(wrong("Conn"));
+                }
+                arity(1)?;
+                let _ = self.net_receiver(recv, span)?;
+                let slot = self.net_u64_arg(&args[0], span)?;
+                self.net_sync("net.slot_len", vec![slot], path_type("u64", span), span)
+            }
+            "slot_at" => {
+                if head != "Conn" {
+                    return Err(wrong("Conn"));
+                }
+                arity(3)?;
+                let _ = self.net_receiver(recv, span)?;
+                let slot = self.net_u64_arg(&args[0], span)?;
+                let off = self.net_u64_arg(&args[1], span)?;
+                let len = self.net_u64_arg(&args[2], span)?;
+                self.net_sync("net.slot_at", vec![slot, off, len], bytes_ty, span)
+            }
+            "evict" => {
+                if head != "Conn" {
+                    return Err(wrong("Conn"));
+                }
+                arity(3)?;
+                let rval = self.net_receiver(recv, span)?;
+                let slot = self.net_u64_arg(&args[0], span)?;
+                let from = self.net_u64_arg(&args[1], span)?;
+                let to = self.net_u64_arg(&args[2], span)?;
+                self.net_sync(
+                    "net.evict",
+                    vec![rval, slot, from, to],
+                    path_type("u64", span),
+                    span,
+                )
+            }
+            "release" => {
+                if head != "Conn" {
+                    return Err(wrong("Conn"));
+                }
+                arity(1)?;
+                let _ = self.net_receiver(recv, span)?;
+                let slot = self.net_u64_arg(&args[0], span)?;
+                self.net_sync(
+                    "net.release",
+                    vec![slot],
+                    Type::new(TypeKind::Unit, span),
+                    span,
+                )?;
+                Ok(Typed::unit(span))
+            }
+            "acc_len" | "acc_free" | "send_acc_len" => {
+                if head != "Conn" {
+                    return Err(wrong("Conn"));
+                }
+                arity(0)?;
+                let rval = self.net_receiver(recv, span)?;
+                let prim = format!("net.{name}");
+                self.net_sync(&prim, vec![rval], path_type("u64", span), span)
+            }
+            "acc_at" => {
+                if head != "Conn" {
+                    return Err(wrong("Conn"));
+                }
+                arity(2)?;
+                let rval = self.net_receiver(recv, span)?;
+                let off = self.net_u64_arg(&args[0], span)?;
+                let len = self.net_u64_arg(&args[1], span)?;
+                self.net_sync("net.acc_at", vec![rval, off, len], bytes_ty, span)
+            }
+            "acc_drop" => {
+                if head != "Conn" {
+                    return Err(wrong("Conn"));
+                }
+                arity(1)?;
+                let rval = self.net_receiver(recv, span)?;
+                let n = self.net_u64_arg(&args[0], span)?;
+                self.net_sync(
+                    "net.acc_drop",
+                    vec![rval, n],
+                    Type::new(TypeKind::Unit, span),
+                    span,
+                )?;
+                Ok(Typed::unit(span))
+            }
+            "close" => {
+                if head != "Conn" {
+                    return Err(wrong("Conn"));
+                }
+                arity(0)?;
+                let rval = self.net_receiver(recv, span)?;
+                self.net_sync(
+                    "net.close",
+                    vec![rval],
+                    Type::new(TypeKind::Unit, span),
+                    span,
+                )?;
+                Ok(Typed::unit(span))
+            }
+            _ => Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!("`{head}` has no `{name}` operation"),
+            )),
+        }
+    }
+
+    /// The live-binding set a segment cut must carry (D-104 phase 2):
+    /// every non-moved binding, innermost scope winning, plus any extra
+    /// values the caller needs across the cut (a channel value being sent).
+    /// Returns the resume region's parameters, the `Suspend` arguments in
+    /// the current region, and the `(scope, name, param)` rebindings.
+    #[allow(clippy::type_complexity)] // (params, suspend args, env rebindings) — one cut, three views of it
+    fn live_params(
+        &mut self,
+        extras: &[(ValueId, Type)],
+    ) -> (
+        Vec<(ValueId, Type)>,
+        Vec<ValueId>,
+        Vec<(usize, String, ValueId)>,
+    ) {
+        // Innermost scope wins, exactly as `lookup` resolves a name.
+        let mut live: BTreeMap<String, usize> = BTreeMap::new();
+        for (ix, scope) in self.env.iter().enumerate() {
+            for name in scope.keys() {
+                live.insert(name.clone(), ix);
+            }
+        }
+        let mut params: Vec<(ValueId, Type)> = Vec::new();
+        let mut args: Vec<ValueId> = Vec::new();
+        let mut rebind: Vec<(usize, String, ValueId)> = Vec::new();
+        for (name, ix) in &live {
+            let (ty, op, label, moved) = {
+                let bind = &self.env[*ix][name];
+                (bind.ty.clone(), bind.op.clone(), bind.label, bind.moved)
+            };
+            // `live` on a Bind tracks linear obligations, not usability: a
+            // plain `u64` let has it false and is exactly what must survive
+            // the cut. `moved` (already consumed) is the only exclusion.
+            if moved {
+                continue;
+            }
+            let typed = Typed {
+                op,
+                ty: ty.clone(),
+                label,
+            };
+            let value = self.materialise(&typed);
+            let pid = self.fresh_value();
+            params.push((pid, cut_param_ty(&ty)));
+            args.push(value);
+            rebind.push((*ix, name.clone(), pid));
+        }
+        for (value, ty) in extras {
+            let pid = self.fresh_value();
+            params.push((pid, cut_param_ty(ty)));
+            args.push(*value);
+        }
+        (params, args, rebind)
+    }
+
+    /// End the current region with `Suspend(resume, live)` and continue
+    /// lowering in the resume region, whose parameters are the live
+    /// bindings (D-104 phase 2 cut protocol). The VM frame stays alive
+    /// across the cut, so resume inputs are the values the driver rebinds.
+    fn split_segment(&mut self) -> Result<(), Diagnostic> {
+        let (params, args, rebind) = self.live_params(&[]);
+        let resume_id = self.new_region("resume");
+        let resume_ix = self.index_of(resume_id);
+        for (ix, name, pid) in &rebind {
+            if let Some(b) = self.env[*ix].get_mut(name) {
+                b.op = Operand::Value(*pid);
+            }
+        }
+        self.regions[resume_ix].params = params;
+        self.regions[self.cur].term = Terminator::Suspend(resume_id, args);
+        self.cur = resume_ix;
+        Ok(())
+    }
+
+    /// Cut to a wait region for a blocking channel operation (D-104 phase
+    /// 2): like `split_segment`, but the caller continues lowering in the
+    /// wait region — it emits the channel primitive there, branches on a
+    /// `Pending` tag back to a re-poll region, and resumes the programme
+    /// in the ready region. Returns the wait region id and its parameter
+    /// ids (live bindings first, then `extras`).
+    fn cut_to_wait_region(
+        &mut self,
+        extras: &[(ValueId, Type)],
+        label: &str,
+    ) -> (RegionId, Vec<ValueId>) {
+        let (params, args, rebind) = self.live_params(extras);
+        let wait_id = self.new_region(label);
+        let wait_ix = self.index_of(wait_id);
+        for (ix, name, pid) in &rebind {
+            if let Some(b) = self.env[*ix].get_mut(name) {
+                b.op = Operand::Value(*pid);
+            }
+        }
+        self.regions[wait_ix].params = params;
+        self.regions[self.cur].term = Terminator::Suspend(wait_id, args);
+        self.cur = wait_ix;
+        let pids = self.regions[wait_ix]
+            .params
+            .iter()
+            .map(|(pid, _)| *pid)
+            .collect();
+        (wait_id, pids)
+    }
+
     fn lower_call(
         &mut self,
         callee: &Expr,
         args: &[Expr],
         span: Span,
     ) -> Result<Typed, Diagnostic> {
+        if let ExprKind::Path { path, .. } = &callee.kind {
+            let segs: Vec<&str> = path.segments.iter().map(|s| s.name.as_str()).collect();
+            if segs == ["task", "sleep"] {
+                return self.lower_sleep(args, span);
+            }
+            if segs == ["chan", "bounded"] {
+                // `chan::bounded[T, CAP]()` (SPEC §4.6.4): the element type
+                // and capacity are type arguments; there is no value arg.
+                let targs = match &callee.kind {
+                    ExprKind::Path { args: explicit, .. } => explicit.clone(),
+                    _ => Vec::new(),
+                };
+                return self.lower_chan_bounded(&targs, args, span);
+            }
+            if segs == ["net", "listen"] {
+                return self.lower_net_listen(args, span);
+            }
+            if segs == ["net", "setup"] {
+                return self.lower_net_setup(args, span);
+            }
+            if segs == ["net", "script_accept"]
+                || segs == ["net", "script_arrive"]
+                || segs == ["net", "script_close"]
+                || segs == ["net", "script_send_done"]
+                || segs == ["net", "set_slow"]
+            {
+                return self.lower_net_script(segs[1], args, span);
+            }
+            if segs == ["net", "pool_free"] || segs == ["net", "conn_generation"] {
+                return self.lower_net_query(segs[1], args, span);
+            }
+            if segs == ["task", "scope"] {
+                return self.lower_task_scope(args, span);
+            }
+        }
         if let Some(derived) = self.lower_derived_call(callee, args, span)? {
             return Ok(derived);
         }
@@ -16449,16 +19170,44 @@ impl<'a> Lowerer<'a> {
                             )
                             .with_subcode("NOT_CALLABLE"));
                         }
-                        // A closure literal is typed `FnPtr`, and a `FnPtr`
-                        // value has no representation in either executor: the
-                        // call used to synthesize `fnptr:{name}`, a symbol
-                        // nothing emits (`E5005/VM: no such function fnptr:f`
-                        // and `undefined value '@lat_fnptr_f'` on the native
-                        // leg). Refusing here is the difference between a
-                        // diagnostic and a crash (D-93, D-108).
-                        return Err(fnptr_unexecuted(callee.span, &format!("`{name}`")));
+                        // A closure literal the lowering turned into a real
+                        // Core function is callable: the captured operands
+                        // stand in front of the arguments (D-93).
+                        if let Operand::Value(v) = b.op {
+                            if let Some(closure) = self.fnptr_values.get(&v).cloned() {
+                                return self.lower_fnptr_call(&closure, callee, args, span);
+                            }
+                        }
+                        // A named function bound to a local (`let f = inc;`): the
+                        // payload is its symbol, so the call is direct.
+                        if let Operand::Lit(LitVal::Sym(sym)) = &b.op {
+                            if let Some(closure) = self.named_function_value(sym) {
+                                return self.lower_fnptr_call(&closure, callee, args, span);
+                            }
+                        }
+                        // Any other `FnPtr` — a parameter, a struct field, a
+                        // value that arrived as data — is called through its
+                        // word (D-93 option (b)). The call used to synthesize
+                        // `fnptr:{name}`, a symbol nothing emits (`E5005/VM: no
+                        // such function fnptr:f`, `undefined value
+                        // '@lat_fnptr_f'` natively); now the word is a real
+                        // operand and `call_value` dispatches on it.
+                        let typed = Typed {
+                            op: b.op.clone(),
+                            ty: b.ty.clone(),
+                            label: Label::Public,
+                        };
+                        return self.lower_call_value(&typed, args, span);
                     } else if let Some((en, vn)) = self.variant_of(path) {
                         return self.lower_variant_call(&en, &vn, args, explicit, span);
+                    } else if let Some((lib, cap, fun)) = self.bind_fn(&name) {
+                        // A certified bind (§7.2, D-105): binds are
+                        // collected into the function table too, so this
+                        // precedes it — dispatch replaces the ordinary
+                        // call below, which targeted a symbol nothing
+                        // declares in both executors (`@lat_labs`
+                        // undefined; `no such function labs` in the VM).
+                        return self.lower_bind_call(lib, cap, fun, args, span);
                     } else if let Some(sig) = self.table.function(&self.module, path) {
                         (
                             name,
@@ -16561,10 +19310,20 @@ impl<'a> Lowerer<'a> {
                     .with_subcode("NOT_CALLABLE"));
                 }
                 if head_name(&t.ty) == "FnPtr" {
-                    return Err(fnptr_unexecuted(
-                        callee.span,
-                        &format!("`{}`", expr_text(callee)),
-                    ));
+                    if let Operand::Value(v) = t.op {
+                        if let Some(closure) = self.fnptr_values.get(&v).cloned() {
+                            return self.lower_fnptr_call(&closure, callee, args, span);
+                        }
+                    }
+                    if let Operand::Lit(LitVal::Sym(sym)) = &t.op {
+                        if let Some(closure) = self.named_function_value(sym) {
+                            return self.lower_fnptr_call(&closure, callee, args, span);
+                        }
+                    }
+                    // The value is `FnPtr`-typed and the lowering does not know
+                    // which function it names: dispatch on the word (D-93).
+                    let _ = expr_text(callee);
+                    return self.lower_call_value(&t, args, span);
                 }
                 let base = self.materialise(&t);
                 (
@@ -16590,9 +19349,10 @@ impl<'a> Lowerer<'a> {
                     ErrorCode::Concurrency,
                     span,
                     format!(
-                        "`{}` is a `stream fn`: its body runs only to the first `yield` and no \
-                         driver in this build resumes it (D-104), so the call would return a \
-                         placeholder instead of the value the body computes",
+                        "`{}` is a `stream fn`: a direct call would run only to the first \
+                         `yield` and return a placeholder instead of the value the body \
+                         computes. Drive it from a nursery with \
+                         `pump_stream(tx, ...(args))` instead (D-104 stream driver)",
                         signature.symbol
                     ),
                 )
@@ -16843,6 +19603,130 @@ impl<'a> Lowerer<'a> {
         Ok(typed)
     }
 
+    /// The bind block entry for `name`, cloned out of the table so the
+    /// borrow does not fight the `&mut self` lowering below.
+    fn bind_fn(&self, name: &str) -> Option<(String, Option<String>, crate::bind::BindFn)> {
+        for block in self.binds.blocks.values() {
+            if let Some(fun) = block.funs.iter().find(|f| f.name == name) {
+                return Some((block.lib.clone(), block.cap.clone(), fun.clone()));
+            }
+        }
+        None
+    }
+
+    /// A call to a certified bind (§7.2, D-105). Caller arguments are the
+    /// non-`out`, non-attr-only parameters in declaration order — counting
+    /// `#[out]` parameters here was the E2001 half of the defect (an
+    /// `#[out]` slot is callee-created and returned, never passed). The
+    /// result is typed by the canonical slot list `BindFn::slot_types`
+    /// derives, which is also what the boundary certificate validates.
+    fn lower_bind_call(
+        &mut self,
+        lib: String,
+        cap: Option<String>,
+        fun: crate::bind::BindFn,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let caller = fun.caller_params();
+        if args.len() != caller.len() {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!(
+                    "`{}` expects {} argument(s), got {}",
+                    fun.name,
+                    caller.len(),
+                    args.len()
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        if let Some(d) = self.bind_shape_refusal(&fun, span) {
+            return Err(d);
+        }
+        let mut ops = Vec::new();
+        let mut label = Label::Public;
+        for (a, p) in args.iter().zip(caller.iter()) {
+            check_literal_against(&p.ty, a)?;
+            let t = self.lower_call_argument(a, Some(&p.ty))?;
+            self.check_typed(&p.ty, &t, a)?;
+            label = label.join(t.label);
+            ops.push(self.materialise(&t));
+        }
+        let slot_tys = fun.slot_types();
+        let sig_params: Vec<Type> = fun.c_params().iter().map(|p| p.ty.clone()).collect();
+        let v = self.emit(
+            Op::FfiCall {
+                symbol: fun.symbol.clone(),
+                lib,
+                cap,
+                replayable: fun.replayable,
+                nargs: ops.len() as u32,
+                outs: fun.out_indices(),
+                passes: fun.pass_indices(),
+            },
+            ops,
+            vec![],
+        );
+        self.annotate_call(v, sig_params, slot_tys.clone(), BTreeMap::new());
+        let ty = signature_result_type(&CoreSignature {
+            params: Vec::new(),
+            rets: slot_tys,
+            generic_args: BTreeMap::new(),
+        })
+        .unwrap_or_else(|| Type::unit(Span::dummy()));
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty,
+            label,
+        })
+    }
+
+    /// Refuse bind shapes dispatch cannot marshal yet (§7.2 rule 2,
+    /// D-105): refusing at the call is the difference between a
+    /// diagnostic and a wrong cross-boundary call. Supported today —
+    /// scalars and foreign handles by value, pointer-shaped borrows
+    /// (`&CStr` & friends), scalar borrows through a cell, aggregates
+    /// behind `#[out]` pointers, and pass-through `own` slots.
+    /// Everything the role derivation expands beyond that (array
+    /// `(ptr, len)` pairs, nullable `Option` slots, by-value aggregates,
+    /// pointer returns, plain `&mut` parameters whose write-back has no
+    /// slot) is refused loudly until its dispatch case lands.
+    fn bind_shape_refusal(&self, fun: &crate::bind::BindFn, span: Span) -> Option<Diagnostic> {
+        let refuse = |what: String| {
+            Diagnostic::new(
+                ErrorCode::FfiBoundary,
+                span,
+                format!("bind `{}` cannot be dispatched: {what}", fun.name),
+            )
+            .with_subcode("BIND_UNSUPPORTED")
+        };
+        // Slot 0 crosses by value; pointer-shaped returns have no
+        // dispatch decode yet.
+        let slot0 = fun.slot_types().into_iter().next()?;
+        if let Some(what) = bind_value_refusal(&slot0, self.table, false) {
+            return Some(refuse(what));
+        }
+        // `#[out]` slots materialise their pointee; pointer-shaped
+        // pointees (`&mut &CStr`) have no dispatch decode either.
+        for p in fun.params.iter().filter(|p| p.out && !p.attr_only) {
+            let pointee = crate::bind::out_pointee(&p.ty);
+            if let Some(what) = bind_pointee_refusal(&pointee, self.table, true) {
+                return Some(refuse(format!("out parameter `{}`: {what}", p.name)));
+            }
+        }
+        for p in fun.c_params() {
+            if p.out {
+                continue;
+            }
+            if let Some(what) = bind_param_refusal(p, self.table) {
+                return Some(refuse(format!("parameter `{}`: {what}", p.name)));
+            }
+        }
+        None
+    }
+
     /// Check that the actual type arguments of a call satisfy the callee's
     /// declared trait bounds (§4.1, §12.1).
     ///
@@ -16885,6 +19769,27 @@ impl<'a> Lowerer<'a> {
                     .table
                     .trait_impls
                     .contains(&(trait_name.clone(), head.clone()))
+                {
+                    continue;
+                }
+                // A *standard* trait whose declaration reached the program
+                // by linking (a call on a compiler type named it) is
+                // discharged for compiler-owned types by construction:
+                // their impls are library bodies landed beside the
+                // declaration or synthesized operations (`i64: Default`
+                // has no item), so `trait_impls` can never show them.
+                // Nominal types still need a landed impl.
+                let standard = self
+                    .table
+                    .trait_methods
+                    .get(&trait_name)
+                    .is_some_and(|methods| {
+                        methods.keys().next().is_some_and(|method| {
+                            self.table.standard_trait(&trait_name, method).is_some()
+                        })
+                    });
+                if standard
+                    && (scalar_primitive(&actual).is_some() || self.compiler_owned_head(&head))
                 {
                     continue;
                 }
@@ -17113,6 +20018,7 @@ impl<'a> Lowerer<'a> {
             let value = self.lower_expr_expected(&initializer.value, Some(&formal))?;
             self.check_typed(&formal, &value, &initializer.value)?;
             infer_types(field_ty, &value.ty, &info.generics, &mut subs);
+            let value = self.field_value(value);
             label = label.join(value.label);
             payload.push(self.materialise(&value));
             initializers.push(initializer.value.clone());
@@ -17250,6 +20156,122 @@ impl<'a> Lowerer<'a> {
             )
     }
 
+    /// Solve one return-only `some` parameter from a value actually
+    /// returned (D-118 step 3, `docs/design/TYPES.md` §A): the hidden
+    /// result type is the one concrete type every return path
+    /// produces, and it must implement the bound. Conflicting
+    /// solutions are a type error — one hidden type per function; a
+    /// result that really varies is a generic parameter, not a `some`.
+    /// The closed set behind an existential type: `(enum head,
+    /// members)` when `ty` is `any T` (surface) or its desugared
+    /// `__AnyT` path (D-118 step 4).
+    fn any_members_of(&self, ty: &Type) -> Option<(String, Vec<String>)> {
+        let enum_name = self.table.any_enum_name_of(ty)?;
+        let trait_name = enum_name.strip_prefix("__Any")?;
+        let members = self.table.any_sets.get(trait_name)?.clone();
+        Some((enum_name, members))
+    }
+
+    /// Pack a concrete member value into the synthetic existential
+    /// enum where `expected` is one (D-118 step 4): tag the value
+    /// with its concrete type's name. Only whole own values pack —
+    /// a borrowed `any` has no slot to construct into yet, so those
+    /// flows pass through and `check_typed` judges them.
+    fn pack_any_value(&mut self, t: Typed, expected: &Type, span: Span) -> Typed {
+        if matches!(expected.kind, TypeKind::Borrow { .. })
+            || matches!(t.ty.kind, TypeKind::Borrow { .. })
+        {
+            return t;
+        }
+        let Some((enum_name, members)) = self.any_members_of(expected) else {
+            return t;
+        };
+        let actual_head = head_name(t.ty.strip_mode());
+        if actual_head == enum_name || !members.contains(&actual_head) {
+            return t;
+        }
+        let value = self.materialise(&t);
+        let result_ty = path_type(&enum_name, span);
+        let label = t.label;
+        self.construct_variant_typed(
+            &enum_name,
+            &actual_head,
+            result_ty,
+            vec![value],
+            label,
+            span,
+        )
+    }
+
+    fn solve_some_return(&mut self, declared: Type, actual: &Type, span: Span) {
+        let core = declared.strip_mode();
+        let TypeKind::Path { path, args } = &core.kind else {
+            return;
+        };
+        if !args.is_empty() || path.segments.len() != 1 {
+            return;
+        }
+        let name = path.segments[0].name.clone();
+        if !self.some_return_names.contains(&name) {
+            return;
+        }
+        let actual_core = actual.strip_mode().clone();
+        let head = head_name(&actual_core);
+        if head.is_empty() || head == "?" || self.generic_names.contains(&head) {
+            return;
+        }
+        let bounds = self.generic_bounds.get(&name).cloned().unwrap_or_default();
+        for trait_name in &bounds {
+            if !self.table.trait_methods.contains_key(trait_name) {
+                continue;
+            }
+            if self
+                .table
+                .trait_impls
+                .contains(&(trait_name.clone(), head.clone()))
+            {
+                continue;
+            }
+            self.diags.push(
+                Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!(
+                        "`{head}` does not implement `{trait_name}`, which the `some` result of `{}` requires",
+                        self.fn_name
+                    ),
+                )
+                .with_subcode("TRAIT_IMPL_MISSING"),
+            );
+            // Record the solution anyway: the bound diagnostic above
+            // is the refusal; a second "could not be solved" cascade
+            // would only bury it.
+            self.some_solved.entry(name).or_insert(actual_core);
+            return;
+        }
+        match self.some_solved.get(&name) {
+            None => {
+                self.some_solved.insert(name, actual_core);
+            }
+            Some(prev) if crate::types::type_key(prev) != crate::types::type_key(&actual_core) => {
+                let prev = crate::types::type_key(prev);
+                let actual_key = crate::types::type_key(&actual_core);
+                self.diags.push(
+                    Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!(
+                            "the `some` result of `{}` is solved to both `{prev}` and `{actual_key}` (D-118): one hidden type per function — if the result really varies, it is a generic parameter, not a `some`",
+                            self.fn_name
+                        ),
+                    )
+                    .with_subcode("TYPE_MISMATCH"),
+                );
+            }
+            _ => {}
+        }
+    }
+
     fn check_typed(&self, declared: &Type, t: &Typed, e: &Expr) -> Result<(), Diagnostic> {
         // A borrow of a `Copy` scalar reads as the scalar at a use site: with no
         // `*` in the grammar this is how an `Option[&T]` payload reaches a value
@@ -17264,6 +20286,32 @@ impl<'a> Lowerer<'a> {
             TypeKind::Borrow { .. } => &t.ty,
             _ => read.as_ref().unwrap_or(&t.ty),
         };
+        // A declared closed existential admits exactly its enum and
+        // its members; anything else is refused here rather than
+        // passing through the permissive unknown-type matching below
+        // (an `Any` head reads as `?` and would match anything).
+        if let Some((enum_name, members)) = self.any_members_of(declared) {
+            let actual_head = head_name(t.ty.strip_mode());
+            if actual_head == enum_name
+                || members.contains(&actual_head)
+                || self.table.any_enum_name_of(&t.ty).as_deref() == Some(enum_name.as_str())
+                || self.unknown_type(&t.ty)
+            {
+                return Ok(());
+            }
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                e.span,
+                format!(
+                    "expression has type `{}`, but `{}` is declared: only a member \
+                     of the closed `any` set — a type implementing the trait in \
+                     this program — can be packed into it (D-118)",
+                    type_key(&t.ty),
+                    type_key(declared)
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
         if self.types_match(declared, actual) {
             return Ok(());
         }
@@ -17304,6 +20352,15 @@ impl<'a> Lowerer<'a> {
     }
 
     fn types_match(&self, a: &Type, b: &Type) -> bool {
+        // Two spellings of one closed existential — the surface
+        // `any T` and the desugared `__AnyT` — are the same type;
+        // different existentials are not (D-118 step 4).
+        if let (Some(x), Some(y)) = (
+            self.table.any_enum_name_of(a),
+            self.table.any_enum_name_of(b),
+        ) {
+            return x == y;
+        }
         if self.unknown_type(a)
             || self.unknown_type(b)
             || matches!(a.kind, TypeKind::Never)
@@ -17452,7 +20509,47 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Whether `head` names a type the compiler owns (a builtin container
+    /// or a foreign/opaque handle): its trait impls are library bodies or
+    /// synthesized operations, never program items.
+    fn compiler_owned_head(&self, head: &str) -> bool {
+        matches!(
+            head,
+            "String"
+                | "Vec"
+                | "VecDeque"
+                | "Box"
+                | "StringBuf"
+                | "ByteBuf"
+                | "DynVec"
+                | "Arr"
+                | "Bytes"
+                | "Option"
+                | "Result"
+        ) || self.table.foreign.contains_key(head)
+            || self.table.opaque.contains_key(head)
+    }
+
     fn method_signature(&self, recv: &Type, name: &str) -> Option<FnSignature> {
+        // A `some`-typed receiver (D-118): the hidden parameter's only
+        // door is its bound, in any function. Asking the concrete
+        // method table first would fabricate a symbol like
+        // `__some0::read` that no impl owns.
+        if let Some(bounds) = self.table.some_bounds.get(&head_name(recv)) {
+            for bound in bounds {
+                let Some(tr) = bound.path.segments.last().map(|i| i.name.clone()) else {
+                    continue;
+                };
+                if let Some(sig) = self
+                    .table
+                    .trait_method(&tr, name)
+                    .or_else(|| self.table.standard_trait(&tr, name))
+                {
+                    return Some(sig.clone());
+                }
+            }
+            return None;
+        }
         if let Some(sig) = self.table.method(&self.module, recv, name) {
             return Some(sig.clone());
         }
@@ -17462,19 +20559,71 @@ impl<'a> Lowerer<'a> {
                 "clone" => Some("Clone"),
                 "eq" => Some("Eq"),
                 "cmp" => Some("Ord"),
+                "hash" => Some("Hash"),
                 _ => None,
             };
             if let Some(sig) = tr.and_then(|tr| self.table.standard_trait(tr, name)) {
+                // The call resolves through the trait declaration; record
+                // its key so the linking round lands the impl body
+                // (`impl Hash for u64` in `core::hash`) beside it.
+                self.table.record_trait_key(&sig.symbol);
                 return Some(sig.clone());
             }
         }
         if let Some(bounds) = self.generic_bounds.get(&head) {
             for tr in bounds {
-                if let Some(sig) = self
-                    .table
-                    .trait_method(tr, name)
-                    .or_else(|| self.table.standard_trait(tr, name))
+                if let Some(sig) = self.table.trait_method(tr, name) {
+                    return Some(sig.clone());
+                }
+                if let Some(sig) = self.table.standard_trait(tr, name) {
+                    // Instantiating this call at a concrete compiler type
+                    // (`digest(41u64)`) dispatches to a library impl body
+                    // (`impl Hash for u64`): record the trait key so the
+                    // impl is linked (monomorphisation demands the
+                    // template at closing). Landing the declaration
+                    // activates bound checking for the trait, which
+                    // `check_generic_bounds` discharges for compiler-owned
+                    // types whose impls are synthesized without items.
+                    self.table.record_trait_key(&sig.symbol);
+                    return Some(sig.clone());
+                }
+            }
+        }
+        // A trait method on a compiler-owned type (`"abc".hash(..)` on a
+        // `String`, `v.hash(..)` on a `Vec`): no program impl can be in the
+        // table before linking, so the trait the program imported is the
+        // resolution path — the signature is the trait's, and recording
+        // its key lands the impl beside the declaration (`record_trait_key`).
+        // Restricted to receiver shapes the compiler owns; a nominal type's
+        // missing method stays unknown-name, not a fabricated trait call.
+        let compiler_owned = scalar_primitive(recv).is_some() || self.compiler_owned_head(&head);
+        if compiler_owned {
+            let root = Vec::new();
+            let mut owners: Vec<String> = Vec::new();
+            for u in self
+                .table
+                .uses
+                .get(&self.module)
+                .into_iter()
+                .flatten()
+                .chain(self.table.uses.get(&root).into_iter().flatten())
+            {
+                if !u.group.is_empty() {
+                    // `use core::hash::{Hash, Hasher}`: the trait names are
+                    // the group; the path is their module.
+                    owners.extend(u.group.iter().map(|i| i.name.clone()));
+                } else if let Some(owner) = u
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.segments.last())
+                    .map(|i| i.name.clone())
                 {
+                    owners.push(owner);
+                }
+            }
+            for owner in &owners {
+                if let Some(sig) = self.table.standard_trait(owner, name) {
+                    self.table.record_trait_key(&sig.symbol);
                     return Some(sig.clone());
                 }
             }
@@ -17590,6 +20739,127 @@ impl<'a> Lowerer<'a> {
             return Some(substitute(&field, &subs));
         }
         self.named_enum_field(ty, name).map(|(_, _, t)| t)
+    }
+
+    /// Rebuild a field-chain receiver after a `&mut self` method call.
+    ///
+    /// The callee's exit writeback (D-79) lands in the receiver operand's
+    /// slot, and for a field receiver that operand is the projected copy the
+    /// borrow was taken on — the parent aggregate the source named keeps the
+    /// old field, so `self.inner.m()` mutated a copy and lost the update on
+    /// the VM while native (which can address the field) kept it. Rebuild
+    /// the chain around the updated receiver value and rebind the root,
+    /// exactly as a place assignment ends, so the call mutates the value
+    /// the source denotes on every executor. The explicit spelling
+    /// `&mut x.field` stays refused (D-79): a borrow that escapes the call
+    /// cannot be rebuilt afterwards, but a receiver borrow ends with the
+    /// call, so here it can. A receiver that is not a field chain rooted at
+    /// a binding, or whose field types cannot be named (a generic
+    /// receiver), keeps the old behaviour — the writeback already reached
+    /// its operand.
+    fn apply_field_receiver_writeback(
+        &mut self,
+        recv: &Expr,
+        receiver: ValueId,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let mut fields: Vec<String> = Vec::new();
+        let mut cur = recv;
+        let root = loop {
+            match &cur.kind {
+                ExprKind::Field { recv: base, name } => {
+                    fields.push(name.name.clone());
+                    cur = base;
+                }
+                ExprKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
+                    break path.segments[0].name.clone();
+                }
+                _ => return Ok(()),
+            }
+        };
+        if fields.is_empty() || self.lookup(&root).is_none() {
+            return Ok(());
+        }
+        fields.reverse();
+        let root_typed = self.use_binding(&root, span, false)?;
+        let Operand::Value(mut parent) = root_typed.op else {
+            return Ok(());
+        };
+        let mut parent_ty = root_typed.ty.clone();
+        // (parent value, parent type, replaced field index) per level.
+        let mut levels: Vec<(ValueId, Type, usize)> = Vec::new();
+        for field in &fields {
+            let head = head_name(&parent_ty);
+            let Some(info) = self.table.struct_for(&parent_ty, &self.module) else {
+                return Ok(());
+            };
+            let fields_decl: Vec<(String, Type)> = info.fields.clone();
+            let arities: Vec<String> = info.generic_arities.clone();
+            let Some(index) = fields_decl.iter().position(|(n, _)| n == field) else {
+                return Ok(());
+            };
+            let subs: BTreeMap<String, TypeArg> = arities
+                .iter()
+                .zip(type_args(&parent_ty))
+                .map(|(n, a)| (n.clone(), a.clone()))
+                .collect();
+            let field_ty = substitute(&fields_decl[index].1, &subs);
+            levels.push((parent, parent_ty.clone(), index));
+            let v = self.emit_typed(
+                Op::Field {
+                    index: index as u32,
+                    ty: head,
+                },
+                vec![parent],
+                vec![LitVal::Sym(field.clone())],
+                field_ty.clone(),
+            );
+            parent = v;
+            parent_ty = field_ty;
+        }
+        let mut updated = receiver;
+        for (parent_value, parent_type, index) in levels.into_iter().rev() {
+            let head = head_name(&parent_type);
+            let Some(info) = self.table.struct_for(&parent_type, &self.module) else {
+                return Ok(());
+            };
+            let fields_decl: Vec<(String, Type)> = info.fields.clone();
+            let arities: Vec<String> = info.generic_arities.clone();
+            let subs: BTreeMap<String, TypeArg> = arities
+                .iter()
+                .zip(type_args(&parent_type))
+                .map(|(n, a)| (n.clone(), a.clone()))
+                .collect();
+            let mut ops = Vec::with_capacity(fields_decl.len());
+            for (j, (fname, fty)) in fields_decl.iter().enumerate() {
+                if j == index {
+                    ops.push(updated);
+                } else {
+                    let v = self.emit_typed(
+                        Op::Field {
+                            index: j as u32,
+                            ty: head.clone(),
+                        },
+                        vec![parent_value],
+                        vec![LitVal::Sym(fname.clone())],
+                        substitute(fty, &subs),
+                    );
+                    ops.push(v);
+                }
+            }
+            updated = self.emit_typed(Op::Tuple(ops.len() as u32), ops, vec![], parent_type);
+        }
+        self.next_binding_generation += 1;
+        let generation = self.next_binding_generation;
+        for scope in self.env.iter_mut().rev() {
+            if let Some(entry) = scope.get_mut(&root) {
+                entry.op = Operand::Value(updated);
+                entry.generation = generation;
+                break;
+            }
+        }
+        self.invalidate_value_facts(&root);
+        Ok(())
     }
 
     fn lower_field(
@@ -17799,6 +21069,219 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// Dispatch a method call through a closed existential (D-118
+    /// step 4): branch on the tag, project the payload, call the
+    /// concrete method on it, and join the results. Every member of
+    /// the closed set must provide the method. `&mut self` methods
+    /// cannot write back through the existential yet and refuse.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_any_method(
+        &mut self,
+        recv: &Expr,
+        r: &Typed,
+        base: ValueId,
+        enum_name: &str,
+        members: &[String],
+        name: &str,
+        type_args: &[TypeArg],
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        if members.is_empty() {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!(
+                    "`any` over `{enum_name}` has an empty implementation set; \
+                     method `{name}` cannot be dispatched (D-118)"
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let mut sigs: Vec<FnSignature> = Vec::with_capacity(members.len());
+        for m in members {
+            let mty = path_type(m, span);
+            let Some(sig) = self.method_signature(&mty, name) else {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!(
+                        "`{m}` has no method `{name}` to dispatch through `any` \
+                         (D-118): every member of the closed set must provide it"
+                    ),
+                )
+                .with_subcode("TYPE_MISMATCH"));
+            };
+            let mut_self = matches!(
+                sig.params.first().map(|p| &p.kind),
+                Some(ParamKind::SelfRef { mutable: true })
+            ) || matches!(
+                sig.params.first().map(|p| &p.kind),
+                Some(ParamKind::Named { name, ty, .. })
+                    if name.name == "self"
+                        && matches!(ty.kind, TypeKind::Borrow { mutable: true, .. })
+            );
+            if mut_self {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!(
+                        "`&mut self` method `{name}` cannot be called through an \
+                         `any` value yet (D-118): the concrete value cannot be \
+                         written back into the existential; call it on the \
+                         narrowed concrete value instead"
+                    ),
+                )
+                .with_subcode("TYPE_MISMATCH"));
+            }
+            sigs.push(sig);
+        }
+        // Branch-local state, as in `lower_match`: arguments are
+        // lowered once per branch, and only the taken branch runs.
+        let saved_env = self.env.clone();
+        let saved_hyps = self.hyps.clone();
+        let saved_ranges = self.ranges.clone();
+        let saved_contract_defs = self.contract_defs.clone();
+        let saved_quantified_requires = self.quantified_requires.clone();
+        let saved_entry_ghost = self.entry_ghost.clone();
+        let join = self.new_region("any.join");
+        let mut chain = self.regions[self.cur].id;
+        let mut arm_envs: Vec<(bool, Vec<BTreeMap<String, Bind>>)> = Vec::new();
+        let mut contexts: Vec<ContractJoinContext> = Vec::new();
+        let mut ret_ty: Option<Type> = None;
+        let mut ret_label = r.label;
+        let mut any_open = false;
+        for (member, sig) in members.iter().zip(&sigs) {
+            let arm_reg = self.new_region("any.arm");
+            let next_reg = self.new_region("any.next");
+            self.cur = self.index_of(chain);
+            self.tag_branch(base, member, span, arm_reg, next_reg);
+            chain = next_reg;
+            self.cur = self.index_of(arm_reg);
+            self.env = saved_env.clone();
+            self.hyps.assign(saved_hyps.clone());
+            self.ranges = saved_ranges.clone();
+            self.contract_defs = saved_contract_defs.clone();
+            self.quantified_requires = saved_quantified_requires.clone();
+            let payload = self.emit(
+                Op::Project {
+                    index: 0,
+                    variants: 2,
+                },
+                vec![base],
+                vec![LitVal::Sym(member.clone())],
+            );
+            let member_ty = path_type(member, span);
+            self.set_result_ty(payload, member_ty.clone());
+            let recv_typed = Typed {
+                op: Operand::Value(payload),
+                ty: member_ty,
+                label: r.label,
+            };
+            let call = self.lower_method_inner(
+                recv,
+                name,
+                type_args,
+                args,
+                span,
+                Some(recv_typed),
+                Some(sig.clone()),
+            )?;
+            ret_label = ret_label.join(call.label);
+            let open = matches!(self.regions[self.cur].term, Terminator::Unreachable)
+                && !matches!(call.ty.kind, TypeKind::Never);
+            arm_envs.push((open, self.env.clone()));
+            contexts.push((
+                self.hyps.clone(),
+                self.ranges.clone(),
+                self.contract_defs.clone(),
+                self.quantified_requires.clone(),
+            ));
+            if open {
+                any_open = true;
+                match &ret_ty {
+                    None => ret_ty = Some(call.ty.clone()),
+                    Some(prev) => {
+                        if !self.types_match(prev, &call.ty) {
+                            return Err(Diagnostic::new(
+                                ErrorCode::Type,
+                                span,
+                                format!(
+                                    "dispatch of `{name}` through `any` returns both \
+                                     `{}` and `{}` (D-118)",
+                                    type_key(prev),
+                                    type_key(&call.ty)
+                                ),
+                            )
+                            .with_subcode("TYPE_MISMATCH"));
+                        }
+                        ret_ty = Some(merge_type(prev, &call.ty, span));
+                    }
+                }
+                let v = self.materialise(&call);
+                let end = self.regions[self.cur].id;
+                self.set_term(
+                    end,
+                    Terminator::Jmp {
+                        target: join,
+                        args: vec![v],
+                    },
+                );
+            }
+        }
+        self.preserve_entry_facts_for_join(
+            &saved_hyps,
+            &saved_ranges,
+            &saved_quantified_requires,
+            &saved_entry_ghost,
+            &mut contexts,
+        );
+        if let Some(first) = contexts.first() {
+            self.hyps = first
+                .0
+                .iter()
+                .filter(|h| contexts[1..].iter().all(|ctx| ctx.0.contains(h)))
+                .cloned()
+                .collect();
+            self.ranges = first
+                .1
+                .iter()
+                .filter(|(key, range)| {
+                    contexts[1..]
+                        .iter()
+                        .all(|ctx| ctx.1.get(*key) == Some(range))
+                })
+                .map(|(key, range)| (key.clone(), range.clone()))
+                .collect();
+            let defs: Vec<_> = contexts.iter().map(|ctx| ctx.2.clone()).collect();
+            self.contract_defs = intersect_contract_defs(&defs);
+            let quantified: Vec<_> = contexts.iter().map(|ctx| ctx.3.clone()).collect();
+            self.quantified_requires = intersect_exprs(&quantified);
+        } else {
+            self.hyps.assign(saved_hyps);
+            self.ranges = saved_ranges;
+            self.contract_defs = saved_contract_defs;
+            self.quantified_requires = saved_quantified_requires;
+        }
+        self.env = merge_branch_envs(&saved_env, &arm_envs);
+        self.cur = self.index_of(join);
+        if !any_open {
+            return Ok(Typed {
+                op: Operand::Lit(LitVal::Unit),
+                ty: Type::new(TypeKind::Never, span),
+                label: ret_label,
+            });
+        }
+        let ty = ret_ty.unwrap_or_else(|| Type::unit(span));
+        let pv = self.fresh_value();
+        self.regions[self.cur].params.push((pv, ty.clone()));
+        Ok(Typed {
+            op: Operand::Value(pv),
+            ty,
+            label: ret_label,
+        })
+    }
+
     fn lower_method(
         &mut self,
         recv: &Expr,
@@ -17840,7 +21323,91 @@ impl<'a> Lowerer<'a> {
                 )
                 .with_subcode("TYPE_MISMATCH"));
             }
+            // `f.call(x)` on a closure literal this lowering compiled (D-93).
+            // A `FnPtr` has no method table, so every other receiver keeps the
+            // refusal below rather than becoming `Builtin("FnPtr::call")`.
+            "call" if args.len() == 1 && prelowered.is_none() && resolved.is_none() => {
+                let receiver = self.lower_expr(recv)?;
+                if head_name(&receiver.ty) == "FnPtr" {
+                    let known = match &receiver.op {
+                        Operand::Value(v) => self.fnptr_values.get(v).cloned(),
+                        Operand::Lit(LitVal::Sym(sym)) => self.named_function_value(sym),
+                        _ => None,
+                    };
+                    if let Some(closure) = known {
+                        let call_args = [args[0].clone()];
+                        return self.lower_fnptr_call(&closure, recv, &call_args, span);
+                    }
+                    // A `FnPtr` the lowering does not know: `f.call(x)` is the
+                    // same call as `f(x)`, dispatched on the word (D-93).
+                    let call_args = [args[0].clone()];
+                    return self.lower_call_value(&receiver, &call_args, span);
+                }
+                return Err(fnptr_unexecuted(
+                    span,
+                    &format!("`{name}` on a closure value"),
+                ));
+            }
             _ => {}
+        }
+        // Channel endpoints (SPEC §4.6.4, D-104 phase 2): `Sender[T]` /
+        // `Receiver[T]` are builtin handle types with no declared methods,
+        // so their operations lower here, by head name. A user type that
+        // happens to reuse the name keeps its own methods (the table
+        // guards), and UFCS (a prelowered receiver) is not intercepted.
+        if prelowered.is_none() && resolved.is_none() {
+            if let Some(rty) = self.receiver_type(recv) {
+                let head = head_name(&rty);
+                if (head == "Sender" || head == "Receiver")
+                    && matches!(
+                        name,
+                        "send"
+                            | "recv"
+                            | "try_send"
+                            | "try_recv"
+                            | "clone"
+                            | "close"
+                            | "free"
+                            | "release"
+                    )
+                    && self.table.enum_for_name(&head, &self.module).is_none()
+                    && self.table.struct_for(&rty, &self.module).is_none()
+                {
+                    return self.lower_chan_op(recv, name, args, span, &rty);
+                }
+                if head == "Scope"
+                    && matches!(name, "spawn" | "join")
+                    && self.table.enum_for_name(&head, &self.module).is_none()
+                    && self.table.struct_for(&rty, &self.module).is_none()
+                {
+                    return self.lower_nursery_op(recv, name, args, span);
+                }
+                if (head == "Conn" || head == "Listener")
+                    && matches!(
+                        name,
+                        "accept"
+                            | "try_accept"
+                            | "recv"
+                            | "try_recv"
+                            | "send"
+                            | "try_send"
+                            | "slot_len"
+                            | "slot_at"
+                            | "evict"
+                            | "release"
+                            | "acc_len"
+                            | "acc_free"
+                            | "acc_at"
+                            | "acc_drop"
+                            | "send_acc_len"
+                            | "close"
+                    )
+                    && self.table.enum_for_name(&head, &self.module).is_none()
+                    && self.table.struct_for(&rty, &self.module).is_none()
+                {
+                    return self.lower_net_op(recv, name, args, span, &rty);
+                }
+            }
         }
         let preliminary = resolved.or_else(|| {
             self.receiver_type(recv)
@@ -17923,6 +21490,15 @@ impl<'a> Lowerer<'a> {
                 return Err(diagnostic);
             }
         }
+        // Closed existential dispatch (D-118 step 4): a method on an
+        // `any T` value branches on the tag and calls the concrete
+        // method on the projected payload.
+        if let Some((enum_name, members)) = self.any_members_of(&r.ty) {
+            let base = self.materialise(&r);
+            return self.lower_any_method(
+                recv, &r, base, &enum_name, &members, name, type_args, args, span,
+            );
+        }
         let sig = preliminary.or_else(|| self.method_signature(&r.ty, name));
         let primitive_receiver = scalar_primitive(r.ty.strip_mode()).is_some();
         let copy_receiver = self.table.holds(&r.ty, "Copy") && !self.table.is_linear(&r.ty);
@@ -17967,6 +21543,9 @@ impl<'a> Lowerer<'a> {
                     | "with"
                     | "sqrt"
                     | "abs"
+                    | "floor"
+                    | "ceil"
+                    | "trunc"
                     | "close"
                     | "drop"
                     | "expose_raw"
@@ -17983,6 +21562,7 @@ impl<'a> Lowerer<'a> {
                     | "is_some"
                     | "is_none"
                     | "as_str"
+                    | "as_bytes"
                     | "cmp"
             );
         if sig.is_none()
@@ -18009,13 +21589,29 @@ impl<'a> Lowerer<'a> {
         let mut actual = Vec::new();
         let mut lowered_args = Vec::new();
         let offset = usize::from(sig.as_ref().is_some_and(|s| s.has_self()));
+        // `with`/`set` have no declared signature (they are the §4.2 consuming
+        // array update), so their arguments used to be lowered with no expected
+        // type: an unsuffixed literal became `i64` and the update wrote eight
+        // bytes at an `i64` stride into a `u32` element array — outside the
+        // slot it named, which is how `a.with(1, 99)` lost its write (D-132).
+        // The element type is the formal type of the value; the index is a
+        // `usize`, as for indexing.
+        let update_formals: Vec<Type> = match (name, head.as_str()) {
+            ("with" | "set", "Arr") => vec![
+                path_type("usize", span),
+                elem_of(&r.ty).unwrap_or_else(|| path_type("?", span)),
+            ],
+            _ => Vec::new(),
+        };
         for (i, a) in args.iter().enumerate() {
-            let formal = sig.as_ref().and_then(|s| {
-                self.instantiate(s, type_args, &actual, Some(&r.ty))
-                    .1
-                    .get(offset + i)
-                    .cloned()
-                    .flatten()
+            let formal = update_formals.get(i).cloned().or_else(|| {
+                sig.as_ref().and_then(|s| {
+                    self.instantiate(s, type_args, &actual, Some(&r.ty))
+                        .1
+                        .get(offset + i)
+                        .cloned()
+                        .flatten()
+                })
             });
             if let Some(t) = &formal {
                 check_literal_against(t, a)?;
@@ -18119,12 +21715,28 @@ impl<'a> Lowerer<'a> {
                 // is emitted on the *parameter* instead (`T::peek`), so
                 // monomorphisation rewrites it to the instance's `P::peek` by the
                 // same substitution that already closes `T::default` (D-80).
-                let parameter_receiver = self.generic_bounds.contains_key(&head)
+                // A `some` receiver (D-118) is a parameter receiver
+                // too: its name is program-unique and its bound known
+                // from the table, so the call is emitted on the hidden
+                // name and monomorphisation rewrites the head.
+                let parameter_receiver = (self.generic_bounds.contains_key(&head)
+                    || self.table.some_bounds.contains_key(&head))
                     && sig.owner.as_ref().is_some_and(|owner| {
                         self.table.trait_methods.contains_key(owner)
                             || self.table.standard_trait(owner, name).is_some()
                     });
-                let target = if parameter_receiver || sig.symbol.starts_with("core::") {
+                // A stdlib trait *declaration* signature (`core::hash::Hash::hash`)
+                // is not a runtime symbol, so the call is emitted on the
+                // receiver head; an *impl* signature from the same module
+                // (`core::hash::u64::hash`) is a real function and keeps its
+                // symbol — conflating the two made `u64.hash(..)` emit the
+                // unresolvable `u64::hash` target (Phase C).
+                let trait_decl_sig = sig.symbol.starts_with("core::")
+                    && sig.owner.as_ref().is_some_and(|owner| {
+                        self.table.trait_methods.contains_key(owner)
+                            || self.table.standard_trait(owner, name).is_some()
+                    });
+                let target = if parameter_receiver || trait_decl_sig {
                     format!("{head}::{name}")
                 } else {
                     sig.symbol.clone()
@@ -18151,6 +21763,7 @@ impl<'a> Lowerer<'a> {
                     .collect();
                 let ret = self_substitute(&ret);
                 let generic_args = self.generic_substitutions(sig, type_args, &actual, Some(&r.ty));
+                let receiver_value = ops[0];
                 let v = self.emit(
                     Op::Call {
                         target: CallTarget::Builtin(target),
@@ -18160,6 +21773,31 @@ impl<'a> Lowerer<'a> {
                     vec![],
                 );
                 self.annotate_call(v, call_params, vec![ret.clone()], generic_args);
+                // A `&mut self` method on an aggregate with no address sends
+                // its update back through the exit terminator into the
+                // receiver operand's slot; for a field receiver that slot
+                // is the projected copy, so rebuild the chain into the
+                // root binding or the mutation is silently lost (D-79).
+                let self_writeback = borrows
+                    && sig.params.first().is_some_and(|p| match &p.kind {
+                        ParamKind::SelfRef { mutable: true } => {
+                            !self.value_has_address(&r.ty.strip_mode().clone())
+                        }
+                        ParamKind::Named { name, ty, .. } if name.name == "self" => {
+                            match &ty.kind {
+                                TypeKind::Borrow {
+                                    mutable: true,
+                                    inner,
+                                    ..
+                                } => !self.value_has_address(inner.as_ref()),
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    });
+                if self_writeback {
+                    self.apply_field_receiver_writeback(recv, receiver_value, span)?;
+                }
                 return Ok(Typed {
                     op: Operand::Value(v),
                     ty: ret,
@@ -18224,8 +21862,49 @@ impl<'a> Lowerer<'a> {
                     })
                 }
             }
+            "as_bytes" => {
+                // `&str::as_bytes(&self) -> &[u8]` (§12.2): the text view
+                // re-tagged as bytes. The value already carries (ptr, len);
+                // `SliceAt` re-emits it from its own pointer with the byte
+                // kind in the result type, so the VM value's text bit and
+                // the static type agree (D-01.4).
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`as_bytes` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let length = self.emit(Op::Len, vec![base], vec![]);
+                let zero = self.const_operand(0, path_type("u64", span));
+                let data = self.emit_typed(
+                    Op::SliceAt { ty: "u8".into() },
+                    vec![base, zero, length],
+                    Vec::new(),
+                    slice_view_ty(path_type("u8", span), span),
+                );
+                Ok(Typed {
+                    op: Operand::Value(data),
+                    ty: Type::new(
+                        TypeKind::Borrow {
+                            lifetime: None,
+                            mutable: false,
+                            inner: Box::new(Type::new(
+                                TypeKind::Slice(Box::new(path_type("u8", span))),
+                                span,
+                            )),
+                        },
+                        span,
+                    ),
+                    label,
+                })
+            }
             "with" => {
                 let elem_ty = elem_of(&r.ty).unwrap_or_else(|| path_type("?", span));
+                if let Some(slot) = ops.first_mut() {
+                    *slot = self.update_receiver(*slot, &r.ty);
+                }
                 let v = self.emit_typed(
                     Op::Write {
                         ty: type_key(&elem_ty),
@@ -18250,6 +21929,19 @@ impl<'a> Lowerer<'a> {
             }
             "abs" => {
                 let v = self.emit(Op::FAbs(float_of(&r.ty)), vec![base], vec![]);
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: r.ty,
+                    label,
+                })
+            }
+            "floor" | "ceil" | "trunc" => {
+                let op = match name {
+                    "floor" => Op::FFloor(float_of(&r.ty)),
+                    "ceil" => Op::FCeil(float_of(&r.ty)),
+                    _ => Op::FTrunc(float_of(&r.ty)),
+                };
+                let v = self.emit(op, vec![base], vec![]);
                 Ok(Typed {
                     op: Operand::Value(v),
                     ty: r.ty,
@@ -18354,6 +22046,9 @@ impl<'a> Lowerer<'a> {
                 // update as `with`; it is a typed Write, never a call to an
                 // undeclared `Arr::set` symbol (L3/L4).
                 let elem_ty = elem_of(&r.ty).unwrap_or_else(|| path_type("?", span));
+                if let Some(slot) = ops.first_mut() {
+                    *slot = self.update_receiver(*slot, &r.ty);
+                }
                 let v = self.emit_typed(
                     Op::Write {
                         ty: type_key(&elem_ty),
@@ -18474,6 +22169,195 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The collection operand of a text iterate form, canonicalised to a
+    /// `&str` view: an owned `String` place goes through `as_str` first, so
+    /// every executor's decode runtime reads one shape (a view). The byte
+    /// read `coll[i]` lowers to reaches the same view through the borrow it
+    /// is handed.
+    fn text_view_operand(
+        &mut self,
+        recv: &Expr,
+        span: Span,
+    ) -> Result<(ValueId, Label), Diagnostic> {
+        let t = self.lower_borrowed_receiver(recv)?;
+        let base = self.materialise(&t);
+        if head_name(t.ty.strip_mode()) == "String" {
+            let view = self.emit(
+                Op::Call {
+                    target: CallTarget::Builtin("__lat_str_as_str".to_string()),
+                    nargs: 1,
+                },
+                vec![base],
+                vec![],
+            );
+            self.annotate_call(
+                view,
+                vec![],
+                vec![borrowed_type(path_type("str", span), span)],
+                BTreeMap::new(),
+            );
+            Ok((view, t.label))
+        } else {
+            Ok((base, t.label))
+        }
+    }
+
+    /// The item binding of a text iterate form (§3.3): decode the char at the
+    /// byte cursor. The runtime packs `(code << 3) | width`; the item is the
+    /// code point, and the fold's back edge advances the cursor by the width.
+    /// No index obligation is stated: the cursor is a lowering-internal slot
+    /// the invariant and measure never mention (they are over the character
+    /// index, whose step stays the affine `i + 1`), its coupling to that
+    /// index is by construction — decode at `off`, advance by its width —
+    /// and the runtime clamps past the end instead of reading out of bounds.
+    /// That trades the proof obligation `coll[i]` carries for the
+    /// construction, inside a form the compiler itself desugared; the clamp
+    /// is the backstop a violated coupling would meet (DEVIATIONS D-119
+    /// Block 9).
+    fn lower_text_item(&mut self, recv: &Expr, off: &str, span: Span) -> Result<Typed, Diagnostic> {
+        let (view, label) = self.text_view_operand(recv, span)?;
+        // The cursor, not the character index the desugar wrote into the
+        // synthetic binding: `coll[__iterN]` indexes by character here.
+        let off_expr = Expr::new(
+            ExprKind::Path {
+                path: Path::single(Ident::new(off.to_string(), span)),
+                args: Vec::new(),
+            },
+            span,
+        );
+        let idx_t = self.lower_borrowed_receiver(&off_expr)?;
+        let idx = self.materialise(&idx_t);
+        let packed = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_str_decode_at".to_string()),
+                nargs: 2,
+            },
+            vec![view, idx],
+            vec![],
+        );
+        self.annotate_call(
+            packed,
+            vec![],
+            vec![path_type("u64", span)],
+            BTreeMap::new(),
+        );
+        let three = self.const_operand(3, path_type("u64", span));
+        let g = self.make_goal(
+            LinExpr::constant(3).sub(&LinExpr::constant(63)),
+            &[],
+            "shift amount below 64".to_string(),
+        );
+        let conn = self.regions[self.cur].id;
+        let site = self.regions[self.cur].instrs.len();
+        self.obligation(
+            ObligationKind::Shift,
+            g,
+            span,
+            "lia",
+            Some(CertSite {
+                region: conn,
+                instr: site,
+            }),
+        );
+        let cp = self.emit_typed(
+            Op::Bit(
+                lattice_ast::core::BitKind::Shr,
+                scalar_of(&path_type("u64", span)),
+            ),
+            vec![packed, three],
+            vec![],
+            path_type("u64", span),
+        );
+        let decoded = Typed {
+            op: Operand::Value(cp),
+            ty: path_type("u64", span),
+            label,
+        };
+        let cast = self.coerce_to(&decoded, &path_type("char", span));
+        Ok(Typed {
+            op: Operand::Value(cast),
+            ty: path_type("char", span),
+            label,
+        })
+    }
+
+    /// The collection expression of a text iterate form, if this `for` is
+    /// one (§3.3): the parser's desugar over a `str`/`String` place. The
+    /// shape is the desugar's own — the synthetic index `__iter<offset>`, a
+    /// `len()` bound, and a first statement binding the item by indexing the
+    /// same place — and the typing is the place's static type, which the
+    /// cursor encoding needs before any bound is lowered. A collection the
+    /// body assigns is excluded: the cursor and the codepoint bound are
+    /// taken once at entry, so a body that replaces the collection would
+    /// decode the new bytes at the old cursor.
+    fn text_iterate_coll(&self, var: &Ident, hi: &Expr, body: &Block) -> Option<Expr> {
+        let digits = var.name.strip_prefix("__iter")?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let ExprKind::MethodCall {
+            recv,
+            name: bound,
+            args,
+            call_args,
+        } = &hi.kind
+        else {
+            return None;
+        };
+        if bound.name != "len" || !args.is_empty() || !call_args.is_empty() {
+            return None;
+        }
+        let Stmt::Let {
+            pattern: Pattern::Bind(_),
+            value,
+            ..
+        } = body.stmts.first()?
+        else {
+            return None;
+        };
+        let ExprKind::Index {
+            recv: item_recv,
+            index,
+            range_end,
+            ..
+        } = &value.kind
+        else {
+            return None;
+        };
+        if range_end.is_some() || expr_text(item_recv) != expr_text(recv) {
+            return None;
+        }
+        let ExprKind::Path { path, .. } = &index.kind else {
+            return None;
+        };
+        if path.segments.len() != 1 || path.segments[0].name != var.name {
+            return None;
+        }
+        let owned = self.receiver_type(recv)?;
+        if !matches!(head_name(owned.strip_mode()).as_str(), "str" | "String") {
+            return None;
+        }
+        let mut root: &Expr = recv;
+        while let ExprKind::Field { recv: base, .. } = &root.kind {
+            root = base;
+        }
+        let ExprKind::Path { path, .. } = &root.kind else {
+            return None;
+        };
+        if path.segments.len() != 1 {
+            return None;
+        }
+        let root_name = &path.segments[0].name;
+        if self
+            .loop_carried_locals(body)
+            .iter()
+            .any(|(n, _)| n == root_name)
+        {
+            return None;
+        }
+        Some((**recv).clone())
+    }
+
     fn lower_index(
         &mut self,
         recv: &Expr,
@@ -18482,6 +22366,21 @@ impl<'a> Lowerer<'a> {
         ty_arg: &Option<Type>,
         span: Span,
     ) -> Result<Typed, Diagnostic> {
+        // §3.3 text iterate form: the desugar's synthetic item binding reads
+        // a decoded `char` at the byte cursor instead of indexing bytes
+        // (`lower_text_item`). Only the exact synthetic shape matches, so a
+        // hand-written `coll[k]` in the same body keeps byte indexing.
+        if range_end.is_none() {
+            if let Some(ctx) = self.text_iterate.clone() {
+                if expr_text(recv) == ctx.coll_text {
+                    if let ExprKind::Path { path, .. } = &index.kind {
+                        if path.segments.len() == 1 && path.segments[0].name == ctx.var {
+                            return self.lower_text_item(recv, &ctx.off, span);
+                        }
+                    }
+                }
+            }
+        }
         match self.lower_index_parts(recv, None, index, range_end, ty_arg, span)? {
             IndexPlace::Slice(t) => Ok(t),
             IndexPlace::Element {
@@ -18757,7 +22656,7 @@ impl<'a> Lowerer<'a> {
         } else {
             Some(t.ty.clone())
         };
-        let e = match else_block {
+        let mut e = match else_block {
             Some(Expr {
                 kind: ExprKind::Block(b),
                 ..
@@ -18807,6 +22706,24 @@ impl<'a> Lowerer<'a> {
                 )
                 .with_subcode("TYPE_MISMATCH"),
             );
+        }
+        // Closed existential (D-118 step 4): a concrete branch value
+        // packs into the enum where the `if` itself is expected to
+        // produce one, so the branches agree on the synthetic enum.
+        if !missing_else_value {
+            if let Some(want) = self.expected.clone() {
+                if self.any_members_of(&want).is_some() {
+                    if then_open {
+                        let cur = self.cur;
+                        self.cur = self.index_of(then_end);
+                        t = self.pack_any_value(t, &want, span);
+                        self.cur = cur;
+                    }
+                    if else_open {
+                        e = self.pack_any_value(e, &want, span);
+                    }
+                }
+            }
         }
         let else_v = if else_open && !missing_else_value {
             Some(self.materialise(&e))
@@ -19057,7 +22974,15 @@ impl<'a> Lowerer<'a> {
         arms: &[lattice_ast::surface::Arm],
         span: Span,
     ) -> Result<Typed, Diagnostic> {
-        let s = self.lower_expr(scrutinee)?;
+        let mut s = self.lower_expr(scrutinee)?;
+        // A binding annotated `any T` (or an alias to it) carries the
+        // surface type; the match machinery works on the desugared
+        // enum head (D-118).
+        if let Some(enum_name) = self.table.any_enum_name_of(&s.ty) {
+            if head_name(&s.ty) != enum_name {
+                s.ty = path_type(&enum_name, s.ty.span);
+            }
+        }
         let sval = self.materialise(&s);
         let scrutinee_enum = head_name(&s.ty);
         let comparison = self.comparison_sources.get(&sval).cloned();
@@ -19237,6 +23162,7 @@ impl<'a> Lowerer<'a> {
             let arm_context_region = self.regions[self.cur].id;
             self.capture_region_context(arm_context_region);
             let body = self.lower_block(&arm.body);
+            let outer_expected = old.clone();
             self.expected = old;
             let body = body?;
             // Literal assignments still need concrete edge values if another
@@ -19244,6 +23170,10 @@ impl<'a> Lowerer<'a> {
             // before this arm's terminator in the final region.
             self.materialise_arm_literals(&saved_env);
             self.pop_scope();
+            let body = match &outer_expected {
+                Some(want) => self.pack_any_value(body, want, arm.span),
+                None => body,
+            };
             label = label.join(body.label);
             let open = matches!(self.current_term(), Terminator::Unreachable)
                 && !matches!(body.ty.kind, TypeKind::Never);
@@ -19512,17 +23442,76 @@ impl<'a> Lowerer<'a> {
         body: &Block,
         span: Span,
     ) -> Result<Typed, Diagnostic> {
+        // §3.3 iterate form over text: the desugar states the bound as
+        // `coll.len()` (bytes), but the loop counts codepoints. The executed
+        // bound is the codepoint count; the invariant and measure are stated
+        // against the synthetic call, whose atom is `#chars(...)` (`lin_of`).
+        // The loop variable stays a character index — its step is the affine
+        // `i + 1` the obligations already prove — and a byte cursor the fold
+        // carries beside it (`__off<offset>`) feeds the item decode.
+        let text_coll = self.text_iterate_coll(var, hi, body);
         let lo_t = self.lower_expr(lo)?;
-        let hi_t = self.lower_expr(hi)?;
         // §3.3: the induction variable is a `u64` index, and the head's guard is
         // `i < hi`. The bounds are converted once, before the head, so the guard
         // compares like with like — `for i in 0..n` with `n: u32` used to declare
         // a `u64` parameter and feed it an `i32`.
         let index_ty = path_type("u64", span);
         let lo_v = self.coerce_to(&lo_t, &index_ty);
-        let hi_v = self.coerce_to(&hi_t, &index_ty);
+        let (hi_v, hi_lin, hi_surface) = match &text_coll {
+            Some(coll) => {
+                let (view, _label) = self.text_view_operand(coll, span)?;
+                let hi_v = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin("__lat_str_char_count".to_string()),
+                        nargs: 1,
+                    },
+                    vec![view],
+                    vec![],
+                );
+                self.annotate_call(hi_v, vec![], vec![path_type("u64", span)], BTreeMap::new());
+                // A count is never negative: the entry obligation reads the
+                // same floor `push_binding_facts` states for `#len`. And a
+                // codepoint count never exceeds the byte count — the relation
+                // a hand-written byte index in the body is proved against
+                // (`0 < #len` from `i < #chars`, which the byte form got from
+                // its guard directly).
+                let chars_atom = format!("#chars({})", expr_text(coll));
+                self.hyps.push(LinExpr::var(chars_atom.clone()).neg());
+                if let Some(rel) = LinExpr::var(chars_atom.clone())
+                    .checked_sub(&LinExpr::var(format!("#len({})", expr_text(coll))))
+                {
+                    self.hyps.push(rel);
+                }
+                self.ranges.insert(
+                    chars_atom,
+                    VarRange {
+                        lo: Some(0),
+                        hi: None,
+                        integer: true,
+                    },
+                );
+                let hi_surface = Expr::new(
+                    ExprKind::MethodCall {
+                        recv: Box::new(coll.clone()),
+                        name: Ident::new("__lat_str_char_count__", coll.span),
+                        args: Vec::new(),
+                        call_args: Vec::new(),
+                    },
+                    coll.span,
+                );
+                let hi_lin =
+                    lin_of(&hi_surface).unwrap_or_else(|| LinExpr::var(format!("#v{hi_v}")));
+                (hi_v, hi_lin, hi_surface)
+            }
+            None => {
+                let hi_t = self.lower_expr(hi)?;
+                let hi_v = self.coerce_to(&hi_t, &index_ty);
+                let hi_lin = lin_of(hi).unwrap_or_else(|| LinExpr::var(format!("#v{hi_v}")));
+                (hi_v, hi_lin, hi.clone())
+            }
+        };
+        let off_name: Option<String> = text_coll.as_ref().map(|_| format!("__off{}", span.start));
         let lo_lin = lin_of(lo).unwrap_or_else(|| LinExpr::constant(0));
-        let hi_lin = lin_of(hi).unwrap_or_else(|| LinExpr::var(format!("#v{hi_v}")));
         let mut slot_vals = Vec::new();
         let mut slot_names = Vec::new();
         for st in state {
@@ -19562,11 +23551,11 @@ impl<'a> Lowerer<'a> {
                 span,
             )
         };
-        let measure = cmp(hi.clone(), BinOp::Sub, ivar());
+        let measure = cmp(hi_surface.clone(), BinOp::Sub, ivar());
         let bounds = cmp(
             cmp(lo.clone(), BinOp::Le, ivar()),
             BinOp::And,
-            cmp(ivar(), BinOp::Le, hi.clone()),
+            cmp(ivar(), BinOp::Le, hi_surface.clone()),
         );
         let full_inv = match inv {
             Some(i) => cmp(bounds, BinOp::And, i.clone()),
@@ -19574,6 +23563,18 @@ impl<'a> Lowerer<'a> {
         };
         let mut init = BTreeMap::new();
         init.insert(var.name.clone(), lo.clone());
+        if let Some(off) = &off_name {
+            init.insert(
+                off.clone(),
+                Expr::new(
+                    ExprKind::Lit(Lit::Int {
+                        value: 0,
+                        suffix: None,
+                    }),
+                    span,
+                ),
+            );
+        }
         for st in state {
             init.insert(st.name.name.clone(), st.value.clone());
         }
@@ -19581,6 +23582,7 @@ impl<'a> Lowerer<'a> {
         self.fold_specs.push(FoldSpec {
             kind: "for",
             slots: std::iter::once(var.name.clone())
+                .chain(off_name.iter().cloned())
                 .chain(state.iter().map(|st| st.name.name.clone()))
                 .collect(),
             inv: Some(full_inv.clone()),
@@ -19614,7 +23616,7 @@ impl<'a> Lowerer<'a> {
         self.emit_void(
             Op::FoldBegin {
                 decay: Decay::Linear,
-                state_slots: (slot_vals.len() + 1) as u32,
+                state_slots: (slot_vals.len() + 1 + usize::from(off_name.is_some())) as u32,
             },
             vec![hi_v],
             vec![LitVal::Int(0)],
@@ -19633,6 +23635,9 @@ impl<'a> Lowerer<'a> {
             .collect();
         let carried_init = self.snapshot_state(&carried);
         let mut args = vec![lo_v];
+        if off_name.is_some() {
+            args.push(self.const_operand(0, path_type("u64", span)));
+        }
         args.extend(slot_vals.iter().copied());
         args.extend(carried_init);
         let pre_region = self.regions[self.cur].id;
@@ -19649,6 +23654,15 @@ impl<'a> Lowerer<'a> {
         self.regions[self.cur]
             .params
             .push((iv, path_type("u64", span)));
+        let off_pv = if off_name.is_some() {
+            let pv = self.fresh_value();
+            self.regions[self.cur]
+                .params
+                .push((pv, path_type("u64", span)));
+            Some(pv)
+        } else {
+            None
+        };
         let mut state_params = Vec::new();
         for (_, ty) in &slot_names {
             let pv = self.fresh_value();
@@ -19717,6 +23731,16 @@ impl<'a> Lowerer<'a> {
             false,
         );
         self.push_binding_facts(&var.name, &index_ty);
+        if let (Some(off), Some(pv)) = (&off_name, off_pv) {
+            self.declare(
+                off,
+                path_type("u64", span),
+                Operand::Value(pv),
+                Label::Public,
+                false,
+            );
+            self.push_binding_facts(off, &index_ty);
+        }
         for (i, (name, ty)) in slot_names.iter().enumerate() {
             self.declare(
                 name,
@@ -19750,12 +23774,28 @@ impl<'a> Lowerer<'a> {
         let step_context = (self.hyps.clone(), self.ranges.clone());
         self.capture_region_context(body_r);
         self.fixed.push(var.name.clone());
+        if let Some(off) = &off_name {
+            self.fixed.push(off.clone());
+        }
+        // The body's cut rebindings must not outlive the body (D-122).
+        let env_before = self.env_ops_snapshot();
         self.loop_state_args = {
             let mut v = vec![iv];
             v.extend(state_params.iter().copied());
             v
         };
+        let mut saved_text_iterate: Option<Option<TextIter>> = None;
+        if let Some(coll) = &text_coll {
+            saved_text_iterate = Some(self.text_iterate.replace(TextIter {
+                coll_text: expr_text(coll),
+                var: var.name.clone(),
+                off: off_name.clone().expect("text coll implies a cursor slot"),
+            }));
+        }
         let body_result = self.lower_block(body);
+        if let Some(old) = saved_text_iterate {
+            self.text_iterate = old;
+        }
         // Snapshot the slot *values* before the body scope is popped: the
         // bindings (and their SSA ids) live only there, and re-deriving them
         // afterwards produced a back edge with missing arguments — `LIR value …
@@ -19763,8 +23803,12 @@ impl<'a> Lowerer<'a> {
         let state_after = self.snapshot_state(&slot_names);
         let carried_after = self.snapshot_state(&carried);
         self.fixed.pop();
+        if off_name.is_some() {
+            self.fixed.pop();
+        }
         self.pop_scope();
         let _ = body_result?;
+        self.restore_env_ops(&env_before);
         // back edge: `i + 1` and the current values of the state slots.
         //
         // The constant is materialised as its own value: erasure reads operands only
@@ -19798,6 +23842,48 @@ impl<'a> Lowerer<'a> {
             vec![],
         );
         let mut next_args = vec![one];
+        if let (Some(coll), Some(off_pv)) = (&text_coll, off_pv) {
+            // §3.3 text cursor: advance by the width of the char just read.
+            // The proof obligations never mention the cursor (invariant and
+            // measure are over the character index), so the step is stated
+            // for the back edge only — `lower_text_item` has the rationale.
+            let (view, _label) = self.text_view_operand(coll, span)?;
+            let packed = self.emit(
+                Op::Call {
+                    target: CallTarget::Builtin("__lat_str_decode_at".to_string()),
+                    nargs: 2,
+                },
+                vec![view, off_pv],
+                vec![],
+            );
+            self.annotate_call(
+                packed,
+                vec![],
+                vec![path_type("u64", span)],
+                BTreeMap::new(),
+            );
+            let seven = self.const_operand(7, path_type("u64", span));
+            let width = self.emit_typed(
+                Op::Bit(
+                    lattice_ast::core::BitKind::And,
+                    scalar_of(&path_type("u64", span)),
+                ),
+                vec![packed, seven],
+                vec![],
+                path_type("u64", span),
+            );
+            let advanced = self.emit_typed(
+                Op::Arith {
+                    kind: ArithKind::Add,
+                    ty: PrimTy::U64,
+                    mode: ArithMode::Wrap,
+                },
+                vec![off_pv, width],
+                vec![],
+                path_type("u64", span),
+            );
+            next_args.push(advanced);
+        }
         next_args.extend(state_after.iter().copied());
         next_args.extend(carried_after);
         let recorded: BTreeMap<String, Expr> = self
@@ -19820,6 +23906,36 @@ impl<'a> Lowerer<'a> {
                 ),
             ),
         );
+        if let (Some(coll), Some(off)) = (&text_coll, &off_name) {
+            step.insert(
+                off.clone(),
+                cmp(
+                    Expr::new(
+                        ExprKind::Path {
+                            path: Path::single(Ident::new(off.clone(), span)),
+                            args: Vec::new(),
+                        },
+                        span,
+                    ),
+                    BinOp::Add,
+                    Expr::new(
+                        ExprKind::MethodCall {
+                            recv: Box::new(coll.clone()),
+                            name: Ident::new("__lat_str_decode_at__", coll.span),
+                            args: Vec::new(),
+                            call_args: vec![Expr::new(
+                                ExprKind::Path {
+                                    path: Path::single(Ident::new(off.clone(), span)),
+                                    args: Vec::new(),
+                                },
+                                span,
+                            )],
+                        },
+                        span,
+                    ),
+                ),
+            );
+        }
         for (name, _) in &slot_names {
             // The state slot's value after the body: the assignment recorded
             // inside the loop, else the slot itself.
@@ -19858,7 +23974,7 @@ impl<'a> Lowerer<'a> {
             Terminator::Ret(_, _)
                 | Terminator::Jmp { .. }
                 | Terminator::Stop(_)
-                | Terminator::Yield(_)
+                | Terminator::Yield(..)
         ) {
             let cur = self.regions[self.cur].id;
             self.set_term(
@@ -20154,8 +24270,15 @@ impl<'a> Lowerer<'a> {
         let cval = self.materialise(&c);
         let mut exit_args = params.clone();
         exit_args.extend(carried_params.iter().copied());
+        // The condition may finish in a different region than the head:
+        // `&&`/`||` short-circuit through their own eval/join regions
+        // and leave the head's terminator holding the short-circuit
+        // branch. The loop branch belongs on the region the condition
+        // actually ended in — stamping it onto `head` would overwrite
+        // that branch and strand the join value undefined there.
+        let cond_end = self.regions[self.cur].id;
         self.set_term(
-            head,
+            cond_end,
             Terminator::Br {
                 cond: cval,
                 then_args: vec![],
@@ -20177,6 +24300,8 @@ impl<'a> Lowerer<'a> {
                 head_facts.extend(cs);
             }
         }
+        // The body's cut rebindings must not outlive the body (D-122).
+        let env_before = self.env_ops_snapshot();
         self.cur = self.index_of(body_r);
         self.push_scope();
         // §3.3: the body reasons about the state of *this* step, not about the
@@ -20244,6 +24369,7 @@ impl<'a> Lowerer<'a> {
         let carried_after = self.snapshot_state(&carried);
         self.pop_scope();
         let _ = body_res?;
+        self.restore_env_ops(&env_before);
         let step: BTreeMap<String, Expr> = slot_names
             .iter()
             .map(|(name, _)| {
@@ -20276,7 +24402,7 @@ impl<'a> Lowerer<'a> {
             Terminator::Ret(_, _)
                 | Terminator::Jmp { .. }
                 | Terminator::Stop(_)
-                | Terminator::Yield(_)
+                | Terminator::Yield(..)
         ) {
             let mut next = state_after.clone();
             next.extend(carried_after);
@@ -20533,6 +24659,8 @@ impl<'a> Lowerer<'a> {
         let prev_exit = self.loop_exit;
         self.loop_head = Some(head);
         self.loop_exit = Some(exit);
+        // The body's cut rebindings must not outlive the body (D-122).
+        let env_before = self.env_ops_snapshot();
         let body_res = self.with_loop_invariant(inv, |this| this.lower_block(body));
         let state_after = self.snapshot_state(&slot_tys);
         let carried_after = self.snapshot_state(&carried);
@@ -20548,7 +24676,7 @@ impl<'a> Lowerer<'a> {
                 Terminator::Ret(_, _)
                     | Terminator::Jmp { .. }
                     | Terminator::Stop(_)
-                    | Terminator::Yield(_)
+                    | Terminator::Yield(..)
             );
         if implicit_back_edge {
             self.fold_fallthrough_step(span);
@@ -20560,6 +24688,7 @@ impl<'a> Lowerer<'a> {
         self.pop_scope();
         self.hyps.truncate(saved_hyps);
         let _ = body_res?;
+        self.restore_env_ops(&env_before);
         let done_ty = done_ty.or_else(|| self.fold_specs.last().and_then(|s| s.done_ty.clone()));
         let done_paths = self.fold_done_paths.remove(&exit).unwrap_or_default();
         self.fold_specs.pop();
@@ -20913,6 +25042,42 @@ impl<'a> Lowerer<'a> {
             }
         }
         out
+    }
+
+    /// What every visible binding holds, per scope, before a loop body is
+    /// lowered.
+    fn env_ops_snapshot(&self) -> Vec<Vec<(String, Operand)>> {
+        self.env
+            .iter()
+            .map(|scope| {
+                scope
+                    .iter()
+                    .map(|(name, bind)| (name.clone(), bind.op.clone()))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Undo the region-local rebindings a loop body left in the *enclosing*
+    /// scopes (D-122).
+    ///
+    /// A blocking operation inside the body cuts the segment and rewrites every
+    /// visible binding to the cut's parameter (D-104 phase 2). Those parameters
+    /// belong to the resume region: they name nothing once the body ends, and the
+    /// code after the loop used to reference one directly — `serve_http` reading
+    /// its `conn` after the loop trapped with `connection handle is not a machine
+    /// int` the moment the worker also closed it. The loop's own state comes back
+    /// as the exit region's parameters (`rebind_carried`, and the head parameter a
+    /// state slot was declared with); every other binding means the same thing on
+    /// both sides of the body, so it reads its pre-body operand again.
+    fn restore_env_ops(&mut self, before: &[Vec<(String, Operand)>]) {
+        for (ix, scope) in before.iter().enumerate() {
+            for (name, op) in scope {
+                if let Some(bind) = self.env.get_mut(ix).and_then(|s| s.get_mut(name)) {
+                    bind.op = op.clone();
+                }
+            }
+        }
     }
 
     /// The invariant-preservation part of a loop's step, checked *at the
@@ -21491,7 +25656,6 @@ impl<'a> Lowerer<'a> {
 
     fn lower_closure(
         &mut self,
-        is_async: bool,
         is_move: bool,
         params: &[lattice_ast::surface::ClosureParam],
         ret: Option<&Type>,
@@ -21539,43 +25703,54 @@ impl<'a> Lowerer<'a> {
                 .with_subcode("CAPTURE")
             })?;
         self.captures.push((self.fn_name.clone(), cert));
+        // The captures as values, in `analysis.free` order.
+        //
+        // The synthetic function receives each capture as a parameter, which is
+        // sound only for a value that carries no storage: a scalar, or a `Copy`
+        // aggregate of them. A capture that owns an allocation, borrows one, or
+        // holds a view of one would hand the callee a pointer whose owner the
+        // enclosing frame can still free *before* the call — `a.free(); f(1)`
+        // reads freed memory in both executors, and the separate lowering of
+        // the body cannot see the outer expiry. Such a capture, a `move` of a
+        // linear value (the closure is `FnOnce`, which has no call form here),
+        // and a free name the frame does not bind all keep the refusal instead
+        // of compiling a call the checker would not vouch for.
+        let mut caps: Vec<(String, Typed)> = Vec::new();
+        let mut callable = true;
+        for name in &analysis.free {
+            match self.lookup(name) {
+                Some(b) if capture_is_a_plain_value(b, is_move) => {
+                    match self.use_binding(name, span, false) {
+                        Ok(t) => caps.push((name.clone(), t)),
+                        Err(_) => callable = false,
+                    }
+                }
+                _ => callable = false,
+            }
+        }
         let v = self.emit(
             Op::Ghost {
-                note: format!(
-                    "closure{}{}",
-                    if is_async { " async" } else { "" },
-                    if is_move { " move" } else { "" }
-                ),
+                note: format!("closure{}", if is_move { " move" } else { "" }),
             },
             vec![],
             vec![LitVal::Sym(analysis.free.join(","))],
         );
-        let mut probe = Lowerer::new(self.table, self.module.clone(), self.fn_name.clone());
-        let entry = probe.new_region("closure.probe");
-        probe.cur = probe.index_of(entry);
-        probe.env = self.env.clone();
-        probe.generic_names = self.generic_names.clone();
-        probe.generic_bounds = self.generic_bounds.clone();
-        probe.self_ty = self.self_ty.clone();
-        probe.push_scope();
-        for p in params {
-            let ty = p.ty.clone().unwrap_or_else(|| path_type("?", span));
-            probe.bind_pattern(&p.pattern, ty, Operand::Lit(LitVal::Unit), Label::Public)?;
-        }
-        let result = probe.lower_expr_expected(body, ret);
-        if let (Some(ret), Ok(t)) = (ret, &result) {
-            if let Err(d) = probe.check_typed(ret, t, body) {
-                probe.diags.push(d);
+        let mut inferred = None;
+        if callable {
+            let symbol = format!("{}::closure{}", self.fn_name, self.closures);
+            self.closures += 1;
+            if let Some((f, closure, ret_ty)) =
+                self.lower_closure_fn(&symbol, &caps, params, ret, body, span)
+            {
+                inferred = Some(ret_ty);
+                self.fnptr_values.insert(v, closure);
+                self.closure_fns.push(f);
             }
         }
-        self.diags.append(&mut probe.diags);
-        let ret_ty = match result {
-            Ok(t) => ret.cloned().unwrap_or(t.ty),
-            Err(d) => {
-                self.diags.push(d);
-                ret.cloned().unwrap_or_else(|| path_type("?", span))
-            }
-        };
+        let ret_ty = ret
+            .cloned()
+            .or(inferred)
+            .unwrap_or_else(|| path_type("?", span));
         Ok(Typed {
             op: Operand::Value(v),
             ty: Type::new(
@@ -21590,6 +25765,349 @@ impl<'a> Lowerer<'a> {
             ),
             label: Label::Public,
         })
+    }
+
+    /// Lower a closure body into an executable Core function (D-93).
+    ///
+    /// The synthetic function takes the captures as its **leading parameters**,
+    /// followed by the closure's own parameters, so calling it needs no runtime
+    /// environment object and no indirect-call form: the call site passes the
+    /// captured values in front, and both executors see an ordinary direct
+    /// call. The body is lowered by a real `Lowerer` — not a type probe — so its
+    /// obligations, literals and operations are the ones the backends run.
+    #[allow(clippy::type_complexity)] // (function, callable value, inferred result)
+    fn lower_closure_fn(
+        &mut self,
+        symbol: &str,
+        caps: &[(String, Typed)],
+        params: &[lattice_ast::surface::ClosureParam],
+        ret: Option<&Type>,
+        body: &Expr,
+        span: Span,
+    ) -> Option<(CoreFn, ClosureValue, Type)> {
+        let mut syn = Lowerer::new(
+            self.table,
+            self.macros,
+            self.module.clone(),
+            symbol.to_string(),
+        );
+        syn.set_binds(self.binds.clone());
+        syn.macro_depth = self.macro_depth;
+        syn.generic_names = self.generic_names.clone();
+        syn.generic_bounds = self.generic_bounds.clone();
+        syn.self_ty = self.self_ty.clone();
+        syn.spawn_targets = self.spawn_targets.clone();
+        let entry = syn.new_region("entry");
+        syn.cur = syn.index_of(entry);
+        syn.push_scope();
+        // A parameter is a `Ghost` note in the entry region: erasure reads the
+        // note ids as the parameter list (D-46), so the declared order here is
+        // the calling convention the call site relies on.
+        let mut call_params = Vec::with_capacity(caps.len() + params.len());
+        for (name, cap) in caps {
+            syn.params.push(CoreParam {
+                name: name.clone(),
+                ty: cap.ty.clone(),
+                mode: Mode::Elided,
+            });
+            let v = syn.emit_to(
+                entry,
+                Op::Ghost {
+                    note: format!("param {name}"),
+                },
+                vec![],
+                vec![],
+            );
+            syn.value_ty.insert(v, cap.ty.clone());
+            syn.declare(name, cap.ty.clone(), Operand::Value(v), cap.label, false);
+            // A capture is not a parameter of the enclosing function: the §3.4
+            // root rule still applies to it, exactly as it did where the closure
+            // was written (`E2007/IMMUTABLE_PLACE` for a `let` that is not
+            // `mut`, D-90). Marking it `param` would exempt it.
+            let mutable = self.lookup(name).map(|b| b.mutable).unwrap_or(false);
+            syn.mark_mutable(name, mutable);
+            syn.mark_declared(name);
+            call_params.push(cap.ty.clone());
+        }
+        let mut param_tys = Vec::with_capacity(params.len());
+        for (i, p) in params.iter().enumerate() {
+            let ty = p.ty.clone().unwrap_or_else(|| path_type("?", span));
+            let name = format!("p{i}");
+            syn.params.push(CoreParam {
+                name: name.clone(),
+                ty: ty.clone(),
+                mode: Mode::Elided,
+            });
+            let v = syn.emit_to(
+                entry,
+                Op::Ghost {
+                    note: format!("param {name}"),
+                },
+                vec![],
+                vec![],
+            );
+            syn.value_ty.insert(v, ty.clone());
+            if let Err(d) =
+                syn.bind_pattern(&p.pattern, ty.clone(), Operand::Value(v), Label::Public)
+            {
+                syn.diags.push(d);
+            }
+            param_tys.push(ty.clone());
+            call_params.push(ty);
+        }
+        let result = syn.lower_expr_expected(body, ret);
+        let mut values = Vec::new();
+        let body_ty = match result {
+            Ok(t) => {
+                if let Some(ret) = ret {
+                    if let Err(d) = syn.check_typed(ret, &t, body) {
+                        syn.diags.push(d);
+                    }
+                }
+                let ty = ret.cloned().unwrap_or(t.ty.clone());
+                syn.rets = vec![ty.clone()];
+                syn.ret_ty = syn.rets.clone();
+                syn.fn_body_ret = Some(ty.clone());
+                values = syn.value_list(&t);
+                ty
+            }
+            Err(d) => {
+                syn.diags.push(d);
+                let ty = ret.cloned().unwrap_or_else(|| path_type("?", span));
+                syn.rets = vec![ty.clone()];
+                syn.ret_ty = syn.rets.clone();
+                syn.fn_body_ret = Some(ty.clone());
+                ty
+            }
+        };
+        let cur = syn.regions[syn.cur].id;
+        let writebacks = syn.ret_writebacks();
+        syn.set_term(cur, Terminator::Ret(values, writebacks));
+        let mut f = CoreFn {
+            hash: lattice_ast::hash::Hash::zero(),
+            name: symbol.to_string(),
+            params: syn.params.clone(),
+            rets: syn.rets.clone(),
+            entry,
+            regions: std::mem::take(&mut syn.regions),
+            kind: FnKind::Sync,
+            eff: Vec::new(),
+            cost: Vec::new(),
+        };
+        crate::sew::thread_region_params(&mut f, &syn.value_ty);
+        f.hash = lattice_ast::hash::canonical_fn(&f);
+        // Everything the body proved or diagnosed travels with the enclosing
+        // function: obligations are keyed by this symbol, and a closure's own
+        // closures join the same function list.
+        self.diags.append(&mut syn.diags);
+        self.reqs.append(&mut syn.reqs);
+        self.captures.append(&mut syn.captures);
+        self.contract_skips.append(&mut syn.contract_skips);
+        self.par_discards.append(&mut syn.par_discards);
+        self.some_solved.append(&mut syn.some_solved);
+        self.closure_fns.append(&mut syn.closure_fns);
+        let closure = ClosureValue {
+            symbol: symbol.to_string(),
+            // The *caller's* captured operands, not the synthetic function's
+            // parameter ids: the call site passes these in front of its own
+            // arguments.
+            caps: caps.iter().map(|(_, t)| t.op.clone()).collect(),
+            cap_tys: caps.iter().map(|(_, t)| t.ty.clone()).collect(),
+            params: param_tys,
+            ret: body_ty.clone(),
+        };
+        Some((f, closure, body_ty))
+    }
+
+    /// `f(x)` where `f` is a `FnPtr` value this lowering produced from a
+    /// closure literal. The captured operands stand in front of the arguments,
+    /// matching the synthetic function's parameter list, and the call itself is
+    /// the ordinary direct call the rest of the pipeline already runs.
+    /// A **named function used as a value** (D-93): `let f = inc; f(x)`.
+    ///
+    /// The path lowering already gives a function in value position the symbol
+    /// as its payload — `LitVal::Sym(sig.symbol)`, the same payload `par_map`
+    /// reads — so the call site needs nothing new to reach a real Core function:
+    /// the symbol names one, and the type table knows its parameters and result.
+    /// A named function is the *zero-capture* case, which is why the call below
+    /// is the same direct call a literal closure makes, with nothing standing in
+    /// front of the arguments: no environment object, no indirect form, no change
+    /// to Core, LIR or either executor.
+    ///
+    /// `None` keeps the refusal for the cases that are not a plain call target: a
+    /// generic function has no instantiation at a value position, a method with a
+    /// receiver is not called through a `FnPtr`, and an unattributed or
+    /// branch-carrying parameter has no single type to check the argument against.
+    fn named_function_value(&self, symbol: &str) -> Option<ClosureValue> {
+        let sig = self.table.functions.values().find(|f| f.symbol == symbol)?;
+        if !sig.generics.is_empty() || sig.owner.is_some() {
+            return None;
+        }
+        let mut params = Vec::with_capacity(sig.params.len());
+        for p in &sig.params {
+            match &p.kind {
+                lattice_ast::surface::ParamKind::Named { ty, .. } => params.push(ty.clone()),
+                _ => return None,
+            }
+        }
+        Some(ClosureValue {
+            symbol: sig.symbol.clone(),
+            caps: Vec::new(),
+            cap_tys: Vec::new(),
+            params,
+            ret: sig.ret.clone(),
+        })
+    }
+
+    /// The callee a `FnPtr`-typed value names statically, if it names one.
+    ///
+    /// `Some` is a word that can be materialised at compile time: a named
+    /// function, or a closure literal with no captures (its compiled function has
+    /// no leading parameters, so it can be called without an environment).
+    /// `None` is a value the lowering cannot resolve — a parameter, a field —
+    /// which is exactly what `call_value` exists for. `Err` is the case that is
+    /// neither: a closure whose captures would have to survive the frame.
+    fn callable_symbol(&self, t: &Typed, span: Span) -> Result<Option<String>, Diagnostic> {
+        if head_name(&t.ty) != "FnPtr" {
+            return Ok(None);
+        }
+        match &t.op {
+            Operand::Lit(LitVal::Sym(sym)) => Ok(self.named_function_value(sym).map(|c| c.symbol)),
+            Operand::Value(v) => match self.fnptr_values.get(v) {
+                Some(c) if c.caps.is_empty() => Ok(Some(c.symbol.clone())),
+                Some(_) => Err(Diagnostic::new(
+                    ErrorCode::Erasure,
+                    span,
+                    "this closure captures values, and a `FnPtr` that crosses a frame has nowhere \
+                     to keep them: a compiled closure takes its captures as leading parameters, \
+                     and an indirect call passes only the callee's own arguments (D-93). Call it \
+                     where it is written, or pass a named function or a closure with no captures",
+                )
+                .with_subcode("FNPTR_CAPTURE_LEAVES_FRAME")),
+                None => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    /// Call a `FnPtr` value the lowering cannot resolve — a parameter, a struct
+    /// field, anything that arrived as data (D-93 option (b)).
+    ///
+    /// Operand 0 is the callee word and the arguments follow it, so the
+    /// instruction's signature carries the *argument* types (the word is not an
+    /// argument) and the result type the `FnPtr` declared.
+    fn lower_call_value(
+        &mut self,
+        callee: &Typed,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let Some(ret) = fnptr_result_type(&callee.ty) else {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!(
+                    "a call through a `FnPtr` needs a declared result type; this value's type is \
+                     `{}`",
+                    callee.ty.describe()
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        };
+        let Operand::Value(word) = callee.op else {
+            return Err(fnptr_unexecuted(span, "this value"));
+        };
+        let mut ops = vec![word];
+        let mut params: Vec<Type> = Vec::with_capacity(args.len());
+        let mut label = callee.label;
+        for a in args {
+            let t = self.lower_call_argument(a, None)?;
+            label = label.join(t.label);
+            params.push(t.ty.clone());
+            ops.push(self.materialise(&t));
+        }
+        let v = self.emit(
+            Op::CallValue {
+                nargs: args.len() as u32,
+            },
+            ops,
+            vec![],
+        );
+        self.annotate_call(v, params, vec![ret.clone()], BTreeMap::new());
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty: ret,
+            label,
+        })
+    }
+
+    fn lower_fnptr_call(
+        &mut self,
+        callee: &ClosureValue,
+        callee_expr: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        if args.len() != callee.params.len() {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!(
+                    "`{}` takes {} argument(s), got {}",
+                    callee.symbol,
+                    callee.params.len(),
+                    args.len()
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let mut ops: Vec<ValueId> = Vec::with_capacity(callee.caps.len() + args.len());
+        for (op, ty) in callee.caps.iter().zip(callee.cap_tys.iter()) {
+            let cap = Typed {
+                op: op.clone(),
+                ty: ty.clone(),
+                label: Label::Public,
+            };
+            ops.push(self.materialise(&cap));
+        }
+        let mut params: Vec<Type> = callee.cap_tys.clone();
+        let mut label = Label::Public;
+        for (a, formal) in args.iter().zip(callee.params.iter()) {
+            check_literal_against(formal, a)?;
+            let t = self.lower_call_argument(a, Some(formal))?;
+            self.check_typed(formal, &t, a)?;
+            label = label.join(t.label);
+            ops.push(self.materialise(&t));
+            params.push(formal.clone());
+        }
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin(callee.symbol.clone()),
+                nargs: ops.len() as u32,
+            },
+            ops,
+            vec![],
+        );
+        self.annotate_call(v, params, vec![callee.ret.clone()], BTreeMap::new());
+        let typed = Typed {
+            op: Operand::Value(v),
+            ty: callee.ret.clone(),
+            label,
+        };
+        // A call through a value is a call to the same function, so it owes the
+        // same contract: `requires` proved here, `ensures` assumed afterwards
+        // (D-93). A closure literal has no surface signature, so the recorder
+        // finds none and does nothing — that is the zero-capture case, not a
+        // silent skip of a checked one.
+        let call = Expr::new(
+            ExprKind::Call {
+                callee: Box::new(callee_expr.clone()),
+                args: args.to_vec(),
+            },
+            span,
+        );
+        self.record_call_contract_facts(&Pattern::Wild(span), &call, &typed, &BTreeMap::new());
+        Ok(typed)
     }
 
     fn lower_builtin(
@@ -21665,6 +26183,26 @@ impl<'a> Lowerer<'a> {
             }
         }
     }
+}
+
+/// Whether a capture can be handed to a synthetic closure function as a
+/// parameter (D-93).
+///
+/// A value that owns an allocation, borrows one, or views one carries a pointer
+/// into storage the enclosing frame may free before the call, and the closure
+/// body is lowered in its own frame, so it cannot see that expiry. Only a value
+/// with no storage — a scalar, or a `Copy` aggregate of them — is passed
+/// soundly; everything else keeps the call refused. A `move` of a linear value
+/// is `FnOnce` and has no call form here either.
+fn capture_is_a_plain_value(b: &Bind, is_move: bool) -> bool {
+    !(is_move && b.linear)
+        && !b.owns
+        && !b.linear
+        && !is_addressable_at_runtime(&b.ty)
+        && !matches!(
+            b.ty.kind,
+            TypeKind::Borrow { .. } | TypeKind::Slice(_) | TypeKind::Own(_)
+        )
 }
 
 /// Whether a value of `ty` is a handle at runtime in *both* executors.
@@ -21868,6 +26406,22 @@ fn builtin_container_head(head: &str) -> bool {
     )
 }
 
+/// The result type a `FnPtr` value declares. `FnPtr[R]` carries the result and
+/// says nothing about the parameters (D-93), which is why an indirect call checks
+/// its argument count at run time and the native backend refuses it outright.
+fn fnptr_result_type(ty: &Type) -> Option<Type> {
+    if head_name(ty) != "FnPtr" {
+        return None;
+    }
+    match &ty.kind {
+        TypeKind::Path { args, .. } => match args.first() {
+            Some(TypeArg::Type(t)) if head_name(t) != "?" => Some(t.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// A closure is a value the front end can only *inline*, and only where it plans
 /// the call itself (`par_map`/`par_reduce` take named functions). Calling a value
 /// of type `FnPtr` therefore has no executor in this build: the call lowers to a
@@ -21878,10 +26432,14 @@ fn fnptr_unexecuted(span: Span, what: &str) -> Diagnostic {
         ErrorCode::Erasure,
         span,
         format!(
-            "calling {what} has no executor in this build: a closure is a `FnPtr` value, the \
-             call lowers to a symbol no backend emits, and both legs fail at run time (D-93). \
-             Call the closure where it is written, or pass a named function to `par_map` / \
-             `par_reduce`"
+            "calling {what} has no executor in this build (D-93). A callable value is compiled \
+             and executed only where the lowering still knows it: a closure literal must stay in \
+             the frame that wrote it (a parameter or an aggregate field has no indirect-call \
+             form), and its captures must be storage-free values, since a captured allocation \
+             could be freed before the call. Call it where it is written over scalar captures; a \
+             named function may also be bound in this frame and called through the local \
+             (`let f = inc; f(x)`) with the same contract check; or pass a named function to \
+             `par_map` / `par_reduce`"
         ),
     )
     .with_subcode("FNPTR_UNEXECUTED")

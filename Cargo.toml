@@ -40,3 +40,27 @@ lattice-jit = { path = "crates/lattice-jit" }
 lattice-vm = { path = "crates/lattice-vm" }
 lattice-llvm = { path = "crates/lattice-llvm" }
 lattice-tool = { path = "crates/lattice-tool" }
+
+# `opt-level = 1` as the default everywhere (`test` inherits `dev`): the CLI
+# integration tests spawn `lat` thousands of times, and at `opt-level = 0`
+# each invocation costs ~2-3x (measured 2026-12-30 on the 2-core sandbox:
+# `lat run scripts/vecbuf.lat` 110 ms -> 53 ms; the `derive` test binary
+# 5.3 s -> 1.5 s; warm `cargo test --workspace --all-targets` 159 s -> 55 s,
+# all green). Cold compiles get somewhat slower (one full definition of it
+# is in `scripts/gates.sh`); warm runs — the common case — get much faster.
+# `debug-assertions` stays on (the dev default), so overflow checks and
+# assertion behavior do not change with the level.
+[profile.dev]
+opt-level = 1
+# `line-tables-only`, not the default `2`. Measured 2026-12-31 on the 2-core
+# sandbox after touching `lattice-expand`: rebuilding and relinking the 119 test
+# targets took **74 s** with full debuginfo, **17 s** with line tables only and
+# 13 s with none. Line tables are what a failing test and a `RUST_BACKTRACE=1`
+# panic actually need (file:line per frame); local variables and inline records
+# were the other 57 s. A session that needs them asks for them:
+#
+#   CARGO_PROFILE_DEV_DEBUG=2 cargo test --offline -p lattice-cli --test places
+#
+# Switching the value costs one rebuild of the profile (~75 s), which is why the
+# number lives here and not in a per-run environment variable.
+debug = "line-tables-only"

@@ -1,8 +1,9 @@
 //! `std::fmt` — owned-string rendering through the derived Debug contract.
-
-pub enum FmtErr { OutOfMemory, InvalidValue }
-
-#[example(r#"use std::fmt::to_string;
+pub enum FmtErr {
+    OutOfMemory,
+    InvalidValue
+}
+#[example(r"use std::fmt::to_string;
 
 #[derive(Debug)]
 pub struct Pair { a: u64, b: u64 }
@@ -20,12 +21,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
     Err(_e) => 1,
   }
 }
-"#)]
-pub fn to_string[T: Debug](value: &T) -> Result[own String, FmtErr]
-  requires true
-  ensures true
-    eff() cost(time <= 1, work <= 1, mem = 0)
-{
+")]
+pub fn to_string[T: Debug](value: &T) -> Result[own String, FmtErr] eff() cost(time <= 7, work <= 7, mem = 0) {
     let rendered: Result[own String, FmtErr] = __lat_derive_to_string(value, "");
     match rendered {
         Ok(text) => Ok(text),

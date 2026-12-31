@@ -8,7 +8,7 @@
 //! ceiling. Comments are skipped on purpose: the prose explaining *why* the limit
 //! moved quotes the old numbers, and those quotes are the argument, not a limit.
 //!
-//! What the numbers are, measured on two cores (`docs/BENCH.md` §2.30 and
+//! What the numbers are, measured on two cores (`docs/perf/BENCH.md` §2.30 and
 //! `STATUS.md`): a full gate run 96 s, the CI job 87 s, and the slowest single
 //! operation in the repository — `cargo test --workspace --all-targets` from an
 //! empty `target/` — 151 s (87 s of `rustc`, 64 s of running). The ceiling is

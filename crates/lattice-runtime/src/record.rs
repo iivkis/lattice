@@ -29,6 +29,10 @@ pub enum RecordKind {
     Timer,
     /// An allocation.
     Alloc,
+    /// A filesystem operation answered by a provider. The runtime recorder
+    /// never emits these; `std::sim::fs::Trace` writes them itself, in the
+    /// provider's own language, into the same `.latr` format.
+    Fs,
 }
 
 impl RecordKind {
@@ -44,6 +48,7 @@ impl RecordKind {
             RecordKind::Channel => "chan",
             RecordKind::Timer => "timer",
             RecordKind::Alloc => "alloc",
+            RecordKind::Fs => "fs",
         }
     }
     pub fn from_tag(t: &str) -> Option<RecordKind> {
@@ -58,6 +63,7 @@ impl RecordKind {
             "chan" => RecordKind::Channel,
             "timer" => RecordKind::Timer,
             "alloc" => RecordKind::Alloc,
+            "fs" => RecordKind::Fs,
             _ => return None,
         })
     }
@@ -225,6 +231,7 @@ mod tests {
             RecordKind::Channel,
             RecordKind::Timer,
             RecordKind::Alloc,
+            RecordKind::Fs,
         ] {
             assert_eq!(RecordKind::from_tag(k.tag()), Some(k));
         }

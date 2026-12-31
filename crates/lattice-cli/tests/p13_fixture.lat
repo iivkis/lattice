@@ -1,0 +1,85 @@
+fn heavy(conn: Conn, tx: own Sender[u64]) -> u64 eff() cost(time <= 10M, work <= 10M, mem <= 8Ki) {
+    match conn.recv() {
+        Some(slot) => {
+            let n = conn.slot_len(slot);
+            conn.evict(slot, 0u64, n);
+        }
+        None => {}
+    }
+    let mut acc = 0u64;
+    let mut i = 0u64;
+    while i < 200000u64 {
+        if i % 500u64 == 0u64 {
+            let _r = tx.try_send(i);
+        }
+        acc + = i % 7u64;
+        i + = 1u64;
+    }
+    let sent = match conn.send("H") {
+        Some(m) => m,
+        None => 0u64
+    };
+    tx.release();
+    sent + acc % 2u64
+}
+fn light(conn: Conn) -> u64 eff() cost(time <= 100K, work <= 100K, mem <= 8Ki) {
+    match conn.recv() {
+        Some(slot) => {
+            let n = conn.slot_len(slot);
+            conn.evict(slot, 0u64, n);
+        }
+        None => {}
+    }
+    match conn.send("L") {
+        Some(m) => m,
+        None => 0u64
+    }
+}
+pub fn main() -> i64 eff() cost(time <= 10M, work <= 10M, mem <= 16Ki) {
+    net::setup(4u64, 64u64, 4096u64, 4096u64, 4u64);
+    let listener = net::listen(8080u16);
+    net::script_accept();
+    net::script_accept();
+    net::script_arrive(1u64, 1u64, r"GET / HTTP/1.1
+
+");
+    net::script_arrive(0u64, 1u64, r"GET /heavy HTTP/1.1
+
+");
+    let(tx, rx) = chan::bounded[u64, 4Ki]();
+    let out = task::scope(| scope, held | {
+        let mut verdict = 0u64; match listener.accept() {
+            Some(c1) => {
+                let hh = scope.spawn(heavy(c1, tx)); match listener.accept() {
+                    Some(c2) => {
+                        let hl = scope.spawn(light(c2)); let lr = scope.join(hl);
+                        // Light is done. How far did heavy get meanwhile?
+                        let mut ticks = 0u64; let mut done = false; while !done {
+                            match rx.try_recv() {
+                                Some(_v) => {
+                                    ticks + = 1u64;
+                                }
+                                None => {
+                                    done = true;
+                                }
+                            }
+                        }
+                        let hr = scope.join(hh); rx.close(); if lr == 1u64 && hr >= 1u64 && ticks <= 4u64 {
+                            verdict = 7u64;
+                        } else {
+                            verdict = 100u64 + ticks;
+                        }
+                    }
+                    None => {
+                        rx.close(); verdict = 900u64;
+                    }
+                }
+            }
+            None => {
+                tx.release(); rx.close(); verdict = 901u64;
+            }
+        }
+        verdict
+    });
+    out as i64
+}

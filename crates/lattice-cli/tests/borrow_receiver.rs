@@ -54,7 +54,7 @@ pub fn close(h: own Holder) -> u64 eff() cost(time <= 4, work <= 4, mem = 0) {
 fn a_borrowing_method_can_be_called_twice() {
     let src = format!(
         "{HOLDER}
-pub fn main() -> u64 eff() cost(time <= 8, work <= 8, mem = 0) {{
+pub fn main() -> u64 eff() cost(time <= 16, work <= 16, mem = 0) {{
   let h = mk();
   let a = h.size();
   let b = h.size();

@@ -3,14 +3,19 @@
 //! The public functions are typed wrappers around the compiler's bounded
 //! traversal builtin.  The empty schema is a placeholder filled from the
 //! instantiated call; it is not an opaque runtime format.
-
 pub mod json {
     pub enum JsonError {
-        BufferFull, InvalidValue, DepthLimit, MissingField, DuplicateField,
-        UnknownVariant, InvalidType, UnexpectedEnd, TrailingBytes,
+        BufferFull,
+        InvalidValue,
+        DepthLimit,
+        MissingField,
+        DuplicateField,
+        UnknownVariant,
+        InvalidType,
+        UnexpectedEnd,
+        TrailingBytes,
     }
-
-    #[example(r#"use std::ser::json::to_json;
+    #[example(r"use std::ser::json::to_json;
 
 #[derive(Serialize)]
 pub struct Point { x: u64, y: u64 }
@@ -28,14 +33,10 @@ pub fn main(cap: &Cap[stdio]) -> i64
     Err(_e) => 1,
   }
 }
-"#)]
-
-    pub fn to_json[T: Serialize](value: &T) -> Result[own String, JsonError]
-        eff() cost(time <= 1, work <= 1, mem = 0)
-    {
+")]
+    pub fn to_json[T: Serialize](value: &T) -> Result[own String, JsonError] eff() cost(time <= 1, work <= 1, mem = 0) {
         __lat_derive_to_json(value, "")
     }
-
     #[example(r#"use std::ser::json::{from_json, JsonError};
 
 #[derive(Serialize, Deserialize, Free)]
@@ -51,21 +52,23 @@ pub fn main(cap: &Cap[stdio]) -> i64
   }
 }
 "#)]
-
-    pub fn from_json[T: Deserialize](input: &str) -> Result[own T, JsonError]
-        eff() cost(time <= 1, work <= 1, mem = 0)
-    {
+    pub fn from_json[T: Deserialize](input: &str) -> Result[own T, JsonError] eff() cost(time <= 1, work <= 1, mem = 0) {
         __lat_derive_from_json(input, "")
     }
 }
-
 pub mod binary {
     pub enum BinaryError {
-        BufferFull, InvalidValue, DepthLimit, MissingField, DuplicateField,
-        UnknownVariant, InvalidType, UnexpectedEnd, TrailingBytes,
+        BufferFull,
+        InvalidValue,
+        DepthLimit,
+        MissingField,
+        DuplicateField,
+        UnknownVariant,
+        InvalidType,
+        UnexpectedEnd,
+        TrailingBytes,
     }
-
-    #[example(r#"use std::ser::binary::to_bytes;
+    #[example(r"use std::ser::binary::to_bytes;
 
 #[derive(Serialize)]
 pub struct Point { x: u64, y: u64 }
@@ -82,15 +85,11 @@ pub fn main(cap: &Cap[stdio]) -> i64
   bytes.free();
   if n > 0u64 { 0 } else { 1 }
 }
-"#)]
-
-    pub fn to_bytes[T: Serialize](value: &T) -> Result[own Vec[u8], BinaryError]
-        eff() cost(time <= 1, work <= 1, mem = 0)
-    {
+")]
+    pub fn to_bytes[T: Serialize](value: &T) -> Result[own Vec[u8], BinaryError] eff() cost(time <= 1, work <= 1, mem = 0) {
         __lat_derive_to_bytes(value, "")
     }
-
-    #[example(r#"use std::ser::binary::{from_bytes, BinaryError};
+    #[example(r"use std::ser::binary::{from_bytes, BinaryError};
 
 #[derive(Serialize, Deserialize, Free)]
 pub struct Point { x: u64, y: u64 }
@@ -106,11 +105,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
     Err(_e) => 0,
   }
 }
-"#)]
-
-    pub fn from_bytes[T: Deserialize](input: &[u8]) -> Result[own T, BinaryError]
-        eff() cost(time <= 1, work <= 1, mem = 0)
-    {
+")]
+    pub fn from_bytes[T: Deserialize](input: &[u8]) -> Result[own T, BinaryError] eff() cost(time <= 1, work <= 1, mem = 0) {
         __lat_derive_from_bytes(input, "")
     }
 }

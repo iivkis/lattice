@@ -1,14 +1,9 @@
 // The leak that §4.2 forbids: an own parameter that is never consumed.
 // D-27 must diagnose it as E3003/LEAK.
 pub struct Handle {
-  pub fd: u64,
+    pub fd: u64,
 }
-
-pub fn leak(h: own Handle) -> u64
-  requires true
-  ensures true
-  eff() cost(time <= 8, work <= 8, mem = 0)
-{
-  let n = 1;
-  n
+pub fn leak(h: own Handle) -> u64 eff() cost(time <= 8, work <= 8, mem = 0) {
+    let n = 1;
+    n
 }

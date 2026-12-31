@@ -88,6 +88,10 @@ pub struct LayoutEnv {
     /// Generic parameter names corresponding to each struct's type arguments.
     /// Struct layouts use the same closed-instantiation substitution as enums.
     pub struct_generics: BTreeMap<String, Vec<String>>,
+    /// `#[foreign]` opaque handle types (§7.2). A handle has no fields and
+    /// no layout table entry; erasure gives it the one machine word it is
+    /// stored as (`stored_lir_ty`), which is also its C representation.
+    pub foreign: BTreeSet<String>,
 }
 
 impl LayoutEnv {

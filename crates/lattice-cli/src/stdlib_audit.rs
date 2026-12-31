@@ -79,37 +79,20 @@ const ALLOCATING_BUILTINS: &[&str] = &[
     "__lat_str_concat",
 ];
 
-/// Functions whose `#[example]` cannot exist yet, each with the open deviation
-/// that blocks it. An exemption is *named* and counted in the check's detail, so
-/// it stays visible: this is not a whitelist of "do not care".
-const EXAMPLE_BLOCKED: &[(&str, &str)] = &[
-    ("std::search::linear_search", "D-30"),
-    ("std::search::binary_search", "D-30"),
-    ("std::sort::swap_at", "D-30"),
-    ("std::sort::argmin", "D-30"),
-    ("std::sort::selection_sort", "D-30"),
-    // A digest is an `Arr[u8, 32]`, and the length of a returned array does not
-    // survive the call (D-30) while a multi-value return has no cross-module ABI
-    // (D-55): `sha256` is the byte form, `sha256_word` is what a program reads.
-    ("core::hash::sha256", "D-30/D-55"),
-];
+// The six functions that used to be exempt here (the `Arr[u32, n]`
+// search/sort five and `core::hash::sha256`) carry examples since D-30
+// closed: the implicit const generic is substituted at the call site, so a
+// program calling them checks. There is no exemption list any more — a
+// missing example is a missing example.
 
 /// Every public function has an `#[example]` — the §12.4 half that makes
 /// `GET_EXAMPLE` answer for the surface a program actually calls.
 fn example_coverage(functions: &[&Entry]) -> Check {
-    let mut missing: Vec<String> = Vec::new();
-    let mut blocked: Vec<String> = Vec::new();
-    for entry in functions.iter().filter(|e| e.example.is_none()) {
-        let path = entry.path();
-        match EXAMPLE_BLOCKED.iter().find(|(p, _)| *p == path) {
-            // `Arr[u32, n]` cannot be instantiated at a call site (D-30), so a
-            // program that calls this function does not check: the example that
-            // §12.4 wants cannot be written until the const generic is
-            // substituted.
-            Some((_, why)) => blocked.push(format!("{path} ({why})")),
-            None => missing.push(path),
-        }
-    }
+    let missing: Vec<String> = functions
+        .iter()
+        .filter(|e| e.example.is_none())
+        .map(|e| e.path())
+        .collect();
     Check {
         id: "stdlib-examples",
         claim: "every public `core`/`std` function carries an `#[example]` program (§12.4)".into(),
@@ -121,16 +104,8 @@ fn example_coverage(functions: &[&Entry]) -> Check {
                 functions.len(),
                 list(&missing)
             )
-        } else if blocked.is_empty() {
-            format!("{} functions, each with an example", functions.len())
         } else {
-            format!(
-                "{} of {} functions have an example; {} cannot have one yet: {}",
-                functions.len() - blocked.len(),
-                functions.len(),
-                blocked.len(),
-                list(&blocked)
-            )
+            format!("{} functions, each with an example", functions.len())
         },
     }
 }
@@ -171,37 +146,39 @@ fn examples_check(stdlib: &Path, index: &Index) -> Check {
     }
 }
 
-/// `eff(...)` and all three `cost` dimensions are declared. A missing dimension
-/// is a hole in the contract, not a default: §4.7 gives no meaning to an
-/// omitted one.
+/// `eff(...)` is declared, and every cost dimension resolves — explicitly,
+/// or by synthesis (COST-AUTO §4): a missing dimension or a written
+/// `time <= auto` is a derivation the checker owes, not a hole. Whether the
+/// derivation exists is `lat check`'s question (E4008 at a `pub` lib
+/// boundary); this audit, which reads one file at a time, can only count
+/// how much of the library the synthesiser carries, and print the number.
 fn clause_declarations(functions: &[&Entry]) -> Check {
     let mut bad = Vec::new();
+    let mut synthesised = 0usize;
     for entry in functions {
         let mut problems = Vec::new();
         if entry.eff.is_none() {
             problems.push("no `eff(...)`");
         }
         for dim in ["time", "work", "mem"] {
-            if !entry.cost.iter().any(|(d, _)| d == dim) {
-                problems.push(match dim {
-                    "time" => "no `time` bound",
-                    "work" => "no `work` bound",
-                    _ => "no `mem` bound",
-                });
+            match entry.cost.iter().find(|(d, _)| d == dim) {
+                Some((_, text)) if text.trim() == "auto" => synthesised += 1,
+                Some(_) => {}
+                None => synthesised += 1,
             }
         }
         if !problems.is_empty() {
             bad.push(format!("{}: {}", entry.path(), problems.join(", ")));
         }
     }
+    let total = functions.len();
     Check {
         id: "stdlib-clauses",
-        claim: "every public function declares `eff` and `cost(time, work, mem)` (§4.7)".into(),
+        claim: "every public function declares `eff` and resolves `cost(time, work, mem)` — explicitly or by synthesis (§4.7, COST-AUTO §4)".into(),
         ok: bad.is_empty(),
         detail: if bad.is_empty() {
             format!(
-                "{} functions, all with an effect set and a cost triple",
-                functions.len()
+                "{total} functions, all with an effect set and a resolved cost triple ({synthesised} dimensions synthesised)"
             )
         } else {
             format!(
@@ -215,9 +192,10 @@ fn clause_declarations(functions: &[&Entry]) -> Check {
 
 /// How much of the written contract surface says `true`.
 ///
-/// `lat fmt --contracts` materialises the clauses a function left out as `true`
-/// — never stronger than their absence — so the number of clauses says nothing
-/// on its own: a library of 199 `requires true` enforces nothing. This check
+/// `lat fmt --contracts` drops clauses written as `true` — their absence means
+/// the same — so what this counts is what authors actually wrote, and the number
+/// of clauses says nothing on its own: a library of 199 `requires true`
+/// enforces nothing. This check
 /// publishes the share, because that share is the thing to watch while
 /// contracts are being written: it is a *metric with a verdict of "measured"*,
 /// not a policy (no threshold is declared, so none is invented here).
@@ -728,7 +706,7 @@ pub fn is_even(n: u64) -> bool
         // derivation must catch it instead of passing the claim through.
         let src = r#"
 pub fn boxed(n: u64) -> u64
-  eff() cost(time <= 4, work <= 4, mem = 0)
+  eff() cost(time <= 7, work <= 7, mem = 0)
 {
   let b: own Box[u64] = Box::new(n);
   let v = b.take();
@@ -756,7 +734,7 @@ pub fn slow(n: u64) -> u64
 }
 
 pub fn fast(n: u64) -> u64
-  eff() cost(time <= 1, work <= 1, mem = 0)
+  eff() cost(time <= 50, work <= 50, mem = 0)
 {
   slow(n) + 1u64
 }

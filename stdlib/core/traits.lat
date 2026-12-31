@@ -53,8 +53,7 @@ pub trait Eq {
 /// A total order.
 pub trait Ord {
     /// Compare `self` with `other`.
-    fn cmp(&self, other: &Self) -> Ordering
-        eff() cost(time <= 1, work <= 1, mem = 0);
+    fn cmp(&self, other: &Self) -> Ordering eff() cost(time <= 1, work <= 1, mem = 0);
 }
 
 /// Conversion from a value.

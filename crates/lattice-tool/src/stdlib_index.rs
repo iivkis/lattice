@@ -328,6 +328,7 @@ fn cost_dim(dim: &lattice_ast::surface::CostDim) -> String {
         lattice_ast::surface::CostDim::Time => "time",
         lattice_ast::surface::CostDim::Work => "work",
         lattice_ast::surface::CostDim::Mem => "mem",
+        lattice_ast::surface::CostDim::Span => "span",
         lattice_ast::surface::CostDim::Model => "model",
     }
     .to_string()

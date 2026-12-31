@@ -5,12 +5,12 @@
 fn slen(s: &str) -> u64 {
     s.len()
 }
-
 pub fn main() -> i64 {
     let a = slen("hello");
     let b = slen("");
-    let c = slen("a\"b\n");
-    let d = slen(r#"xy"z"#);
+    let c = slen(r#"a"b
+"#);
+    let d = slen("xy\"z");
     let e = "héllo".len();
     // An `own` binding initialized from a literal: `free` has nothing to release
     // (the object is static), and the VM treats it the same way.

@@ -1,7 +1,7 @@
 //! `lat build --target lbc` and `lat run x.latb` (§11.4, §15.2): the producer and
 //! the consumer of the VM's own artifact.
 //!
-//! The payload is the executable LIR program (`docs/BENCH.md` §2.16), so the trust
+//! The payload is the executable LIR program (`docs/perf/BENCH.md` §2.16), so the trust
 //! step is linear: the container decodes it, re-encodes it to prove the bytes are
 //! canonical, recomputes each function's content address, and validates SSA, edges,
 //! types and the aggregate table (`lattice_lir::payload::verify`). The `lir_hash`
@@ -156,10 +156,11 @@ fn an_edited_payload_is_refused_rather_than_run() {
 }
 
 #[test]
-fn a_source_payload_from_an_older_producer_still_runs() {
-    // The payload kind is a property of the payload, not of the container: a
-    // bundle written before this form existed must still load, and then the old
-    // trust step (re-derive both hashes from source) is what runs.
+fn a_source_payload_from_an_older_producer_is_refused() {
+    // No-legacy (D-126): the source payload form was removed. A bundle
+    // whose payload is checked source instead of LIR is refused, not
+    // re-derived through the frontend — `lat build --target lbc` writes
+    // the only form there is.
     let dir = project("legacy", &[]);
     lat(
         &dir,
@@ -167,11 +168,13 @@ fn a_source_payload_from_an_older_producer_still_runs() {
     );
     let bytes = std::fs::read(dir.join("add.latb")).unwrap();
     let mut container = Container::parse(&bytes).expect("parse");
-    container.payload = lattice_vm::container::payload_of_source(PROGRAM);
+    let mut payload = lattice_vm::container::PAYLOAD_VERSION.to_vec();
+    payload.extend_from_slice(PROGRAM.as_bytes());
+    container.payload = payload;
     std::fs::write(dir.join("add.latb"), container.encode()).unwrap();
     let (code, text) = code_and_text(&lat(&dir, &["run", "add.latb"]));
-    assert_eq!(code, 0, "{text}");
-    assert_eq!(text.trim(), "42", "{text}");
+    assert_ne!(code, 0, "{text}");
+    assert!(text.contains("E8001/PAYLOAD"), "{text}");
 }
 
 #[test]

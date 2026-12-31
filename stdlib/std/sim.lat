@@ -1,5 +1,5 @@
 //! `std::sim` — deterministic providers a test can name (SPEC §4.4, §12;
-//! `docs/TESTABILITY.md`).
+//! `docs/design/TESTABILITY.md`).
 //!
 //! A capability in LATTICE is a *permission*: `eff(fs)` needs a reachable
 //! `&Cap[fs]`, and the token is minted by entry injection from the manifest, so
@@ -17,11 +17,13 @@
 //! reaching it needs a `&Cap[k]` the provider is never given.
 //!
 //! What lives here today is what the checker and both executors already run:
-//! providers over scalars (`clock`, `rand`) and a filesystem (`fs::Mem` — size,
-//! directory-ness, "no such file", and the bytes at an offset). A file's content
-//! is an `own Vec[u8]`, so a test declares it and a program reads it. `write`,
-//! `net` and `stdio` are not here yet; that is `DEVIATIONS.md` D-119, not a
-//! silent omission.
+//! providers over scalars (`clock` — fixed, or virtual and advanced by hand;
+//! `rand`) and a filesystem (`fs::Mem` — size, directory-ness, "no such
+//! file", the bytes at an offset, and `write`; `fs::TmpDir` for the empty
+//! table a test fills as it runs; `fs::Trace` recording every call as one
+//! `.latr` line). A file's content is an `own Vec[u8]`, so a test declares it
+//! and a program reads it. `net` and `stdio` are not here yet; that is
+//! `DEVIATIONS.md` D-119, not a silent omission.
 //!
 //! Three limits are worth knowing before reading `fs`: a provider is reached
 //! through a constructor (`mem`, `fixed`, `seeded`) because a program names a
@@ -37,13 +39,12 @@ pub mod clock {
     /// state.
     ///
     /// `#[provider(clock)]` is what makes this the trait a root's
-    /// `provides(clock = …)` may name (`docs/TESTABILITY.md` §2a): the kind and
+    /// `provides(clock = …)` may name (`docs/design/TESTABILITY.md` §2a): the kind and
     /// its trait are associated by declaration, not by spelling.
     #[provider(clock)]
     pub trait Clock {
         /// Nanoseconds since the epoch the provider was created with.
-        fn now_nanos(&self) -> u64
-            eff() cost(time <= 1, work <= 1, mem = 0);
+        fn now_nanos(&self) -> u64 eff() cost(time <= 1, work <= 1, mem = 0);
     }
 
     /// A clock that never moves: every read answers `at`.
@@ -51,17 +52,53 @@ pub mod clock {
     /// This is the provider that makes a time-dependent test reproducible: two
     /// runs answer the same number, and the number is written in the test.
     pub struct Fixed { pub at: u64 }
-
     impl Clock for Fixed {
-        fn now_nanos(&self) -> u64
-            eff() cost(time <= 1, work <= 1, mem = 0)
-        {
+        fn now_nanos(&self) -> u64 eff() cost(time <= 1, work <= 1, mem = 0) {
             self.at
         }
     }
 
+    /// A clock that moves only when told.
+    ///
+    /// `Fixed` answers the same number forever; `Virtual` answers the number
+    /// it was advanced to. There is no auto-advance: a clock that moved on
+    /// its own would be an input the test never wrote down, and a failure
+    /// caused by a reading nobody chose cannot be replayed from the test
+    /// alone (`docs/design/TESTABILITY.md` §6).
+    pub struct Virtual {
+        /// The current reading, in nanoseconds.
+        pub at: u64,
+    }
+    impl Clock for Virtual {
+        fn now_nanos(&self) -> u64 eff() cost(time <= 1, work <= 1, mem = 0) {
+            self.at
+        }
+    }
+    impl Virtual {
+        /// Move the reading forward by `by` and answer the new reading.
+        fn advance(&mut self, by: u64) -> u64 eff() cost(time <= 5, work <= 5, mem = 0) {
+            self.at = self.at + by;
+            self.at
+        }
+    }
+
+    /// A virtual clock at `at`.
+    #[example(r"use std::sim::clock::virtual;
+
+pub fn main() -> i64
+  eff() cost(time <= 16, work <= 16, mem = 0)
+{
+  let mut v = virtual(100u64);
+  let now = v.advance(50u64);
+  if now == 150u64 { 0 } else { 1 }
+}
+")]
+    pub fn virtual(at: u64) -> Virtual requires true ensures true eff() cost(time <= 1, work <= 1, mem = 0) {
+        Virtual { at: at }
+    }
+
     /// A fixed clock at `at`, as a function so a caller need not name the type.
-    #[example(r#"use std::sim::clock::Clock;
+    #[example(r"use std::sim::clock::Clock;
 use std::sim::clock::fixed;
 
 pub fn main() -> i64
@@ -70,12 +107,8 @@ pub fn main() -> i64
   let c = fixed(500u64);
   if c.now_nanos() == 500u64 { 0 } else { 1 }
 }
-"#)]
-    pub fn fixed(at: u64) -> Fixed
-        requires true
-        ensures true
-        eff() cost(time <= 1, work <= 1, mem = 0)
-    {
+")]
+    pub fn fixed(at: u64) -> Fixed requires true ensures true eff() cost(time <= 1, work <= 1, mem = 0) {
         Fixed { at: at }
     }
 }
@@ -88,8 +121,7 @@ pub mod rand {
     #[provider(rand)]
     pub trait Draw {
         /// The next word.
-        fn draw(&mut self) -> u64
-            eff() cost(time <= 8, work <= 8, mem = 0);
+        fn draw(&mut self) -> u64 eff() cost(time <= 9, work <= 9, mem = 0);
     }
 
     /// A xorshift64 tape: a word of state, no allocation, no effect.
@@ -98,11 +130,8 @@ pub mod rand {
     /// gives the same words in the VM, in machine code and natively, which is
     /// what lets a failure be replayed from `(seed, draw count)` alone.
     pub struct Tape { pub state: u64 }
-
     impl Draw for Tape {
-        fn draw(&mut self) -> u64
-            eff() cost(time <= 8, work <= 8, mem = 0)
-        {
+        fn draw(&mut self) -> u64 eff() cost(time <= 9, work <= 9, mem = 0) {
             let x = self.state;
             let y = x ^ (x << 13u64);
             let z = y ^ (y >> 7u64);
@@ -116,23 +145,19 @@ pub mod rand {
     /// because a zero state is a fixed point of the recurrence: `seeded(0)`
     /// answers zero forever, and a test that seeded zero would silently test a
     /// constant.
-    #[example(r#"use std::sim::rand::Draw;
+    #[example(r"use std::sim::rand::Draw;
 use std::sim::rand::seeded;
 
 pub fn main() -> i64
-  eff() cost(time <= 16, work <= 16, mem = 0)
+  eff() cost(time <= 32, work <= 32, mem = 0)
 {
   let mut a = seeded(0u64);
   let mut b = seeded(0u64);
   let d = (a.draw() != b.draw()) || (a.draw() == b.draw());
   if d { 0 } else { 1 }
 }
-"#)]
-    pub fn seeded(seed: u64) -> Tape
-        requires true
-        ensures true
-        eff() cost(time <= 2, work <= 2, mem = 0)
-    {
+")]
+    pub fn seeded(seed: u64) -> Tape requires true ensures true eff() cost(time <= 2, work <= 2, mem = 0) {
         if seed == 0u64 {
             Tape { state: 88172645463325252u64 }
         } else {
@@ -153,11 +178,12 @@ pub fn main() -> i64
 ///
 /// Capacity is in the type: four slots. A file's content is an `own Vec[u8]`, so
 /// its length *is* its size — there is no second place for a size to live and
-/// disagree — and the caller owns what it reads. What `Mem` does not do yet is
-/// *write*: `read_at` answers one byte and `stat` answers the size; a program
-/// that wants the whole file loops, which is what a real read does too. `write`
-/// needs `Mem` to replace a slot it owns, and `sim::fs::Trace`
-/// (`docs/TESTABILITY.md` §4) sits on top of these two methods.
+/// disagree — and the caller owns what it reads. `write` replaces a slot's
+/// content — or claims a free slot for a new name, a slot named `""` being
+/// unoccupied — and answers the new size; `TmpDir` is the empty table a test
+/// fills as it runs, and `Trace` wraps either provider and records every call
+/// it answers as one `.latr` line (`docs/design/TESTABILITY.md` §4), so a test can
+/// assert not only what a program saw but the order it asked in.
 ///
 /// Two shapes below are forced, not chosen, and both are named so the next
 /// change knows what it is looking at:
@@ -198,6 +224,9 @@ pub mod fs {
     /// The answer of a byte read: the byte at that offset, or why not.
     pub type ByteResult = Result[u8, FsErr];
 
+    /// The answer of a write: the new size, or why not.
+    pub type SizeResult = Result[u64, FsErr];
+
     /// One slot of a `Mem` table: a name, what it is, and — for a file — the
     /// bytes the test wrote.
     #[derive(Free)]
@@ -223,20 +252,17 @@ pub fn main() -> i64
   if n == 50 { 0 } else { 1 }
 }
 "#)]
-    pub fn file(name: &str, size: u64) -> Entry
-        requires true
-        ensures true
-        eff() cost(time <= 4 * (size + 1), work <= 4 * (size + 1), mem <= 8 * (size + 1))
-    {
+    pub fn file(name: &str, size: u64) -> Entry requires true ensures true eff() cost(time <= 4 * (size + 1), work <= 4 * (size + 1), mem <= 8 * (size + 1)) {
         file_of(name, 0u8, size)
     }
 
     /// A file called `name` whose `size` bytes are all `byte`.
     ///
-    /// Content is a *pattern* here, not a list: with no array literal convertible
-    /// to a vector, `file_of("a.txt", 0x2au8, 50u64)` is the form a test that
-    /// says "the file is 50 bytes of 0x2A" actually takes — and that is the shape
-    /// most tests of "read the file" have.
+    /// Content is a *pattern* here, not a list: `file_of("a.txt", 0x2au8, 50u64)`
+    /// is the form a test that says "the file is 50 bytes of 0x2A" actually
+    /// takes — and that is the shape most tests of "read the file" have. A test
+    /// that needs exact bytes (a format header, a magic number) takes the list
+    /// form instead: `file_with` below.
     #[example(r#"use std::sim::fs::file_of;
 
 pub fn main() -> i64
@@ -251,11 +277,7 @@ pub fn main() -> i64
   if first == 0x2au8 { 0 } else { 1 }
 }
 "#)]
-    pub fn file_of(name: &str, byte: u8, size: u64) -> Entry
-        requires true
-        ensures true
-        eff() cost(time <= 4 * (size + 1), work <= 4 * (size + 1), mem <= 8 * (size + 1))
-    {
+    pub fn file_of(name: &str, byte: u8, size: u64) -> Entry requires true ensures true eff() cost(time <= 4 * (size + 1), work <= 4 * (size + 1), mem <= 8 * (size + 1)) {
         let mut b: own Vec[u8] = Vec::new();
         let mut i = 0u64;
         while i < size {
@@ -265,11 +287,42 @@ pub fn main() -> i64
         Entry { name: name, is_dir: false, bytes: b }
     }
 
+    /// A file called `name` holding exactly `data` — the list form.
+    ///
+    /// `file_of` answers "the file is 50 bytes of 0x2A"; this answers "the file
+    /// is these bytes". A test that parses a format needs the second: magic
+    /// bytes at known offsets, a length field here, a checksum there — a seed
+    /// corpus entry, not a pattern (the shape fuzzing corpora take: minimal
+    /// valid frames plus a few malformed edges). The caller builds the vector
+    /// (`push` by `push`, or however it computes the bytes); ownership moves
+    /// into the entry, and the size is the vector's length as everywhere here.
+    #[example(r#"use std::sim::fs::file_with;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem <= 32)
+{
+  let mut v: own Vec[u8] = Vec::new();
+  v.push(80u8);
+  v.push(75u8);
+  v.push(3u8);
+  let e = file_with("f.bin", v);
+  let b2 = match e.bytes.get(2) {
+    Option::Some(b) => b,
+    Option::None => 0u8,
+  };
+  e.free();
+  if b2 == 3u8 { 0 } else { 1 }
+}
+"#)]
+    pub fn file_with(name: &str, data: own Vec[u8]) -> Entry requires true ensures true eff() cost(time <= 4, work <= 4, mem = 0) {
+        Entry { name: name, is_dir: false, bytes: data }
+    }
+
     /// A directory called `name`.
     #[example(r#"use std::sim::fs::dir;
 
 pub fn main() -> i64
-  eff() cost(time <= 8, work <= 8, mem <= 8)
+  eff() cost(time <= 16, work <= 16, mem <= 8)
 {
   let e = dir("logs");
   let empty = e.bytes.len() == 0;
@@ -277,29 +330,39 @@ pub fn main() -> i64
   if empty { 0 } else { 1 }
 }
 "#)]
-    pub fn dir(name: &str) -> Entry
-        requires true
-        ensures true
-        eff() cost(time <= 2, work <= 2, mem <= 8)
-    {
+    pub fn dir(name: &str) -> Entry requires true ensures true eff() cost(time <= 2, work <= 2, mem <= 8) {
         let b: own Vec[u8] = Vec::new();
         Entry { name: name, is_dir: true, bytes: b }
     }
 
     /// The filesystem facade a root names with `provides(fs = …)`
-    /// (`docs/TESTABILITY.md` §2a). No method takes `&Cap[fs]`: a provider that
+    /// (`docs/design/TESTABILITY.md` §2a). No method takes `&Cap[fs]`: a provider that
     /// held its own token could reach the real world, which is the one thing the
     /// clause must not buy (§4.4, `E3005/UNPROVIDED`).
+    ///
+    /// The declared bounds are the envelope of the provider impls below
+    /// (`Mem`/`TmpDir`/`Trace`): an impl bound wider than the trait's is
+    /// `E4007/COST_EXCEEDS_TRAIT`, because callers budget against this
+    /// declaration, not against the impl they happen to run (§4.7).
     #[provider(fs)]
     pub trait Fs {
         /// Metadata of `path`, or `FsErr::NotFound`.
-        fn stat(&self, path: &str) -> StatResult
-            eff() cost(time <= 8, work <= 8, mem = 0);
+        ///
+        /// The receivers are `&mut self`: a provider is state, not a view.
+        /// `write` replaces what `read_at` later answers, and a recording
+        /// provider (`Trace`) appends to its log on a read exactly as on a
+        /// write — a call nobody recorded is a call the trace cannot replay.
+        fn stat(&mut self, path: &str) -> StatResult eff() cost(time <= 2Ki, work <= 2Ki, mem <= 1Ki);
 
         /// The byte at `off` in `path`: `FsErr::NotFound` for a name the table
         /// does not have, `IsDir` for a directory, `Eof` past the last byte.
-        fn read_at(&self, path: &str, off: u64) -> ByteResult
-            eff() cost(time <= 8, work <= 8, mem = 0);
+        fn read_at(&mut self, path: &str, off: u64) -> ByteResult eff() cost(time <= 2Ki, work <= 2Ki, mem <= 1Ki);
+
+        /// Replace the content of `path` with `data` and answer the new size.
+        /// A name the table does not have claims a free slot (`Mem`: a slot
+        /// named `""`); with no free slot the answer is `FsErr::NotFound`,
+        /// and a directory answers `FsErr::IsDir`.
+        fn write(&mut self, path: &str, data: &Vec[u8]) -> SizeResult eff() cost(time <= 8 * (data.len() + 200), work <= 8 * (data.len() + 200), mem <= 16 * (data.len() + 80));
     }
 
     /// A directory written down in a test: four slots, named at construction.
@@ -314,24 +377,23 @@ use std::sim::fs::file;
 use std::sim::fs::mem;
 
 pub fn main() -> i64
-  provides(fs = std::sim::fs::Mem)
-  eff(fs) cost(time <= 64, work <= 64, mem <= 32)
-{
-  let m = mem(
+  provides(fs = mem(
     file("a.txt", 50u64),
     file("b.txt", 7u64),
     file("empty.txt", 0u64),
     file("big.txt", 4096u64)
-  );
-  let last = match m.read_at("a.txt", 49u64) {
+  ))
+  eff(fs) cost(time <= 80, work <= 80, mem <= 32)
+{
+  let last = match fs.read_at("a.txt", 49u64) {
     Result::Ok(b) => b,
     _ => 99u8,
   };
-  let past_the_end = match m.read_at("a.txt", 50u64) {
+  let past_the_end = match fs.read_at("a.txt", 50u64) {
     Result::Err(std::sim::fs::FsErr::Eof) => true,
     _ => false,
   };
-  drop_mem(m);
+  drop_mem(fs);
   if last == 0u8 && past_the_end { 0 } else { 1 }
 }
 "#)]
@@ -350,15 +412,17 @@ pub fn main() -> i64
     /// Give back a `Mem` table.
     ///
     /// `Mem` owns four vectors, so it is a one-shot value: a caller that is done
-    /// with it releases it, and this is the name to call. It is a function
-    /// because a program cannot spell a library type — only the `provides` clause
-    /// can, and that is a type position, not an expression.
+    /// with it releases it, and this is the name to call. Since Block 8 the
+    /// `provides` clause carries an expression, so a program can spell this
+    /// value wherever else its type is spellable; the function remains because
+    /// `drop_mem` is the release a materialised `fs` binding is given back
+    /// with, and one name for it keeps the leak check honest.
     #[example(r#"use std::sim::fs::drop_mem;
 use std::sim::fs::file;
 use std::sim::fs::mem;
 
 pub fn main() -> i64
-  eff() cost(time <= 32, work <= 32, mem <= 32)
+  eff() cost(time <= 64, work <= 64, mem <= 32)
 {
   let m = mem(
     file("a.txt", 1u64),
@@ -370,11 +434,7 @@ pub fn main() -> i64
   0
 }
 "#)]
-    pub fn drop_mem(m: own Mem)
-        requires true
-        ensures true
-        eff() cost(time <= 8, work <= 8, mem = 0)
-    {
+    pub fn drop_mem(m: own Mem) requires true ensures true eff() cost(time <= 40, work <= 40, mem = 0) {
         m.free();
     }
 
@@ -404,52 +464,54 @@ pub fn main() -> i64
   if size == 50u64 { 0 } else { 1 }
 }
 "#)]
-    pub fn mem(a: Entry, b: Entry, c: Entry, d: Entry) -> Mem
-        requires true
-        ensures true
-        eff() cost(time <= 4, work <= 4, mem <= 8)
-    {
+    pub fn mem(a: Entry, b: Entry, c: Entry, d: Entry) -> Mem requires true ensures true eff() cost(time <= 4, work <= 4, mem <= 8) {
         Mem { a: a, b: b, c: c, d: d }
     }
-
     impl Fs for Mem {
-        fn stat(&self, path: &str) -> StatResult
-            eff() cost(time <= 16, work <= 16, mem = 0)
-        {
+        fn stat(&mut self, path: &str) -> StatResult eff() cost(time <= 16, work <= 16, mem = 0) {
             if path == self.a.name {
                 Result::Ok(Stat {
-                    size: if self.a.is_dir { 0u64 } else { self.a.bytes.len() as u64 },
-                    is_dir: self.a.is_dir,
+                    size: if self.a.is_dir {
+                        0u64
+                    } else {
+                        self.a.bytes.len() as u64
+                    }, is_dir: self.a.is_dir,
                 })
             } else {
-            if path == self.b.name {
-                Result::Ok(Stat {
-                    size: if self.b.is_dir { 0u64 } else { self.b.bytes.len() as u64 },
-                    is_dir: self.b.is_dir,
-                })
-            } else {
-            if path == self.c.name {
-                Result::Ok(Stat {
-                    size: if self.c.is_dir { 0u64 } else { self.c.bytes.len() as u64 },
-                    is_dir: self.c.is_dir,
-                })
-            } else {
-            if path == self.d.name {
-                Result::Ok(Stat {
-                    size: if self.d.is_dir { 0u64 } else { self.d.bytes.len() as u64 },
-                    is_dir: self.d.is_dir,
-                })
-            } else {
-                                                Result::Err(FsErr::NotFound)
-                                                }
-                                    }
+                if path == self.b.name {
+                    Result::Ok(Stat {
+                        size: if self.b.is_dir {
+                            0u64
+                        } else {
+                            self.b.bytes.len() as u64
+                        }, is_dir: self.b.is_dir,
+                    })
+                } else {
+                    if path == self.c.name {
+                        Result::Ok(Stat {
+                            size: if self.c.is_dir {
+                                0u64
+                            } else {
+                                self.c.bytes.len() as u64
+                            }, is_dir: self.c.is_dir,
+                        })
+                    } else {
+                        if path == self.d.name {
+                            Result::Ok(Stat {
+                                size: if self.d.is_dir {
+                                    0u64
+                                } else {
+                                    self.d.bytes.len() as u64
+                                }, is_dir: self.d.is_dir,
+                            })
+                        } else {
+                            Result::Err(FsErr::NotFound)
                         }
+                    }
+                }
             }
         }
-
-        fn read_at(&self, path: &str, off: u64) -> ByteResult
-            eff() cost(time <= 24, work <= 24, mem = 0)
-        {
+        fn read_at(&mut self, path: &str, off: u64) -> ByteResult eff() cost(time <= 24, work <= 24, mem = 0) {
             if path == self.a.name {
                 if self.a.is_dir {
                     Result::Err(FsErr::IsDir)
@@ -460,41 +522,632 @@ pub fn main() -> i64
                     }
                 }
             } else {
-            if path == self.b.name {
-                if self.b.is_dir {
-                    Result::Err(FsErr::IsDir)
-                } else {
-                    match self.b.bytes.get(off as usize) {
-                        Option::Some(b) => Result::Ok(b),
-                        Option::None => Result::Err(FsErr::Eof),
-                    }
-                }
-            } else {
-            if path == self.c.name {
-                if self.c.is_dir {
-                    Result::Err(FsErr::IsDir)
-                } else {
-                    match self.c.bytes.get(off as usize) {
-                        Option::Some(b) => Result::Ok(b),
-                        Option::None => Result::Err(FsErr::Eof),
-                    }
-                }
-            } else {
-            if path == self.d.name {
-                if self.d.is_dir {
-                    Result::Err(FsErr::IsDir)
-                } else {
-                    match self.d.bytes.get(off as usize) {
-                        Option::Some(b) => Result::Ok(b),
-                        Option::None => Result::Err(FsErr::Eof),
-                    }
-                }
-            } else {
-                                                Result::Err(FsErr::NotFound)
-                                                }
-                                    }
+                if path == self.b.name {
+                    if self.b.is_dir {
+                        Result::Err(FsErr::IsDir)
+                    } else {
+                        match self.b.bytes.get(off as usize) {
+                            Option::Some(b) => Result::Ok(b),
+                            Option::None => Result::Err(FsErr::Eof),
                         }
+                    }
+                } else {
+                    if path == self.c.name {
+                        if self.c.is_dir {
+                            Result::Err(FsErr::IsDir)
+                        } else {
+                            match self.c.bytes.get(off as usize) {
+                                Option::Some(b) => Result::Ok(b),
+                                Option::None => Result::Err(FsErr::Eof),
+                            }
+                        }
+                    } else {
+                        if path == self.d.name {
+                            if self.d.is_dir {
+                                Result::Err(FsErr::IsDir)
+                            } else {
+                                match self.d.bytes.get(off as usize) {
+                                    Option::Some(b) => Result::Ok(b),
+                                    Option::None => Result::Err(FsErr::Eof),
+                                }
+                            }
+                        } else {
+                            Result::Err(FsErr::NotFound)
+                        }
+                    }
+                }
             }
+        }
+        fn write(&mut self, path: &str, data: &Vec[u8]) -> SizeResult eff() cost(time <= 8 * (data.len() + 16), work <= 8 * (data.len() + 16), mem <= 16 * (data.len() + 16)) {
+            if path == self.a.name {
+                if self.a.is_dir {
+                    Result::Err(FsErr::IsDir)
+                } else {
+                    self.a.bytes.clear();
+                    let mut i = 0u64;
+                    while i < data.len() as u64 {
+                        match data.get(i as usize) {
+                            Option::Some(x) => self.a.bytes.push(x),
+                            _ => {},
+                        }
+                        i = i + 1u64;
+                    }
+                    Result::Ok(self.a.bytes.len() as u64)
+                }
+            } else {
+                if path == self.b.name {
+                    if self.b.is_dir {
+                        Result::Err(FsErr::IsDir)
+                    } else {
+                        self.b.bytes.clear();
+                        let mut i = 0u64;
+                        while i < data.len() as u64 {
+                            match data.get(i as usize) {
+                                Option::Some(x) => self.b.bytes.push(x),
+                                _ => {},
+                            }
+                            i = i + 1u64;
+                        }
+                        Result::Ok(self.b.bytes.len() as u64)
+                    }
+                } else {
+                    if path == self.c.name {
+                        if self.c.is_dir {
+                            Result::Err(FsErr::IsDir)
+                        } else {
+                            self.c.bytes.clear();
+                            let mut i = 0u64;
+                            while i < data.len() as u64 {
+                                match data.get(i as usize) {
+                                    Option::Some(x) => self.c.bytes.push(x),
+                                    _ => {},
+                                }
+                                i = i + 1u64;
+                            }
+                            Result::Ok(self.c.bytes.len() as u64)
+                        }
+                    } else {
+                        if path == self.d.name {
+                            if self.d.is_dir {
+                                Result::Err(FsErr::IsDir)
+                            } else {
+                                self.d.bytes.clear();
+                                let mut i = 0u64;
+                                while i < data.len() as u64 {
+                                    match data.get(i as usize) {
+                                        Option::Some(x) => self.d.bytes.push(x),
+                                        _ => {},
+                                    }
+                                    i = i + 1u64;
+                                }
+                                Result::Ok(self.d.bytes.len() as u64)
+                            }
+                        } else {
+                            if self.a.name == "" {
+                                self.a.name = path;
+                                self.a.bytes.clear();
+                                let mut i = 0u64;
+                                while i < data.len() as u64 {
+                                    match data.get(i as usize) {
+                                        Option::Some(x) => self.a.bytes.push(x),
+                                        _ => {},
+                                    }
+                                    i = i + 1u64;
+                                }
+                                Result::Ok(self.a.bytes.len() as u64)
+                            } else {
+                                if self.b.name == "" {
+                                    self.b.name = path;
+                                    self.b.bytes.clear();
+                                    let mut i = 0u64;
+                                    while i < data.len() as u64 {
+                                        match data.get(i as usize) {
+                                            Option::Some(x) => self.b.bytes.push(x),
+                                            _ => {},
+                                        }
+                                        i = i + 1u64;
+                                    }
+                                    Result::Ok(self.b.bytes.len() as u64)
+                                } else {
+                                    if self.c.name == "" {
+                                        self.c.name = path;
+                                        self.c.bytes.clear();
+                                        let mut i = 0u64;
+                                        while i < data.len() as u64 {
+                                            match data.get(i as usize) {
+                                                Option::Some(x) => self.c.bytes.push(x),
+                                                _ => {},
+                                            }
+                                            i = i + 1u64;
+                                        }
+                                        Result::Ok(self.c.bytes.len() as u64)
+                                    } else {
+                                        if self.d.name == "" {
+                                            self.d.name = path;
+                                            self.d.bytes.clear();
+                                            let mut i = 0u64;
+                                            while i < data.len() as u64 {
+                                                match data.get(i as usize) {
+                                                    Option::Some(x) => self.d.bytes.push(x),
+                                                    _ => {},
+                                                }
+                                                i = i + 1u64;
+                                            }
+                                            Result::Ok(self.d.bytes.len() as u64)
+                                        } else {
+                                            Result::Err(FsErr::NotFound)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The empty filesystem: four free slots a test fills as it runs.
+    ///
+    /// `Mem` is the table a test *declares*; `TmpDir` is the one it *builds* —
+    /// a program under test that creates its own files (`write` to a fresh
+    /// name) needs somewhere for them to go, and the test's disk is four
+    /// slots named `""` until a write claims one. The day `Mem` grows past
+    /// four slots this type does not change: what a caller depends on was
+    /// never the table's shape, only that a fresh name can be written.
+    #[derive(Free)]
+    pub struct TmpDir {
+        /// The table underneath.
+        pub inner: Mem,
+    }
+
+    /// An empty `TmpDir`: every slot free.
+    #[example(r#"use std::sim::fs::Fs;
+use std::sim::fs::tmp_dir;
+
+pub fn main() -> i64
+  provides(fs = tmp_dir())
+  eff(fs) cost(time <= 1024, work <= 1024, mem <= 512)
+{
+  let mut data: own Vec[u8] = Vec::new();
+  data.push(7u8);
+  data.push(8u8);
+  let n = match fs.write("a.txt", &data) {
+    Result::Ok(k) => k,
+    Result::Err(_) => 0u64,
+  };
+  let b = match fs.read_at("a.txt", 1u64) {
+    Result::Ok(x) => x,
+    Result::Err(_) => 0u8,
+  };
+  data.free();
+  fs.free();
+  if n == 2u64 && b == 8u8 { 0 } else { 1 }
+}
+"#)]
+    pub fn tmp_dir() -> TmpDir requires true ensures true eff() cost(time <= 32, work <= 32, mem <= 32) {
+        TmpDir {
+            inner: mem(file("", 0u64), file("", 0u64), file("", 0u64), file("", 0u64))
+        }
+    }
+    impl Fs for TmpDir {
+        fn stat(&mut self, path: &str) -> StatResult eff() cost(time <= 16, work <= 16, mem = 0) {
+            self.inner.stat(path)
+        }
+        fn read_at(&mut self, path: &str, off: u64) -> ByteResult eff() cost(time <= 24, work <= 24, mem = 0) {
+            self.inner.read_at(path, off)
+        }
+        fn write(&mut self, path: &str, data: &Vec[u8]) -> SizeResult eff() cost(time <= 8 * (data.len() + 20), work <= 8 * (data.len() + 20), mem <= 16 * (data.len() + 20)) {
+            self.inner.write(path, data)
+        }
+    }
+
+    /// A filesystem provider that records every call it answers.
+    ///
+    /// Each call appends one line of the `.latr` trace format the runtime
+    /// recorder writes (version 3): sequence, capability (`-` — a provider
+    /// holds no token), worker `0`, kind `fs`, payload `-`, the answer
+    /// (`ret`: a size, a byte, or `0` on an error arm), output buffers `-`,
+    /// handle `0`. The header is not known until the last call is answered,
+    /// so `seal` puts it in front: `LATR`, version, the seed `trace` was
+    /// opened with, and the record count. Numbers in a record line are
+    /// zero-padded to twenty digits — the format's reader parses numbers,
+    /// so padding is invisible to it, and a recorder written in either
+    /// language cannot drift on width. A test that wants the order a
+    /// program asked in reads `log`; a failure replayed from the log's
+    /// seed reproduces the provider's answers exactly, because every
+    /// answer was a function of the table.
+    #[derive(Free)]
+    pub struct Trace {
+        /// The provider being recorded.
+        pub inner: TmpDir,
+        /// The log so far; after `seal`, the whole `.latr` text.
+        pub log: own Vec[u8],
+        /// The next sequence number; records start at 1.
+        pub seq: u64,
+        /// The seed `seal` writes into the header.
+        pub seed: u64,
+        /// Whether `seal` has put the header in front already.
+        pub sealed: bool,
+    }
+
+    /// Open a `Trace` over an empty `TmpDir`, recording under `seed`.
+    #[example(r#"use std::sim::fs::Fs;
+use std::sim::fs::trace;
+
+pub fn main() -> i64
+  provides(fs = trace(42u64))
+  eff(fs) cost(time <= 16384, work <= 16384, mem <= 16384)
+{
+  let mut data: own Vec[u8] = Vec::new();
+  data.push(9u8);
+  match fs.write("a.txt", &data) {
+    Result::Ok(_) => {},
+    Result::Err(_) => {},
+  }
+  let size = match fs.stat("a.txt") {
+    Result::Ok(s) => s.size,
+    Result::Err(_) => 0u64,
+  };
+  let n = fs.seal();
+  let head = match fs.log.get(0) {
+    Option::Some(b) => b == 76u8,
+    _ => false,
+  };
+  data.free();
+  fs.free();
+  if size == 1u64 && n == 2u64 && head { 0 } else { 1 }
+}
+"#)]
+    pub fn trace(seed: u64) -> Trace requires true ensures true eff() cost(time <= 40, work <= 40, mem <= 40) {
+        let b: own Vec[u8] = Vec::new();
+        Trace {
+            inner: tmp_dir(), log: b, seq: 1u64, seed: seed, sealed: false
+        }
+    }
+    impl Trace {
+        /// Seal the log: put the `.latr` header in front of the records and
+        /// answer the record count. Idempotent — a second seal changes
+        /// nothing and answers the same count.
+        fn seal(&mut self) -> u64 eff() cost(time <= 16 * (self.log.len() + 64), work <= 16 * (self.log.len() + 64), mem <= 16 * (self.log.len() + 64)) {
+            if self.sealed {
+                self.seq - 1u64
+            } else {
+                let count = self.seq - 1u64;
+                let mut out: own Vec[u8] = Vec::new();
+                out.push(76u8);
+                out.push(65u8);
+                out.push(84u8);
+                out.push(82u8);
+                out.push(9u8);
+                out.push(51u8);
+                out.push(9u8);
+                let mut div = 10000000000000000000u64;
+                let mut q = self.seed;
+                let mut started = false;
+                while div > 0u64 {
+                    match(q / div) % 10u64 {
+                        0u64 => {
+                            if started || div == 1u64 {
+                                out.push(48u8);
+                                started = true;
+                            }
+                        },
+                        1u64 => {
+                            out.push(49u8);
+                            started = true;
+                        },
+                        2u64 => {
+                            out.push(50u8);
+                            started = true;
+                        },
+                        3u64 => {
+                            out.push(51u8);
+                            started = true;
+                        },
+                        4u64 => {
+                            out.push(52u8);
+                            started = true;
+                        },
+                        5u64 => {
+                            out.push(53u8);
+                            started = true;
+                        },
+                        6u64 => {
+                            out.push(54u8);
+                            started = true;
+                        },
+                        7u64 => {
+                            out.push(55u8);
+                            started = true;
+                        },
+                        8u64 => {
+                            out.push(56u8);
+                            started = true;
+                        },
+                        9u64 => {
+                            out.push(57u8);
+                            started = true;
+                        },
+                        _ => {
+                            if started || div == 1u64 {
+                                out.push(48u8);
+                                started = true;
+                            }
+                        },
+                    }
+                    q = q % div;
+                    div = div / 10u64;
+                }
+                out.push(9u8);
+                div = 10000000000000000000u64;
+                q = count;
+                started = false;
+                while div > 0u64 {
+                    match(q / div) % 10u64 {
+                        0u64 => {
+                            if started || div == 1u64 {
+                                out.push(48u8);
+                                started = true;
+                            }
+                        },
+                        1u64 => {
+                            out.push(49u8);
+                            started = true;
+                        },
+                        2u64 => {
+                            out.push(50u8);
+                            started = true;
+                        },
+                        3u64 => {
+                            out.push(51u8);
+                            started = true;
+                        },
+                        4u64 => {
+                            out.push(52u8);
+                            started = true;
+                        },
+                        5u64 => {
+                            out.push(53u8);
+                            started = true;
+                        },
+                        6u64 => {
+                            out.push(54u8);
+                            started = true;
+                        },
+                        7u64 => {
+                            out.push(55u8);
+                            started = true;
+                        },
+                        8u64 => {
+                            out.push(56u8);
+                            started = true;
+                        },
+                        9u64 => {
+                            out.push(57u8);
+                            started = true;
+                        },
+                        _ => {
+                            if started || div == 1u64 {
+                                out.push(48u8);
+                                started = true;
+                            }
+                        },
+                    }
+                    q = q % div;
+                    div = div / 10u64;
+                }
+                out.push(10u8);
+                let mut i = 0u64;
+                while i < self.log.len() as u64 {
+                    match self.log.get(i as usize) {
+                        Option::Some(x) => out.push(x),
+                        _ => {},
+                    }
+                    i = i + 1u64;
+                }
+                self.log.clear();
+                let mut j = 0u64;
+                while j < out.len() as u64 {
+                    match out.get(j as usize) {
+                        Option::Some(x) => self.log.push(x),
+                        _ => {},
+                    }
+                    j = j + 1u64;
+                }
+                out.free();
+                self.sealed = true;
+                count
+            }
+        }
+    }
+    impl Fs for Trace {
+        fn stat(&mut self, path: &str) -> StatResult eff() cost(time <= 2Ki, work <= 2Ki, mem <= 1Ki) {
+            let r = self.inner.stat(path);
+            let ret = match r {
+                Result::Ok(s) => s.size,
+                Result::Err(_) => 0u64,
+            };
+            // one `.latr` line; see the struct's doc for the field order
+            let mut div = 10000000000000000000u64;
+            let mut q = self.seq;
+            while div > 0u64 {
+                match(q / div) % 10u64 {
+                    0u64 => self.log.push(48u8),
+                    1u64 => self.log.push(49u8),
+                    2u64 => self.log.push(50u8),
+                    3u64 => self.log.push(51u8),
+                    4u64 => self.log.push(52u8),
+                    5u64 => self.log.push(53u8),
+                    6u64 => self.log.push(54u8),
+                    7u64 => self.log.push(55u8),
+                    8u64 => self.log.push(56u8),
+                    9u64 => self.log.push(57u8),
+                    _ => self.log.push(48u8),
+                }
+                q = q % div;
+                div = div / 10u64;
+            }
+            self.log.push(9u8);
+            self.log.push(45u8);
+            self.log.push(9u8);
+            self.log.push(48u8);
+            self.log.push(9u8);
+            self.log.push(102u8);
+            self.log.push(115u8);
+            self.log.push(9u8);
+            self.log.push(45u8);
+            self.log.push(9u8);
+            div = 10000000000000000000u64;
+            q = ret;
+            while div > 0u64 {
+                match(q / div) % 10u64 {
+                    0u64 => self.log.push(48u8),
+                    1u64 => self.log.push(49u8),
+                    2u64 => self.log.push(50u8),
+                    3u64 => self.log.push(51u8),
+                    4u64 => self.log.push(52u8),
+                    5u64 => self.log.push(53u8),
+                    6u64 => self.log.push(54u8),
+                    7u64 => self.log.push(55u8),
+                    8u64 => self.log.push(56u8),
+                    9u64 => self.log.push(57u8),
+                    _ => self.log.push(48u8),
+                }
+                q = q % div;
+                div = div / 10u64;
+            }
+            self.log.push(9u8);
+            self.log.push(45u8);
+            self.log.push(9u8);
+            self.log.push(48u8);
+            self.log.push(10u8);
+            self.seq = self.seq + 1u64;
+            r
+        }
+        fn read_at(&mut self, path: &str, off: u64) -> ByteResult eff() cost(time <= 2Ki, work <= 2Ki, mem <= 1Ki) {
+            let r = self.inner.read_at(path, off);
+            let ret = match r {
+                Result::Ok(b) => b as u64,
+                Result::Err(_) => 0u64,
+            };
+            let mut div = 10000000000000000000u64;
+            let mut q = self.seq;
+            while div > 0u64 {
+                match(q / div) % 10u64 {
+                    0u64 => self.log.push(48u8),
+                    1u64 => self.log.push(49u8),
+                    2u64 => self.log.push(50u8),
+                    3u64 => self.log.push(51u8),
+                    4u64 => self.log.push(52u8),
+                    5u64 => self.log.push(53u8),
+                    6u64 => self.log.push(54u8),
+                    7u64 => self.log.push(55u8),
+                    8u64 => self.log.push(56u8),
+                    9u64 => self.log.push(57u8),
+                    _ => self.log.push(48u8),
+                }
+                q = q % div;
+                div = div / 10u64;
+            }
+            self.log.push(9u8);
+            self.log.push(45u8);
+            self.log.push(9u8);
+            self.log.push(48u8);
+            self.log.push(9u8);
+            self.log.push(102u8);
+            self.log.push(115u8);
+            self.log.push(9u8);
+            self.log.push(45u8);
+            self.log.push(9u8);
+            div = 10000000000000000000u64;
+            q = ret;
+            while div > 0u64 {
+                match(q / div) % 10u64 {
+                    0u64 => self.log.push(48u8),
+                    1u64 => self.log.push(49u8),
+                    2u64 => self.log.push(50u8),
+                    3u64 => self.log.push(51u8),
+                    4u64 => self.log.push(52u8),
+                    5u64 => self.log.push(53u8),
+                    6u64 => self.log.push(54u8),
+                    7u64 => self.log.push(55u8),
+                    8u64 => self.log.push(56u8),
+                    9u64 => self.log.push(57u8),
+                    _ => self.log.push(48u8),
+                }
+                q = q % div;
+                div = div / 10u64;
+            }
+            self.log.push(9u8);
+            self.log.push(45u8);
+            self.log.push(9u8);
+            self.log.push(48u8);
+            self.log.push(10u8);
+            self.seq = self.seq + 1u64;
+            r
+        }
+        fn write(&mut self, path: &str, data: &Vec[u8]) -> SizeResult eff() cost(time <= 8 * (data.len() + 200), work <= 8 * (data.len() + 200), mem <= 16 * (data.len() + 80)) {
+            let r = self.inner.write(path, data);
+            let ret = match r {
+                Result::Ok(n) => n,
+                Result::Err(_) => 0u64,
+            };
+            let mut div = 10000000000000000000u64;
+            let mut q = self.seq;
+            while div > 0u64 {
+                match(q / div) % 10u64 {
+                    0u64 => self.log.push(48u8),
+                    1u64 => self.log.push(49u8),
+                    2u64 => self.log.push(50u8),
+                    3u64 => self.log.push(51u8),
+                    4u64 => self.log.push(52u8),
+                    5u64 => self.log.push(53u8),
+                    6u64 => self.log.push(54u8),
+                    7u64 => self.log.push(55u8),
+                    8u64 => self.log.push(56u8),
+                    9u64 => self.log.push(57u8),
+                    _ => self.log.push(48u8),
+                }
+                q = q % div;
+                div = div / 10u64;
+            }
+            self.log.push(9u8);
+            self.log.push(45u8);
+            self.log.push(9u8);
+            self.log.push(48u8);
+            self.log.push(9u8);
+            self.log.push(102u8);
+            self.log.push(115u8);
+            self.log.push(9u8);
+            self.log.push(45u8);
+            self.log.push(9u8);
+            div = 10000000000000000000u64;
+            q = ret;
+            while div > 0u64 {
+                match(q / div) % 10u64 {
+                    0u64 => self.log.push(48u8),
+                    1u64 => self.log.push(49u8),
+                    2u64 => self.log.push(50u8),
+                    3u64 => self.log.push(51u8),
+                    4u64 => self.log.push(52u8),
+                    5u64 => self.log.push(53u8),
+                    6u64 => self.log.push(54u8),
+                    7u64 => self.log.push(55u8),
+                    8u64 => self.log.push(56u8),
+                    9u64 => self.log.push(57u8),
+                    _ => self.log.push(48u8),
+                }
+                q = q % div;
+                div = div / 10u64;
+            }
+            self.log.push(9u8);
+            self.log.push(45u8);
+            self.log.push(9u8);
+            self.log.push(48u8);
+            self.log.push(10u8);
+            self.seq = self.seq + 1u64;
+            r
         }
     }
 }

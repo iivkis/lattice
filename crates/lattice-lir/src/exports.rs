@@ -7,6 +7,7 @@
 use crate::erase::{definitely_erased_type, stored_lir_ty, EraseOptions};
 use crate::layout::{Layout, LayoutEnv, Repr};
 use crate::lir::{multi_return_layout, LirFn, LirTy};
+use lattice_ast::core::FloatTy;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A field in the C representation of an exported aggregate.
@@ -142,7 +143,8 @@ pub fn result_struct(symbol: &str, rets: &[LirTy]) -> Option<CStruct> {
     // array declarator and use the same byte layout as `llvm_c_ty`.
     fn unsupported_field(ty: &LirTy) -> bool {
         match ty {
-            LirTy::Unit | LirTy::Erased | LirTy::Float { bits: 16 } => true,
+            LirTy::Unit | LirTy::Erased => true,
+            LirTy::Float { kind } => matches!(kind, FloatTy::F16 | FloatTy::BF16),
             LirTy::Arr { elem, .. } | LirTy::Ptr { to: elem, .. } => unsupported_field(elem),
             _ => false,
         }

@@ -8,7 +8,8 @@ use lattice_ast::core::{ArithMode, CertRef, CoreProgram, Op};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::manifest::DEFAULT_LOCAL_CONTEXT;
 use lattice_ast::Span;
-use lattice_core::cert_check::{check_proof, LemmaFact, LemmaTable};
+use lattice_core::cert_check::{check_proof, LemmaFact, LemmaTable, ProofCert};
+use lattice_core::Goal;
 use lattice_expand::check::{expand_module, ExpandConfig, Expansion};
 use lattice_expand::gates::CrateShape;
 use lattice_expand::lower::{ObligationKind, ObligationRequest};
@@ -34,6 +35,25 @@ pub struct Analyzed {
     /// frontend does not run at all. `core` is empty for such an input, and the
     /// commands that read source refuse it rather than print an empty program.
     pub artifact: Option<lattice_lir::LirProgram>,
+    /// Obligations discharged and attached to a Core instruction during
+    /// analysis — the receipts `lat build --target lbc` writes into the
+    /// bundle's certificate section (§11.4, D-96), so a reader without the
+    /// Core program re-checks the discharges instead of trusting them.
+    pub discharged: Vec<DischargedObligation>,
+    /// The lemma facts certificates were re-checked against, for the same bundle.
+    pub lemma_facts: Vec<LemmaFact>,
+}
+
+/// One discharged obligation, retained for the certificate bundle.
+/// `cert_hash` is the `CertRef` hash the Core instruction carries, which is
+/// how the producer pairs a receipt to its LIR site through the instance
+/// Core — by content, never by name.
+pub struct DischargedObligation {
+    pub obligation: u32,
+    pub kind: String,
+    pub goal: Goal,
+    pub cert: ProofCert,
+    pub cert_hash: String,
 }
 
 impl Analyzed {
@@ -61,6 +81,7 @@ impl Analyzed {
         let monomorphised = lattice_expand::monomorphise::monomorphise_for_execution(
             &expansion.lowered.funcs,
             &expansion.types,
+            &expansion.lowered.some_solved,
         );
         (
             CoreProgram {
@@ -136,6 +157,13 @@ pub fn layout_env(expansion: &Expansion) -> LayoutEnv {
                     .or_insert_with(|| s.generic_arities.clone());
             }
         }
+    }
+    // Foreign handles (§7.2, D-105): bare and qualified spellings, so
+    // erasure finds them however a signature wrote the type.
+    for name in expansion.types.foreign.keys() {
+        layout.foreign.insert(name.clone());
+        let bare = name.rsplit("::").next().unwrap_or(name);
+        layout.foreign.insert(bare.to_string());
     }
     layout
 }
@@ -265,11 +293,14 @@ pub struct Options {
     pub budget_steps: u64,
     /// `[solver] local_context`: how many facts one obligation may be built
     /// over. Past this the obligation is refused with the place to split it,
-    /// before the solver is asked (D-72, §3.3 of `docs/DIRECTION.md`).
+    /// before the solver is asked (D-72, §3.3 of `docs/design/DIRECTION.md`).
     pub local_context: usize,
     /// `[quality] type_budget`: the token budget of §8 `E7014/TYPE_BLOAT`
-    /// (`docs/TYPES.md` §3 B).
+    /// (`docs/design/TYPES.md` §3 B).
     pub type_budget: usize,
+    /// `[quality] providers = "strict"`: roots must provide every kind they
+    /// transitively need (`E3005/UNPROVIDED` otherwise).
+    pub providers_strict: bool,
     /// `--triple T`, already parsed: the target whose facts `#[cfg]` evaluates
     /// against (§3.2). `None` means the host facts (`linux`/`x86_64`). The CLI
     /// rejects a malformed triple as a usage error, so nothing here needs to.
@@ -290,6 +321,7 @@ impl Default for Options {
             budget_steps: 20_000,
             local_context: DEFAULT_LOCAL_CONTEXT,
             type_budget: lattice_ast::manifest::TYPE_BUDGET,
+            providers_strict: false,
             facts: None,
             externs: None,
         }
@@ -330,6 +362,8 @@ fn analyze_inner(path: &str, src: &str, opts: &Options) -> Analyzed {
             expansion: None,
             bundle_caps: None,
             artifact: None,
+            discharged: Vec::new(),
+            lemma_facts: Vec::new(),
         };
     }
     let facts = opts
@@ -345,6 +379,7 @@ fn analyze_inner(path: &str, src: &str, opts: &Options) -> Analyzed {
             shape: opts.shape,
             facts,
             type_budget: opts.type_budget,
+            providers_strict: opts.providers_strict,
             ..ExpandConfig::default()
         },
     );
@@ -354,16 +389,20 @@ fn analyze_inner(path: &str, src: &str, opts: &Options) -> Analyzed {
     // becomes an E4002/E4003/E4004-family diagnostic carrying its CE (§15).
     // Non-arithmetic certificates are re-checked independently of the solver.
     let mut lemmas = LemmaTable::default();
+    let mut lemma_facts: Vec<LemmaFact> = Vec::new();
     for (name, laws) in &ex.types.diff_laws {
-        lemmas.add(LemmaFact {
+        let fact = LemmaFact {
             name: name.clone(),
             params: Vec::new(),
             requires: Vec::new(),
             ensures: Vec::new(),
             monoid_ensures: laws.clone(),
-        });
+        };
+        lemmas.add(fact.clone());
+        lemma_facts.push(fact);
     }
     let mut proved = Vec::new();
+    let mut discharged: Vec<DischargedObligation> = Vec::new();
     let mut traps = Vec::new();
     for req in &ex.lowered.reqs {
         if let Some(proof) = &req.proof {
@@ -428,19 +467,23 @@ fn analyze_inner(path: &str, src: &str, opts: &Options) -> Analyzed {
         {
             if let Some(region) = function.regions.iter_mut().find(|r| r.id == site.region) {
                 if let Some(instruction) = region.instrs.get_mut(site.instr) {
-                    instruction.cert = Some(CertRef::new(
+                    let cert_hash = lattice_ast::hash::hash_str(&format!(
+                        "{}:{}:{:?}:{}:{:?}",
+                        req.function,
                         req.id,
-                        proof.kind(),
-                        lattice_ast::hash::hash_str(&format!(
-                            "{}:{}:{:?}:{}:{:?}",
-                            req.function,
-                            req.id,
-                            req.kind,
-                            req.goal.cert_seed(),
-                            proof
-                        ))
-                        .to_string(),
-                    ));
+                        req.kind,
+                        req.goal.cert_seed(),
+                        proof
+                    ))
+                    .to_string();
+                    instruction.cert = Some(CertRef::new(req.id, proof.kind(), cert_hash.clone()));
+                    discharged.push(DischargedObligation {
+                        obligation: req.id,
+                        kind: proof.kind().to_string(),
+                        goal: req.goal.clone(),
+                        cert: proof.clone(),
+                        cert_hash,
+                    });
                 }
             }
         }
@@ -503,6 +546,8 @@ fn analyze_inner(path: &str, src: &str, opts: &Options) -> Analyzed {
         expansion: Some(ex),
         bundle_caps: None,
         artifact: None,
+        discharged,
+        lemma_facts,
     }
 }
 
@@ -633,70 +678,12 @@ fn nonlocal_diagnostic(req: &ObligationRequest, budget: usize) -> Diagnostic {
 }
 
 /// Turn a solver's `&'static str` code into the enum, defaulting to `E4002`
-/// because a rejection with an unknown label is still a failed proof.
+/// because a rejection with an unknown label is still a failed proof. The
+/// string-to-variant table itself lives in `lattice_ast::diag` next to the
+/// taxonomy it inverts (`ErrorCode::from_code_str`), so this file spells no
+/// code strings — which is also what lets the audit scan this crate.
 fn error_code(code: &str) -> ErrorCode {
-    use ErrorCode::*;
-    match code {
-        "E1001" => Lex,
-        "E1002" => Parse,
-        "E1003" => Macro,
-        "E1004" => Name,
-        "E1005" => Cfg,
-        "E1006" => Package,
-        "E2001" => Type,
-        "E2002" => NotCopy,
-        "E2003" => NotPodCabi,
-        "E2004" => Exhaustive,
-        "E2005" => NotSend,
-        "E2006" => NotSync,
-        "E2007" => MutBorrow,
-        "E2008" => Derive,
-        "E3001" => DoubleConsume,
-        "E3002" => Borrow,
-        "E3003" => Leak,
-        "E3004" => SecretLeak,
-        "E3005" => Capability,
-        "E3006" => LockOrder,
-        "E3007" => Concurrency,
-        "E3009" => Cleanup,
-        "E4001" => Contract,
-        "E4003" => Assert,
-        "E4004" => Bounds,
-        "E4005" => Termination,
-        "E4006" => Separation,
-        "E4007" => Cost,
-        "E4008" => CostUnderivable,
-        "E5001" => RawEscape,
-        "E5002" => FfiBoundary,
-        "E5003" => HeaderMismatch,
-        "E5004" => Shim,
-        "E5005" => Backend,
-        "E5006" => Erasure,
-        "E6001" => ChorLocality,
-        "E6002" => ChorKoc,
-        "E6003" => ChorShape,
-        "E6004" => DiffTarget,
-        "E7001" => DeadDecl,
-        "E7002" => UselessValue,
-        "E7003" => Hollow,
-        "E7004" => VacuousWrapper,
-        "E7005" => ExternInApp,
-        "E7006" => Clone,
-        "E7007" => SchemaCoupling,
-        "E7008" => LossyError,
-        "E7009" => PrimitiveObsession,
-        "E7010" => UnreachableArm,
-        "E7012" => Disconnected,
-        "E7013" => TrapSite,
-        "E7014" => TypeForm,
-        "E8001" => Bundle,
-        "E8002" => RuntimeCap,
-        "E8003" => LatrTooOld,
-        "E8004" => Lock,
-        "E8005" => Vendor,
-        "E8006" => Fetch,
-        _ => Proof,
-    }
+    ErrorCode::from_code_str(code).unwrap_or(ErrorCode::Proof)
 }
 
 /// Sort into §15.1.1 precedence: `E1 → E5(bind) → E2 → E3 → E4 → E6 → E7 →

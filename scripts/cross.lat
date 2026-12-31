@@ -1,42 +1,27 @@
 /// The differential check in one file (D-70): every test here must give the same
 /// verdict in the VM and natively. Three runtimes, because they fail differently —
 /// pure arithmetic, the owned-string runtime, and the owned-vector runtime.
-
 #[test]
-pub fn arithmetic() -> bool
-  requires true
-  ensures true
-  eff() cost(time <= 6, work <= 6, mem = 0)
-{
-  let a = 3u64;
-  let b = 4u64;
-  (a + b) * 2u64 == 14u64 && (a * b) / 2u64 == 6u64
+pub fn arithmetic() -> bool eff() cost(time <= 6, work <= 6, mem = 0) {
+    let a = 3u64;
+    let b = 4u64;
+    (a + b) * 2u64 == 14u64 && (a * b) / 2u64 == 6u64
 }
-
 #[test]
-pub fn text() -> bool
-  requires true
-  ensures true
-  eff() cost(time <= 8, work <= 8, mem = 0)
-{
-  let mut s: own String = String::new();
-  s.push_str("ab");
-  let length = s.len();
-  s.free();
-  length == 2u64
+pub fn text() -> bool eff() cost(time <= 8, work <= 8, mem = 0) {
+    let mut s: own String = String::new();
+    s.push_str("ab");
+    let length = s.len();
+    s.free();
+    length == 2u64
 }
-
 #[test]
-pub fn bytes() -> bool
-  requires true
-  ensures true
-  eff() cost(time <= 8, work <= 8, mem = 0)
-{
-  let mut v: own Vec[u64] = Vec::new();
-  v.push(1u64);
-  v.push(2u64);
-  v.push(3u64);
-  let length = v.len();
-  v.free();
-  length == 3u64
+pub fn bytes() -> bool eff() cost(time <= 8, work <= 8, mem = 0) {
+    let mut v: own Vec[u64] = Vec::new();
+    v.push(1u64);
+    v.push(2u64);
+    v.push(3u64);
+    let length = v.len();
+    v.free();
+    length == 3u64
 }

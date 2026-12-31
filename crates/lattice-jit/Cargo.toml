@@ -3,7 +3,7 @@ name = "lattice-jit"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "A baseline code generator for lattice-vm's unboxed integer chains (docs/JIT.md)"
+description = "A baseline code generator for lattice-vm's unboxed integer chains (docs/perf/JIT.md)"
 
 [dependencies]
 

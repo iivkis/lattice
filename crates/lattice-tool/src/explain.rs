@@ -4,7 +4,7 @@
 //! *for*, because that is reference knowledge, not a property of one program.
 //! An LLM (or a person) reading `E3002/BORROW_ESCAPE` needs the same two things
 //! every time: what the checker is enforcing, and the moves that satisfy it.
-//! That knowledge lives here, once, and is published as `docs/DIAGNOSTICS.md`
+//! That knowledge lives here, once, and is published as `docs/tools/DIAGNOSTICS.md`
 //! (checked against this table by `crates/lattice-cli/tests/docs.rs`) and as the
 //! MCP `EXPLAIN` tool.
 //!
@@ -30,7 +30,7 @@ const fn e(code: ErrorCode, means: &'static str, fix: &'static str) -> Entry {
 pub const TABLE: &[Entry] = &[
     e(ErrorCode::Lex, "the source is not tokenisable: invalid UTF-8, a malformed number, or a reserved name used as a normal one.", "fix the character or literal; a reserved word cannot name an item."),
     e(ErrorCode::Parse, "the grammar rejects the text: a decision point of §3.1, an unknown attribute, or a bad `extern` ABI string.", "read the reported token: the message names the construct that was expected there."),
-    e(ErrorCode::Macro, "a macro invocation does not expand to parsable items, or expansions nest past the depth limit.", "make the expansion produce whole items; pass a smaller token tree when the depth is the problem."),
+    e(ErrorCode::Macro, "a surface invocation does not expand to parsable items, or expansions nest past the depth limit.", "make the expansion produce whole items; pass a smaller token tree when the depth is the problem."),
     e(
         ErrorCode::Name,
         "a name is unknown, ambiguous, shadowing a primitive or a core name, or names an item \
@@ -40,7 +40,7 @@ pub const TABLE: &[Entry] = &[
     ),
     e(ErrorCode::Cfg, "`#[cfg]` asks about a fact this build does not define.", "add the fact to `[features]` in `lat.toml` or drop the guard."),
     e(ErrorCode::Package, "a package operation cannot be completed: module missing, version conflict, unsupported edition.", "`lat mod why <module>` shows the requirement chain, then adjust `[dependencies]`."),
-    e(ErrorCode::Type, "two types are not the same, or a type is uninhabited where a value is needed.", "make the expected type explicit (`let x: T = …`); `lat view --core` shows the inferred types."),
+    e(ErrorCode::Type, "two types are not the same, a type is uninhabited where a value is needed, or a closed existential `any T` would need an open implementation set (`OPEN_SET`, D-118 §3A).", "make the expected type explicit (`let x: T = …`); `lat view --core` shows the inferred types. For `OPEN_SET`: use `some T` (a hidden, monomorphised parameter), or keep every implementor of `T` in the program and never load one through `bind`."),
     e(ErrorCode::NotCopy, "a non-`Copy` value is copied: a `own` binding, a resource, or a `&mut`.", "move it instead of copying, or take `&T`/`&mut T` where the value is only read/mutated."),
     e(ErrorCode::NotPodCabi, "a `repr`/`#[export]`/bind position requires `Pod` or `CAbi` and the type is not.", "give the type `#[repr(\"C\")]` and only `Pod` fields, or move it out of the C surface."),
     e(ErrorCode::Exhaustive, "a `match` does not cover every variant of the scrutinee.", "add the missing arms, or a final `_ => …` if the default is genuinely the intent."),
@@ -64,12 +64,22 @@ pub const TABLE: &[Entry] = &[
     e(ErrorCode::Separation, "a region interval overlaps where it must be separate, or an `Mmio`/region bound is missing.", "make the intervals disjoint, or declare the region the access belongs to."),
     e(
         ErrorCode::Cost,
-        "one rule is implemented, `COST_UNBOUNDED`: a declared `time`/`work` bound \
-         that does not grow with a parameter the body loops over (or recurses on). The \
-         inferred-vs-declared comparison and `FP_UNCERTIFIED` are not (§4.7, D-109).",
+        "three rules are implemented. `COST_UNBOUNDED`: a declared `time`/`work` \
+         bound that does not grow with a parameter the body loops over (or recurses \
+         on). `COST_UNDERDECLARED` (D-01): a constant `time`/`work` bound below the \
+         cheapest execution of the lowered body in §4.7 weighted Core operations, \
+         calls substituted with inferred minima. `COST_BELOW_DERIVED` (D-135): a \
+         literal bound below the bound the body derives, judged only where that \
+         derivation is exact — a straight-line body with exact callees; elsewhere \
+         the derivation is an upper estimate and a tighter declaration may still be \
+         true. Symbolic bounds and `mem` peaks are otherwise not measured; \
+         `FP_UNCERTIFIED` is not issued (§4.7, D-109).",
         "name the parameter in the bound (`cost(time <= n, …)`), or make the trip count \
-         a constant; a `requires` mentioning the parameter leaves the question to the \
-         solver (`E4002`).",
+         a constant; a `requires` mentioning the parameter leaves the growth \
+         question to the solver (`E4002`). For `COST_UNDERDECLARED`: raise the \
+         bound to at least the stated minimum, or simplify the body. For \
+         `COST_BELOW_DERIVED`: take the derived bound (`<= auto`) or make the \
+         worst path cheaper.",
     ),
     e(ErrorCode::CostUnderivable, "the cost of an operation cannot be derived at all.", "use an operation with a cost model, or declare the cost of the callee."),
     e(ErrorCode::RawEscape, "§7.1 surface is used where it is not allowed, or not implemented in this build.", "remove the raw operation; reach the bytes through an `extern \"C\"` bind or a stdlib type."),
@@ -111,7 +121,7 @@ pub fn entry(code: ErrorCode) -> &'static Entry {
         .expect("every code in `ErrorCode::ALL` has an entry")
 }
 
-/// `docs/DIAGNOSTICS.md`'s table, generated from [`TABLE`] and compared with
+/// `docs/tools/DIAGNOSTICS.md`'s table, generated from [`TABLE`] and compared with
 /// the document by `crates/lattice-cli/tests/docs.rs`, so the two cannot drift.
 pub fn markdown() -> String {
     let mut out = String::from(

@@ -1,4 +1,4 @@
-//! The §15.2 inventory (`docs/cli-inventory.md`) is measured, not described.
+//! The §15.2 inventory (`docs/tools/cli-inventory.md`) is measured, not described.
 //!
 //! Every row of that file is one assertion here: a command or flag the document
 //! calls *present* has to work, and one it calls *absent* has to be rejected
@@ -44,7 +44,7 @@ pub fn t_add() -> bool
 }
 "#;
 
-const DOC: &str = include_str!("../../../docs/cli-inventory.md");
+const DOC: &str = include_str!("../../../docs/tools/cli-inventory.md");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Cmd {
@@ -65,12 +65,12 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("init", Cmd::Partial),
     ("check", Cmd::Present),
     ("run", Cmd::Partial),
-    ("verify-bundle", Cmd::Partial),
+    ("verify-bundle", Cmd::Present),
     ("build", Cmd::Partial),
     ("test", Cmd::Partial),
     ("conformance", Cmd::Partial),
     ("audit-repo", Cmd::Partial),
-    ("doc", Cmd::Partial),
+    ("doc", Cmd::Present),
     ("mcp", Cmd::Partial),
     ("lsp", Cmd::Partial),
     ("replay", Cmd::Partial),
@@ -141,7 +141,7 @@ fn the_categories_are_a_partition() {
     let present = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Present).count();
     let partial = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Partial).count();
     let absent = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Absent).count();
-    assert_eq!((present, partial, absent), (3, 13, 0), "command partition");
+    assert_eq!((present, partial, absent), (5, 11, 0), "command partition");
     assert_eq!(present + partial + absent, cmds);
 
     assert_eq!(FLAGS.len(), 34, "§15.2 mentions 34 command+flag pairs");
@@ -161,14 +161,14 @@ fn the_categories_are_a_partition() {
 
     // The prose states exactly these numbers.
     for line in [
-        format!("| есть | **{present}** | `check`, `view`, `hash` |"),
-        format!("| частично | **{partial}** | `init`, `run`, `verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`, `lsp`, `mod`, `replay`, `conformance` |"),
+        format!("| есть | **{present}** | `check`, `view`, `hash`, `verify-bundle`, `doc` |"),
+        format!("| частично | **{partial}** | `init`, `run`, `build`, `test`, `audit-repo`, `format`, `mcp`, `lsp`, `mod`, `replay`, `conformance` |"),
         format!("| нет | **{absent}** | — |"),
         format!("**есть {f_present}**, **заглушка {f_stub}**, **нет {f_absent}**"),
     ] {
         assert!(
             DOC.contains(&line),
-            "docs/cli-inventory.md does not state `{line}`"
+            "docs/tools/cli-inventory.md does not state `{line}`"
         );
     }
 }

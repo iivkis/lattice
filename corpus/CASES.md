@@ -7,7 +7,7 @@ below. A clean result and a rejection are both useful: they pin the behaviour
 that must not change silently.
 
 The normative §14 programs remain in
-[`docs/LATTICE_v3.0.6_SPEC.md`](../docs/LATTICE_v3.0.6_SPEC.md). The integration
+[`docs/spec/LATTICE_v3.0.6_SPEC.md`](../docs/spec/LATTICE_v3.0.6_SPEC.md). The integration
 test `crates/lattice-cli/tests/normative_examples.rs` extracts their current
 `lat` blocks directly from that document and records the current frontend
 verdict. For the policy-root convention only, the test adds root `pub` in memory;
@@ -27,7 +27,7 @@ No result here is a §16 conformance claim.
 | 14.8 `clean_users_service` | `E3005/CAP_MISSING` |
 | 14.9 `telegram_bot_step` | clean |
 | 14.10 `sqlite_zero_unsafe_basis` | `unchecked` (the frontend accepts it; the §7.2 preflight cannot match a real `sqlite3.h` here — D-02/D-08) |
-| 14.11 | `E1002` (current parser gap) |
+| 14.11 | `E1002:ASYNC_REMOVED` (surface removed, D-104) |
 | 14.12 | `E1002` (current parser gap) |
 
 §14.10a is an extension fragment inside `mod sql` of §14.10, not a standalone
@@ -54,8 +54,10 @@ supported; it never restores an old fixture to make a check pass.
 | `derived_body.lat` | clean | `derived;` — the body is the term `ensures ret == e` defines |
 | `derived_undefined.lat` | `E4001/DERIVED_UNDEFINED` (**correct**) | a relation (`ret >= x`) never determines a body |
 | `derived_ambiguous.lat` | `E4001/DERIVED_AMBIGUOUS` (**correct**) | two definitions would make the body a choice |
-| `cost_unbounded.lat` | `E4007/COST_UNBOUNDED` (**correct, D-109**) | `cost(time <= 1, work <= 1)` over a loop on `n` is false for a large enough `n`; the same file's `sum_ok` with `time <= n` is clean |
+| `cost_unbounded.lat` | `E4007/COST_UNBOUNDED` (**correct, D-109**) | `cost(time <= 2, work <= 2)` over a loop on `n` is false for a large enough `n` (2, not 1: `<= 1` also draws the D-01 minimum rule); the same file's `sum_ok` with `time <= n` is clean |
 | `derived_spec_term.lat` | `E4001/DERIVED_BODY` (**correct**) | `old(..)` names the pre-state; a body cannot return it |
+| `iterate_form.lat` | clean (D-119 Block 6) | `for x in &v` desugars to the range fold; the `own` vector is borrowed, not consumed |
+| `iterate_computed_head.lat` | `E1002` (**correct**, D-119 Block 6) | a computed collection head would re-evaluate per iteration; bind it with `let` |
 
 Run the pinned checks with:
 

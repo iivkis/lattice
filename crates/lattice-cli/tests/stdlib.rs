@@ -25,6 +25,29 @@ fn stdout(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).to_string()
 }
 
+/// Files exempt from the standalone `lat check` sweep below, each named
+/// with its reason (the audit's `EXAMPLE_BLOCKED` pattern):
+///
+/// * `net.lat` (std) holds spawn-target workers only. Their
+///   `recv`/`send` suspend, which is legal solely inside a segmented
+///   entry, and a library file contains no spawn sites to segment them
+///   — by design (§8: only entries and spawn targets segment). The
+///   bodies are checked where they are legal: the `#[example]` programs
+///   spawn them (audit + `stdlib_link`), and `reactor_driver` runs them
+///   on the fake reactor and both native backends.
+const STANDALONE_CHECK_EXEMPT: &[&str] = &["net.lat"];
+
+fn standalone_checked(layer: &str) -> Vec<PathBuf> {
+    library_files(layer)
+        .into_iter()
+        .filter(|f| {
+            !STANDALONE_CHECK_EXEMPT
+                .iter()
+                .any(|name| f.file_name().map(|n| n == *name).unwrap_or(false))
+        })
+        .collect()
+}
+
 fn library_files(layer: &str) -> Vec<PathBuf> {
     let dir = workspace().join("stdlib").join(layer);
     let mut out: Vec<PathBuf> = std::fs::read_dir(&dir)
@@ -53,7 +76,7 @@ fn every_core_file_checks() {
 
 #[test]
 fn every_std_file_checks() {
-    let files = library_files("std");
+    let files = standalone_checked("std");
     assert!(
         files.len() >= 3,
         "expected the std layer, found {}",
@@ -160,7 +183,7 @@ fn the_library_has_no_warnings_from_the_verifier() {
     // A library item must be a policy root: a public declaration that the
     // quality gates would reject as dead code is not publishable.
     for layer in ["core", "std"] {
-        for f in library_files(layer) {
+        for f in standalone_checked(layer) {
             let o = lat(&["check", f.to_str().unwrap(), "--json"]);
             assert_eq!(stdout(&o).trim(), "[]", "{}", f.display());
         }

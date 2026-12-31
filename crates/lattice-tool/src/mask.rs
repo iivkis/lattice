@@ -138,7 +138,7 @@ impl OpcodeFamily {
             }
             "fold" | "fold_next" | "fold_done" => OpcodeFamily::Fold,
             "par_join" | "par" => OpcodeFamily::Par,
-            "future_new" | "poll" | "spawn" | "join" | "cancel" | "future" => OpcodeFamily::Future,
+            "spawn" | "join" | "cancel" | "future" => OpcodeFamily::Future,
             "send" | "send_tag" | "chor" => OpcodeFamily::Chor,
             "ffi_call" | "cap_check" | "ffi" => OpcodeFamily::Ffi,
             "assert" | "ghost" => OpcodeFamily::Ghost,

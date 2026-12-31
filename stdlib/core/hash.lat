@@ -1,18 +1,144 @@
 //! `core::hash` — deterministic structural hashing contracts (§12.1), and
 //! `fnv1a32`, the first pure algorithm of that section.
-
-use core::numeric::{wrapping_add_u32, wrapping_mul_u32};
-
+use core::numeric::{
+    wrapping_add_u32, wrapping_mul_u32, wrapping_mul_u64
+}
+;
 pub trait Hasher {
-    fn write_u64(self: &mut Self, v: u64) eff() cost(time <= 1, work <= 1, mem = 0);
-    fn write_i64(self: &mut Self, v: i64) eff() cost(time <= 1, work <= 1, mem = 0);
-    fn write_bytes(self: &mut Self, b: &[u8]) eff() cost(time <= 1, work <= 1, mem = 0);
+    fn write_u64(self: &mut Self, v: u64) eff() cost(time <= 8, work <= 8, mem = 0);
+    fn write_i64(self: &mut Self, v: i64) eff() cost(time <= 8, work <= 8, mem = 0);
+    fn write_bytes(self: &mut Self, b: &[u8]) eff() cost(time <= 16 * (b.len() + 1), work <= 16 * (b.len() + 1), mem = 0);
     fn finish(&self) -> u64 eff() cost(time <= 1, work <= 1, mem = 0);
 }
-
 pub trait Hash {
-    fn hash[H: Hasher](&self, state: &mut H)
-        eff() cost(time <= 1, work <= 1, mem = 0);
+    fn hash[H: Hasher](&self, state: &mut H) eff() cost(time <= 16 * (size_of(Self) + 1), work <= 16 * (size_of(Self) + 1), mem = 0);
+}
+
+/// FNV-1a, 64-bit: the concrete `Hasher` of §12.1's hash-consistency axiom
+/// (`eq(a, b)` implies equal `finish`), and the hasher `HashMap` probes with.
+///
+/// Each write folds its input into the state with the FNV prime
+/// `1099511628211` modulo `2^64` — `wrapping_mul_u64`, because lattice
+/// arithmetic is checked and the reduction is the definition here, not an
+/// overflow. `write_i64` folds the two's-complement bit pattern, so equal
+/// integers hash equal on every executor, JIT included.
+#[derive(Free)]
+pub struct Fnv1a64 {
+    h: u64
+}
+impl Fnv1a64 {
+    fn new() -> own Fnv1a64 eff() cost(time <= 4, work <= 4, mem = 0) {
+        Fnv1a64 { h: 14695981039346656037u64 }
+    }
+}
+impl Hasher for Fnv1a64 {
+    fn write_u64(self: &mut Self, v: u64) eff() cost(time <= 8, work <= 8, mem = 0) {
+        self.h = wrapping_mul_u64(self.h ^ v, 1099511628211u64);
+    }
+    fn write_i64(self: &mut Self, v: i64) eff() cost(time <= 8, work <= 8, mem = 0) {
+        self.h = wrapping_mul_u64(self.h ^ (v as u64), 1099511628211u64);
+    }
+    fn write_bytes(self: &mut Self, b: &[u8]) eff() cost(time <= 16 * (b.len() + 1), work <= 16 * (b.len() + 1), mem = 0) {
+        let mut h = self.h;
+        let mut i = 0u64;
+        while i < b.len() {
+            h = wrapping_mul_u64(h ^ (b[i] as u64), 1099511628211u64);
+            i = i + 1u64;
+        }
+        self.h = h;
+    }
+    fn finish(&self) -> u64 eff() cost(time <= 1, work <= 1, mem = 0) {
+        self.h
+    }
+}
+
+// -- `Hash` for the primitive types -------------------------------------------
+//
+// One write per value, at the widest word that holds it: the consistency
+// axiom needs equal values to finish equal, and nothing here distinguishes
+// spellings of the same number (`1u8` and `1u64` hash alike), which is the
+// hash-consistency direction that matters. Signed values go through
+// `write_i64` with their bit pattern reinterpreted, never an absolute value.
+
+/// Hash of a `u8`: one `write_u64` of the zero-extended byte.
+impl Hash for u8 {
+    fn hash[H: Hasher](&self, state: &mut H) eff() cost(time <= 8, work <= 8, mem = 0) {
+        state.write_u64(self as u64);
+    }
+}
+
+/// Hash of a `u16`: one `write_u64` of the zero-extended word.
+impl Hash for u16 {
+    fn hash[H: Hasher](&self, state: &mut H) eff() cost(time <= 8, work <= 8, mem = 0) {
+        state.write_u64(self as u64);
+    }
+}
+
+/// Hash of a `u32`: one `write_u64` of the zero-extended word.
+impl Hash for u32 {
+    fn hash[H: Hasher](&self, state: &mut H) eff() cost(time <= 8, work <= 8, mem = 0) {
+        state.write_u64(self as u64);
+    }
+}
+
+/// Hash of a `u64`: one `write_u64`.
+impl Hash for u64 {
+    fn hash[H: Hasher](&self, state: &mut H) eff() cost(time <= 8, work <= 8, mem = 0) {
+        state.write_u64(self);
+    }
+}
+
+/// Hash of an `i8`: one `write_i64` of the sign-extended value.
+impl Hash for i8 {
+    fn hash[H: Hasher](&self, state: &mut H) eff() cost(time <= 8, work <= 8, mem = 0) {
+        state.write_i64(self as i64);
+    }
+}
+
+/// Hash of an `i16`: one `write_i64` of the sign-extended value.
+impl Hash for i16 {
+    fn hash[H: Hasher](&self, state: &mut H) eff() cost(time <= 8, work <= 8, mem = 0) {
+        state.write_i64(self as i64);
+    }
+}
+
+/// Hash of an `i32`: one `write_i64` of the sign-extended value.
+impl Hash for i32 {
+    fn hash[H: Hasher](&self, state: &mut H) eff() cost(time <= 8, work <= 8, mem = 0) {
+        state.write_i64(self as i64);
+    }
+}
+
+/// Hash of an `i64`: one `write_i64`.
+impl Hash for i64 {
+    fn hash[H: Hasher](&self, state: &mut H) eff() cost(time <= 8, work <= 8, mem = 0) {
+        state.write_i64(self);
+    }
+}
+
+/// Hash of a `bool`: one `write_u64`, `1` for `true`, `0` for `false`.
+impl Hash for bool {
+    fn hash[H: Hasher](&self, state: &mut H) eff() cost(time <= 8, work <= 8, mem = 0) {
+        state.write_u64(self as u64);
+    }
+}
+
+/// Hash of a `char`: one `write_u64` of its Unicode scalar value.
+impl Hash for char {
+    fn hash[H: Hasher](&self, state: &mut H) eff() cost(time <= 8, work <= 8, mem = 0) {
+        state.write_u64(self as u32 as u64);
+    }
+}
+
+/// Hash of an owned text buffer: its bytes.
+///
+/// The length is not written separately: `write_bytes` folds byte by byte,
+/// and a prefix of a longer string is a different fold state, so equal
+/// strings hash equal and the axiom holds.
+impl Hash for String {
+    fn hash[H: Hasher](&self, state: &mut H) eff() cost(time <= 16 * (size_of(Self) + 1), work <= 16 * (size_of(Self) + 1), mem = 0) {
+        state.write_bytes(self.as_bytes());
+    }
 }
 
 /// FNV-1a, 32-bit (§12.1: "`fnv1a32`, `crc32`, `sha256` … pure Rust in `core`").
@@ -37,19 +163,63 @@ pub fn main(cap: &Cap[stdio]) -> i64
   if fnv1a32(&abc[0..3]) == 440920331u32 { 0 } else { 1 }
 }
 "#)]
-pub fn fnv1a32(bytes: &[u8]) -> u32
-  requires true
-  ensures true
-  eff() cost(time <= 8 * (bytes.len() + 1), work <= 8 * (bytes.len() + 1), mem = 0)
+pub fn fnv1a32(bytes: &[u8]) -> u32 eff() cost(time <= 8 * (bytes.len() + 1), work <= 8 * (bytes.len() + 1), mem = 0) {
+    fold(i = 0u64, h = 2166136261u32) meas(bytes.len() - i, LINEAR) inv(i <= bytes.len()) init by lia {
+        if i < bytes.len() {
+            next i = i + 1u64, h = wrapping_mul_u32(h ^ (bytes[i] as u32), 16777619u32);
+        } else {
+            done h;
+        }
+    }
+}
+
+/// One reflected CRC-32 byte step (§12.1 `crc32`): the byte enters the low
+/// eight bits, then eight shift-and-conditionally-xor rounds against the
+/// reflected polynomial `0xEDB88320` walk it through the register.
+#[example(r"use core::hash::crc32_byte;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 8)
 {
-  fold (i = 0u64, h = 2166136261u32)
-    meas(bytes.len() - i, LINEAR) inv(i <= bytes.len()) init by lia
-  {
-    if i < bytes.len() {
-      next i = i + 1u64,
-           h = wrapping_mul_u32(h ^ (bytes[i] as u32), 16777619u32);
-    } else { done h; }
-  }
+  if crc32_byte(0u32, 49u8) == 1373503546u32 { 0 } else { 1 }
+}
+")]
+pub fn crc32_byte(crc: u32, byte: u8) -> u32 eff() cost(time <= 192, work <= 192, mem = 0) {
+    fold(j = 0u64, x = crc ^ (byte as u32)) meas(8u64 - j, LINEAR) inv(j <= 8u64) init by lia {
+        if j < 8u64 {
+            next j = j + 1u64, x = if(x & 1u32) == 1u32 {
+                (x >> 1u32) ^ 3988292384u32
+            } else {
+                x >> 1u32
+            };
+        } else {
+            done x;
+        }
+    }
+}
+
+/// CRC-32 (IEEE 802.3, reflected) of `bytes` (§12.1: "`fnv1a32`, `crc32`,
+/// `sha256` … pure Rust in `core`").
+///
+/// Initial register all ones, final xor all ones, so the empty input answers
+/// `0` and `"123456789"` answers `0xCBF43926` — the catalogue check value.
+#[example(r"use core::hash::crc32;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 8)
+{
+  let digits: Arr[u8, 9] = [49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8];
+  if crc32(&digits[0..9]) == 3421780262u32 { 0 } else { 1 }
+}
+")]
+pub fn crc32(bytes: &[u8]) -> u32 eff() cost(time <= 256 * (bytes.len() + 1), work <= 256 * (bytes.len() + 1), mem = 0) {
+    fold(i = 0u64, crc = 4294967295u32) meas(bytes.len() - i, LINEAR) inv(i <= bytes.len()) init by lia {
+        if i < bytes.len() {
+            next i = i + 1u64, crc = crc32_byte(crc, bytes[i]);
+        } else {
+            done crc ^ 4294967295u32;
+        }
+    }
 }
 
 /// `K[t]`, the round constant of round `t` (§12.1 `sha256`).
@@ -60,86 +230,82 @@ pub fn fnv1a32(bytes: &[u8]) -> u32
 /// lookup is one branch. It is a function and not an inlined `match` because a
 /// 64-arm `match` inside a `fold` body puts the body's control flow outside the
 /// fragment the step obligation is stated over.
-#[example(r#"use core::hash::sha256_k;
+#[example(r"use core::hash::sha256_k;
 
 pub fn main(cap: &Cap[stdio]) -> i64
   eff(stdio) cost(time <= 16, work <= 16, mem = 0)
 {
   if sha256_k(0u64) == 1116352408u32 && sha256_k(63u64) == 3329325298u32 { 0 } else { 1 }
 }
-"#)]
-pub fn sha256_k(t: u64) -> u32
-  requires true
-  ensures true
-  eff() cost(time <= 4, work <= 4, mem = 0)
-{
-  match t {
-    0u64 => 1116352408u32,
-    1u64 => 1899447441u32,
-    2u64 => 3049323471u32,
-    3u64 => 3921009573u32,
-    4u64 => 961987163u32,
-    5u64 => 1508970993u32,
-    6u64 => 2453635748u32,
-    7u64 => 2870763221u32,
-    8u64 => 3624381080u32,
-    9u64 => 310598401u32,
-    10u64 => 607225278u32,
-    11u64 => 1426881987u32,
-    12u64 => 1925078388u32,
-    13u64 => 2162078206u32,
-    14u64 => 2614888103u32,
-    15u64 => 3248222580u32,
-    16u64 => 3835390401u32,
-    17u64 => 4022224774u32,
-    18u64 => 264347078u32,
-    19u64 => 604807628u32,
-    20u64 => 770255983u32,
-    21u64 => 1249150122u32,
-    22u64 => 1555081692u32,
-    23u64 => 1996064986u32,
-    24u64 => 2554220882u32,
-    25u64 => 2821834349u32,
-    26u64 => 2952996808u32,
-    27u64 => 3210313671u32,
-    28u64 => 3336571891u32,
-    29u64 => 3584528711u32,
-    30u64 => 113926993u32,
-    31u64 => 338241895u32,
-    32u64 => 666307205u32,
-    33u64 => 773529912u32,
-    34u64 => 1294757372u32,
-    35u64 => 1396182291u32,
-    36u64 => 1695183700u32,
-    37u64 => 1986661051u32,
-    38u64 => 2177026350u32,
-    39u64 => 2456956037u32,
-    40u64 => 2730485921u32,
-    41u64 => 2820302411u32,
-    42u64 => 3259730800u32,
-    43u64 => 3345764771u32,
-    44u64 => 3516065817u32,
-    45u64 => 3600352804u32,
-    46u64 => 4094571909u32,
-    47u64 => 275423344u32,
-    48u64 => 430227734u32,
-    49u64 => 506948616u32,
-    50u64 => 659060556u32,
-    51u64 => 883997877u32,
-    52u64 => 958139571u32,
-    53u64 => 1322822218u32,
-    54u64 => 1537002063u32,
-    55u64 => 1747873779u32,
-    56u64 => 1955562222u32,
-    57u64 => 2024104815u32,
-    58u64 => 2227730452u32,
-    59u64 => 2361852424u32,
-    60u64 => 2428436474u32,
-    61u64 => 2756734187u32,
-    62u64 => 3204031479u32,
-    63u64 => 3329325298u32,
-    _ => 0u32,
-  }
+")]
+pub fn sha256_k(t: u64) -> u32 eff() cost(time <= 4, work <= 4, mem = 0) {
+    match t {
+        0u64 => 1116352408u32,
+        1u64 => 1899447441u32,
+        2u64 => 3049323471u32,
+        3u64 => 3921009573u32,
+        4u64 => 961987163u32,
+        5u64 => 1508970993u32,
+        6u64 => 2453635748u32,
+        7u64 => 2870763221u32,
+        8u64 => 3624381080u32,
+        9u64 => 310598401u32,
+        10u64 => 607225278u32,
+        11u64 => 1426881987u32,
+        12u64 => 1925078388u32,
+        13u64 => 2162078206u32,
+        14u64 => 2614888103u32,
+        15u64 => 3248222580u32,
+        16u64 => 3835390401u32,
+        17u64 => 4022224774u32,
+        18u64 => 264347078u32,
+        19u64 => 604807628u32,
+        20u64 => 770255983u32,
+        21u64 => 1249150122u32,
+        22u64 => 1555081692u32,
+        23u64 => 1996064986u32,
+        24u64 => 2554220882u32,
+        25u64 => 2821834349u32,
+        26u64 => 2952996808u32,
+        27u64 => 3210313671u32,
+        28u64 => 3336571891u32,
+        29u64 => 3584528711u32,
+        30u64 => 113926993u32,
+        31u64 => 338241895u32,
+        32u64 => 666307205u32,
+        33u64 => 773529912u32,
+        34u64 => 1294757372u32,
+        35u64 => 1396182291u32,
+        36u64 => 1695183700u32,
+        37u64 => 1986661051u32,
+        38u64 => 2177026350u32,
+        39u64 => 2456956037u32,
+        40u64 => 2730485921u32,
+        41u64 => 2820302411u32,
+        42u64 => 3259730800u32,
+        43u64 => 3345764771u32,
+        44u64 => 3516065817u32,
+        45u64 => 3600352804u32,
+        46u64 => 4094571909u32,
+        47u64 => 275423344u32,
+        48u64 => 430227734u32,
+        49u64 => 506948616u32,
+        50u64 => 659060556u32,
+        51u64 => 883997877u32,
+        52u64 => 958139571u32,
+        53u64 => 1322822218u32,
+        54u64 => 1537002063u32,
+        55u64 => 1747873779u32,
+        56u64 => 1955562222u32,
+        57u64 => 2024104815u32,
+        58u64 => 2227730452u32,
+        59u64 => 2361852424u32,
+        60u64 => 2428436474u32,
+        61u64 => 2756734187u32,
+        62u64 => 3204031479u32,
+        63u64 => 3329325298u32,
+        _ => 0u32,
+    }
 }
 
 /// SHA-256 (§12.1: "`fnv1a32`, `crc32`, `sha256` … pure Rust in `core`").
@@ -164,132 +330,164 @@ pub fn sha256_k(t: u64) -> u32
 /// `b + 1 == nblocks` and its tail is `l0`…`l7` with literal shift amounts, while
 /// every other byte is data, the `0x80`, or a zero. `nblocks` is
 /// `(len + 72) >> 6` — `len + 9` rounded up to a multiple of 64.
-pub fn sha256(bytes: &[u8]) -> Arr[u8, 32]
-  requires bytes.len() <= 72057594037927935u64
-  ensures true
-  eff() cost(time <= 8192 * (bytes.len() + 72), work <= 8192 * (bytes.len() + 72), mem <= 512)
-{
-  let total = bytes.len();
-  let nblocks = (total + 72u64) >> 6u64;
-  let bits = 8u64 * total;
-  let l0 = ((bits >> 56u64) & 255u64) as u8;
-  let l1 = ((bits >> 48u64) & 255u64) as u8;
-  let l2 = ((bits >> 40u64) & 255u64) as u8;
-  let l3 = ((bits >> 32u64) & 255u64) as u8;
-  let l4 = ((bits >> 24u64) & 255u64) as u8;
-  let l5 = ((bits >> 16u64) & 255u64) as u8;
-  let l6 = ((bits >> 8u64) & 255u64) as u8;
-  let l7 = ((bits >> 0u64) & 255u64) as u8;
-  let mut h: Arr[u32, 8] = [1779033703u32, 3144134277u32, 1013904242u32, 2773480762u32, 1359893119u32, 2600822924u32, 528734635u32, 1541459225u32];
-  let blocks = fold (b = 0u64)
-    meas(nblocks - b, LINEAR) inv(b <= nblocks) init by lia
-  {
-    if b < nblocks {
-      let base = 64u64 * b;
-      let mut buf: Arr[u8, 64] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
-      let padded = fold (p = 0u64)
-        meas(64u64 - p, LINEAR) inv(p <= 64u64) init by lia
-      {
-        if p < 64u64 {
-          let q = base + p;
-          if b + 1u64 == nblocks && p >= 56u64 {
-            buf[p] = if p == 56u64 { l0 } else if p == 57u64 { l1 } else if p == 58u64 { l2 } else if p == 59u64 { l3 } else if p == 60u64 { l4 } else if p == 61u64 { l5 } else if p == 62u64 { l6 } else if p == 63u64 { l7 } else { l7 };
-          } else {
-            buf[p] = if q < total { bytes[q] } else { if q == total { 128u8 } else { 0u8 } };
-          }
-          next p = p + 1u64;
-        } else { done p; }
-      };
-      let mut w: Arr[u32, 64] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
-      let first = fold (t = 0u64)
-        meas(16u64 - t, LINEAR) inv(t <= 16u64) init by lia
-      {
-        if t < 16u64 {
-          w[t] = ((buf[4u64 * t] as u32) << 24u32) | ((buf[4u64 * t + 1u64] as u32) << 16u32) | ((buf[4u64 * t + 2u64] as u32) << 8u32) | (buf[4u64 * t + 3u64] as u32);
-          next t = t + 1u64;
-        } else { done t; }
-      };
-      let extended = fold (t = 16u64)
-        meas(64u64 - t, LINEAR) inv(t >= 16u64 && t <= 64u64) init by lia
-      {
-        if t < 64u64 {
-          w[t] = wrapping_add_u32(wrapping_add_u32(w[t - 16u64], (((w[t - 15u64] >> 7u32) | (w[t - 15u64] << 25u32)) ^ ((w[t - 15u64] >> 18u32) | (w[t - 15u64] << 14u32)) ^ (w[t - 15u64] >> 3u32))), wrapping_add_u32(w[t - 7u64], (((w[t - 2u64] >> 17u32) | (w[t - 2u64] << 15u32)) ^ ((w[t - 2u64] >> 19u32) | (w[t - 2u64] << 13u32)) ^ (w[t - 2u64] >> 10u32))));
-          next t = t + 1u64;
-        } else { done t; }
-      };
-      let mut s: Arr[u32, 8] = [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]];
-      let rounds = fold (t = 0u64)
-        meas(64u64 - t, LINEAR) inv(t <= 64u64) init by lia
-      {
-        if t < 64u64 {
-          let a = s[0];
-          let b2 = s[1];
-          let c = s[2];
-          let d = s[3];
-          let e = s[4];
-          let f = s[5];
-          let g = s[6];
-          let hh = s[7];
-          let t1 = wrapping_add_u32(wrapping_add_u32(wrapping_add_u32(hh, (((e >> 6u32) | (e << 26u32)) ^ ((e >> 11u32) | (e << 21u32)) ^ ((e >> 25u32) | (e << 7u32)))), ((e & f) | ((e ^ 4294967295u32) & g))), wrapping_add_u32(sha256_k(t), w[t]));
-          let t2 = wrapping_add_u32((((a >> 2u32) | (a << 30u32)) ^ ((a >> 13u32) | (a << 19u32)) ^ ((a >> 22u32) | (a << 10u32))), ((a & b2) | (a & c) | (b2 & c)));
-          s[0] = wrapping_add_u32(t1, t2);
-          s[1] = a;
-          s[2] = b2;
-          s[3] = c;
-          s[4] = wrapping_add_u32(d, t1);
-          s[5] = e;
-          s[6] = f;
-          s[7] = g;
-          next t = t + 1u64;
-        } else { done t; }
-      };
-      h[0] = wrapping_add_u32(h[0], s[0]);
-      h[1] = wrapping_add_u32(h[1], s[1]);
-      h[2] = wrapping_add_u32(h[2], s[2]);
-      h[3] = wrapping_add_u32(h[3], s[3]);
-      h[4] = wrapping_add_u32(h[4], s[4]);
-      h[5] = wrapping_add_u32(h[5], s[5]);
-      h[6] = wrapping_add_u32(h[6], s[6]);
-      h[7] = wrapping_add_u32(h[7], s[7]);
-      next b = b + 1u64;
-    } else { done b; }
-  };
-  let mut out: Arr[u8, 32] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
-  out[0] = ((h[0] >> 24u32) & 255u32) as u8;
-  out[1] = ((h[0] >> 16u32) & 255u32) as u8;
-  out[2] = ((h[0] >> 8u32) & 255u32) as u8;
-  out[3] = ((h[0] >> 0u32) & 255u32) as u8;
-  out[4] = ((h[1] >> 24u32) & 255u32) as u8;
-  out[5] = ((h[1] >> 16u32) & 255u32) as u8;
-  out[6] = ((h[1] >> 8u32) & 255u32) as u8;
-  out[7] = ((h[1] >> 0u32) & 255u32) as u8;
-  out[8] = ((h[2] >> 24u32) & 255u32) as u8;
-  out[9] = ((h[2] >> 16u32) & 255u32) as u8;
-  out[10] = ((h[2] >> 8u32) & 255u32) as u8;
-  out[11] = ((h[2] >> 0u32) & 255u32) as u8;
-  out[12] = ((h[3] >> 24u32) & 255u32) as u8;
-  out[13] = ((h[3] >> 16u32) & 255u32) as u8;
-  out[14] = ((h[3] >> 8u32) & 255u32) as u8;
-  out[15] = ((h[3] >> 0u32) & 255u32) as u8;
-  out[16] = ((h[4] >> 24u32) & 255u32) as u8;
-  out[17] = ((h[4] >> 16u32) & 255u32) as u8;
-  out[18] = ((h[4] >> 8u32) & 255u32) as u8;
-  out[19] = ((h[4] >> 0u32) & 255u32) as u8;
-  out[20] = ((h[5] >> 24u32) & 255u32) as u8;
-  out[21] = ((h[5] >> 16u32) & 255u32) as u8;
-  out[22] = ((h[5] >> 8u32) & 255u32) as u8;
-  out[23] = ((h[5] >> 0u32) & 255u32) as u8;
-  out[24] = ((h[6] >> 24u32) & 255u32) as u8;
-  out[25] = ((h[6] >> 16u32) & 255u32) as u8;
-  out[26] = ((h[6] >> 8u32) & 255u32) as u8;
-  out[27] = ((h[6] >> 0u32) & 255u32) as u8;
-  out[28] = ((h[7] >> 24u32) & 255u32) as u8;
-  out[29] = ((h[7] >> 16u32) & 255u32) as u8;
-  out[30] = ((h[7] >> 8u32) & 255u32) as u8;
-  out[31] = ((h[7] >> 0u32) & 255u32) as u8;
-  out
-}
+#[example(r#"use core::hash::sha256;
 
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 65536, work <= 65536, mem <= 512)
+{
+  let abc: Arr[u8, 3] = [97u8, 98u8, 99u8];
+  let d = sha256(&abc[0..3]);
+  // SHA-256 of "abc" is ba7816bf...20015ad.
+  if d[0] == 186u8 && d[31] == 173u8 { 0 } else { 1 }
+}
+"#)]
+pub fn sha256(bytes: &[u8]) -> Arr[u8, 32] requires bytes.len() <= 72057594037927935u64 eff() cost(time <= 8Ki * (bytes.len() + 72), work <= 8Ki * (bytes.len() + 72), mem <= 512) {
+    let total = bytes.len();
+    let nblocks = (total + 72u64) >> 6u64;
+    let bits = 8u64 * total;
+    let l0 = ((bits >> 56u64) & 255u64) as u8;
+    let l1 = ((bits >> 48u64) & 255u64) as u8;
+    let l2 = ((bits >> 40u64) & 255u64) as u8;
+    let l3 = ((bits >> 32u64) & 255u64) as u8;
+    let l4 = ((bits >> 24u64) & 255u64) as u8;
+    let l5 = ((bits >> 16u64) & 255u64) as u8;
+    let l6 = ((bits >> 8u64) & 255u64) as u8;
+    let l7 = ((bits >> 0u64) & 255u64) as u8;
+    let mut h: Arr[u32, 8] = [1779033703u32, 3144134277u32, 1013904242u32, 2773480762u32, 1359893119u32, 2600822924u32, 528734635u32, 1541459225u32];
+    let blocks = fold(b = 0u64) meas(nblocks - b, LINEAR) inv(b <= nblocks) init by lia {
+        if b < nblocks {
+            let base = 64u64 * b;
+            let mut buf: Arr[u8, 64] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let padded = fold(p = 0u64) meas(64u64 - p, LINEAR) inv(p <= 64u64) init by lia {
+                if p < 64u64 {
+                    let q = base + p;
+                    if b + 1u64 == nblocks && p >= 56u64 {
+                        buf[p] = if p == 56u64 {
+                            l0
+                        } else if p == 57u64 {
+                            l1
+                        } else if p == 58u64 {
+                            l2
+                        } else if p == 59u64 {
+                            l3
+                        } else if p == 60u64 {
+                            l4
+                        } else if p == 61u64 {
+                            l5
+                        } else if p == 62u64 {
+                            l6
+                        } else if p == 63u64 {
+                            l7
+                        } else {
+                            l7
+                        };
+                    } else {
+                        buf[p] = if q < total {
+                            bytes[q]
+                        } else {
+                            if q == total {
+                                128u8
+                            } else {
+                                0u8
+                            }
+                        };
+                    }
+                    next p = p + 1u64;
+                } else {
+                    done p;
+                }
+            };
+            let mut w: Arr[u32, 64] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+            let first = fold(t = 0u64) meas(16u64 - t, LINEAR) inv(t <= 16u64) init by lia {
+                if t < 16u64 {
+                    w[t] = ((buf[4u64 * t] as u32) << 24u32) | ((buf[4u64 * t + 1u64] as u32) << 16u32) | ((buf[4u64 * t + 2u64] as u32) << 8u32) | (buf[4u64 * t + 3u64] as u32);
+                    next t = t + 1u64;
+                } else {
+                    done t;
+                }
+            };
+            let extended = fold(t = 16u64) meas(64u64 - t, LINEAR) inv(t >= 16u64 && t <= 64u64) init by lia {
+                if t < 64u64 {
+                    w[t] = wrapping_add_u32(wrapping_add_u32(w[t - 16u64], (((w[t - 15u64] >> 7u32) | (w[t - 15u64] << 25u32)) ^ ((w[t - 15u64] >> 18u32) | (w[t - 15u64] << 14u32)) ^ (w[t - 15u64] >> 3u32))), wrapping_add_u32(w[t - 7u64], (((w[t - 2u64] >> 17u32) | (w[t - 2u64] << 15u32)) ^ ((w[t - 2u64] >> 19u32) | (w[t - 2u64] << 13u32)) ^ (w[t - 2u64] >> 10u32))));
+                    next t = t + 1u64;
+                } else {
+                    done t;
+                }
+            };
+            let mut s: Arr[u32, 8] = [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]];
+            let rounds = fold(t = 0u64) meas(64u64 - t, LINEAR) inv(t <= 64u64) init by lia {
+                if t < 64u64 {
+                    let a = s[0];
+                    let b2 = s[1];
+                    let c = s[2];
+                    let d = s[3];
+                    let e = s[4];
+                    let f = s[5];
+                    let g = s[6];
+                    let hh = s[7];
+                    let t1 = wrapping_add_u32(wrapping_add_u32(wrapping_add_u32(hh, (((e >> 6u32) | (e << 26u32)) ^ ((e >> 11u32) | (e << 21u32)) ^ ((e >> 25u32) | (e << 7u32)))), ((e & f) | ((e ^ 4294967295u32) & g))), wrapping_add_u32(sha256_k(t), w[t]));
+                    let t2 = wrapping_add_u32((((a >> 2u32) | (a << 30u32)) ^ ((a >> 13u32) | (a << 19u32)) ^ ((a >> 22u32) | (a << 10u32))), ((a & b2) | (a & c) | (b2 & c)));
+                    s[0] = wrapping_add_u32(t1, t2);
+                    s[1] = a;
+                    s[2] = b2;
+                    s[3] = c;
+                    s[4] = wrapping_add_u32(d, t1);
+                    s[5] = e;
+                    s[6] = f;
+                    s[7] = g;
+                    next t = t + 1u64;
+                } else {
+                    done t;
+                }
+            };
+            h[0] = wrapping_add_u32(h[0], s[0]);
+            h[1] = wrapping_add_u32(h[1], s[1]);
+            h[2] = wrapping_add_u32(h[2], s[2]);
+            h[3] = wrapping_add_u32(h[3], s[3]);
+            h[4] = wrapping_add_u32(h[4], s[4]);
+            h[5] = wrapping_add_u32(h[5], s[5]);
+            h[6] = wrapping_add_u32(h[6], s[6]);
+            h[7] = wrapping_add_u32(h[7], s[7]);
+            next b = b + 1u64;
+        } else {
+            done b;
+        }
+    };
+    let mut out: Arr[u8, 32] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    out[0] = ((h[0] >> 24u32) & 255u32) as u8;
+    out[1] = ((h[0] >> 16u32) & 255u32) as u8;
+    out[2] = ((h[0] >> 8u32) & 255u32) as u8;
+    out[3] = ((h[0] >> 0u32) & 255u32) as u8;
+    out[4] = ((h[1] >> 24u32) & 255u32) as u8;
+    out[5] = ((h[1] >> 16u32) & 255u32) as u8;
+    out[6] = ((h[1] >> 8u32) & 255u32) as u8;
+    out[7] = ((h[1] >> 0u32) & 255u32) as u8;
+    out[8] = ((h[2] >> 24u32) & 255u32) as u8;
+    out[9] = ((h[2] >> 16u32) & 255u32) as u8;
+    out[10] = ((h[2] >> 8u32) & 255u32) as u8;
+    out[11] = ((h[2] >> 0u32) & 255u32) as u8;
+    out[12] = ((h[3] >> 24u32) & 255u32) as u8;
+    out[13] = ((h[3] >> 16u32) & 255u32) as u8;
+    out[14] = ((h[3] >> 8u32) & 255u32) as u8;
+    out[15] = ((h[3] >> 0u32) & 255u32) as u8;
+    out[16] = ((h[4] >> 24u32) & 255u32) as u8;
+    out[17] = ((h[4] >> 16u32) & 255u32) as u8;
+    out[18] = ((h[4] >> 8u32) & 255u32) as u8;
+    out[19] = ((h[4] >> 0u32) & 255u32) as u8;
+    out[20] = ((h[5] >> 24u32) & 255u32) as u8;
+    out[21] = ((h[5] >> 16u32) & 255u32) as u8;
+    out[22] = ((h[5] >> 8u32) & 255u32) as u8;
+    out[23] = ((h[5] >> 0u32) & 255u32) as u8;
+    out[24] = ((h[6] >> 24u32) & 255u32) as u8;
+    out[25] = ((h[6] >> 16u32) & 255u32) as u8;
+    out[26] = ((h[6] >> 8u32) & 255u32) as u8;
+    out[27] = ((h[6] >> 0u32) & 255u32) as u8;
+    out[28] = ((h[7] >> 24u32) & 255u32) as u8;
+    out[29] = ((h[7] >> 16u32) & 255u32) as u8;
+    out[30] = ((h[7] >> 8u32) & 255u32) as u8;
+    out[31] = ((h[7] >> 0u32) & 255u32) as u8;
+    out
+}
 
 /// Word `i` of the digest of `bytes` (§12.1).
 ///
@@ -308,13 +506,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
   if sha256_word(&abc[0..3], 0u64) == 3128432319u32 { 0 } else { 1 }
 }
 "#)]
-pub fn sha256_word(bytes: &[u8], i: u64) -> u32
-  requires i < 8u64
-  requires bytes.len() <= 72057594037927935u64
-  ensures true
-  eff() cost(time <= 8192 * (bytes.len() + 72), work <= 8192 * (bytes.len() + 72), mem <= 512)
-{
-  let d = sha256(bytes);
-  ((d[4u64 * i] as u32) << 24u32) | ((d[4u64 * i + 1u64] as u32) << 16u32)
-    | ((d[4u64 * i + 2u64] as u32) << 8u32) | (d[4u64 * i + 3u64] as u32)
+pub fn sha256_word(bytes: &[u8], i: u64) -> u32 requires i < 8u64 requires bytes.len() <= 72057594037927935u64 eff() cost(time <= 8Ki * (bytes.len() + 72), work <= 8Ki * (bytes.len() + 72), mem <= 512) {
+    let d = sha256(bytes);
+    ((d[4u64 * i] as u32) << 24u32) | ((d[4u64 * i + 1u64] as u32) << 16u32) | ((d[4u64 * i + 2u64] as u32) << 8u32) | (d[4u64 * i + 3u64] as u32)
 }

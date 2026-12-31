@@ -240,7 +240,7 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
 /// `EXPLAIN`: the published meaning of a code, or the whole table.
 ///
 /// The knowledge is `lattice_tool::explain::TABLE` — the same table
-/// `docs/DIAGNOSTICS.md` is generated from — so an agent asking here and a
+/// `docs/tools/DIAGNOSTICS.md` is generated from — so an agent asking here and a
 /// person reading the document cannot get different answers.
 fn explain_json(args: Option<&Json>) -> Result<Json, String> {
     let asked = args
@@ -385,7 +385,7 @@ mod tests {
         );
     }
 
-    /// `EXPLAIN` answers from the same table `docs/DIAGNOSTICS.md` is generated
+    /// `EXPLAIN` answers from the same table `docs/tools/DIAGNOSTICS.md` is generated
     /// from, so an agent and a reader cannot be told different things.
     #[test]
     fn explain_answers_with_the_published_meaning() {

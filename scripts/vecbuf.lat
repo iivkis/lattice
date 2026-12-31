@@ -14,21 +14,18 @@ fn fill(v: &mut Vec[u64], n: u64) {
         i = i + 1;
     }
 }
-
 fn head(v: &Vec[u64]) -> u64 {
     match v.get(0) {
         Some(x) => x,
         None => 7u64,
     }
 }
-
 fn tail(v: &mut Vec[u64]) -> u64 {
     match v.pop() {
         Some(x) => x,
         None => 8u64,
     }
 }
-
 pub fn main() -> i64 {
     let mut v: own Vec[u64] = Vec::new();
     fill(&mut v, 19);
@@ -59,7 +56,6 @@ pub fn main() -> i64 {
         None => 10u64,
     };
     v.free();
-
     let mut ok = first == 19u64;
     ok = ok && cleared == 0u64;
     ok = ok && was_empty == false;

@@ -12,10 +12,8 @@
 //
 //   scripts/bench/run.sh --only structure
 pub struct Point {
-    x: u64,
-    y: u64,
+    x: u64, y: u64,
 }
-
 pub fn main(n: u64, cap: &Cap[stdio]) -> () eff(stdio) {
     let mut p = Point { x: 1u64, y: 1u64 };
     let mut i = 0u64;

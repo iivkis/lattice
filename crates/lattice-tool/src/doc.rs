@@ -14,6 +14,54 @@ pub struct DocEntry {
     pub name: String,
     pub docs: Vec<String>,
     pub public: bool,
+    /// The cost triple as the checker materialised it (§4.7): declared
+    /// bounds as written and derived bounds (§3 COST-AUTO) as synthesised.
+    /// Empty until `apply_core_cost` has run — `extract` alone sees only the
+    /// surface clauses.
+    pub cost: Vec<(String, String)>,
+}
+
+/// The surface-written cost of one item, before synthesis: the written
+/// spelling of each declared dimension (`auto` stays `auto`).
+fn surface_cost(item: &Item, src: &str) -> Vec<(String, String)> {
+    let ItemKind::Fn(decl) = &item.kind else {
+        return Vec::new();
+    };
+    decl.clauses
+        .cost
+        .iter()
+        .map(|b| {
+            let dim = match b.dim {
+                lattice_ast::surface::CostDim::Time => "time",
+                lattice_ast::surface::CostDim::Work => "work",
+                lattice_ast::surface::CostDim::Mem => "mem",
+                lattice_ast::surface::CostDim::Span => "span",
+                lattice_ast::surface::CostDim::Model => "model",
+            };
+            let start = (b.expr.span.start as usize).min(src.len());
+            let end = (b.expr.span.end as usize).min(src.len()).max(start);
+            (dim.to_string(), src[start..end].trim().to_string())
+        })
+        .collect()
+}
+
+/// Replace each function entry's surface cost with the materialised one
+/// from the lowered program: derived bounds appear alongside declared
+/// ones, because after synthesis the two are the same claim (§4.7).
+pub fn apply_core_cost(entries: &mut [DocEntry], funcs: &[lattice_ast::core::CoreFn]) {
+    for e in entries.iter_mut() {
+        if e.kind != "fn" {
+            continue;
+        }
+        let mut hits = funcs
+            .iter()
+            .filter(|f| f.name.rsplit("::").next() == Some(e.name.as_str()));
+        if let (Some(f), None) = (hits.next(), hits.next()) {
+            if !f.cost.is_empty() {
+                e.cost = f.cost.clone();
+            }
+        }
+    }
 }
 
 fn kind_of(item: &Item) -> String {
@@ -28,11 +76,10 @@ fn kind_of(item: &Item) -> String {
         ItemKind::Extern(_) => "extern".into(),
         ItemKind::Mod(_) => "mod".into(),
         ItemKind::Use(_) => "use".into(),
-        ItemKind::Macro(_) => "macro".into(),
+        ItemKind::Surface(_) => "surface".into(),
         ItemKind::Opaque(_) => "opaque".into(),
         ItemKind::Lemma(_) => "lemma".into(),
-        ItemKind::Syntax(_) => "syntax".into(),
-        ItemKind::MacroInvoke { .. } => "macro-invoke".into(),
+        ItemKind::SurfaceInvoke { .. } => "surface-invoke".into(),
     }
 }
 
@@ -48,11 +95,10 @@ fn name_of(item: &Item) -> String {
         ItemKind::Extern(e) => format!("extern \"{}\"", e.abi),
         ItemKind::Mod(m) => m.name.as_str().to_string(),
         ItemKind::Use(_) => "<use>".into(),
-        ItemKind::Macro(m) => m.name.as_str().to_string(),
+        ItemKind::Surface(m) => m.name.as_str().to_string(),
         ItemKind::Opaque(o) => o.name.as_str().to_string(),
         ItemKind::Lemma(l) => l.name.as_str().to_string(),
-        ItemKind::Syntax(s) => s.name.as_str().to_string(),
-        ItemKind::MacroInvoke { name, .. } => name.as_str().to_string(),
+        ItemKind::SurfaceInvoke { name, .. } => name.as_str().to_string(),
     }
 }
 
@@ -115,6 +161,7 @@ pub fn extract(items: &[Item], src: &str) -> Vec<DocEntry> {
             name: name_of(item),
             docs: docs_before(src, item.span.start as usize),
             public: is_public(item),
+            cost: surface_cost(item, src),
         });
         if let ItemKind::Mod(m) = &item.kind {
             if let Some(items) = &m.items {
@@ -148,6 +195,16 @@ pub fn to_markdown(entries: &[DocEntry]) -> String {
             }
             out.push('\n');
         }
+        if !e.cost.is_empty() {
+            out.push_str(&format!(
+                "cost: {}\n\n",
+                e.cost
+                    .iter()
+                    .map(|(d, t)| format!("{d} <= {t}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
     }
     out
 }
@@ -167,6 +224,16 @@ pub fn to_json(entries: &[DocEntry]) -> Json {
                         json_array(e.docs.iter().map(|d| Json::Str(d.clone())).collect()),
                     ),
                     ("documented", Json::Bool(!e.docs.is_empty())),
+                    (
+                        "cost",
+                        Json::Str(
+                            e.cost
+                                .iter()
+                                .map(|(d, t)| format!("{d} <= {t}"))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        ),
+                    ),
                 ])
             })
             .collect(),

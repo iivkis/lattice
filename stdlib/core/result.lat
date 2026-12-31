@@ -4,7 +4,7 @@
 //! mechanism, and `?` (§3.3) is sugar over the `match` below.
 
 /// Either a success value or an error.
-#[example(r#"use core::result::Result;
+#[example(r"use core::result::Result;
 
 pub fn main(cap: &Cap[stdio]) -> i64
   eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
@@ -15,7 +15,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
     Result::Err(_e) => 1,
   }
 }
-"#)]
+")]
 pub enum Result[T, E] {
     Ok(T),
     Err(E),

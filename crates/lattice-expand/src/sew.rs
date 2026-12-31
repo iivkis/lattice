@@ -70,8 +70,23 @@ pub fn thread_region_params(f: &mut CoreFn, known: &BTreeMap<ValueId, Type>) -> 
                         needed.insert(origin(&origin_of, *v));
                     }
                 }
-                Terminator::Ret(vs, _) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
+                Terminator::Ret(vs, _) | Terminator::Stop(vs) => {
                     needed.extend(vs.iter().map(|v| origin(&origin_of, *v)));
+                }
+                Terminator::Yield(vs, _, args) => {
+                    needed.extend(vs.iter().map(|v| origin(&origin_of, *v)));
+                    for v in args {
+                        needed.insert(origin(&origin_of, *v));
+                    }
+                }
+                // A segment cut is an ordinary edge to its resume region
+                // (D-104): values it carries must be threaded like jump
+                // arguments, or a cut inside a loop references values the
+                // loop body never had.
+                Terminator::Suspend(_, args) => {
+                    for v in args {
+                        needed.insert(origin(&origin_of, *v));
+                    }
                 }
                 _ => {}
             }
@@ -149,8 +164,18 @@ fn max_value(f: &CoreFn) -> ValueId {
                     bump(*v);
                 }
             }
-            Terminator::Ret(vs, _) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
+            Terminator::Ret(vs, _) | Terminator::Stop(vs) => {
                 for v in vs {
+                    bump(*v);
+                }
+            }
+            Terminator::Yield(vs, _, args) => {
+                for v in vs.iter().chain(args.iter()) {
+                    bump(*v);
+                }
+            }
+            Terminator::Suspend(_, args) => {
+                for v in args {
                     bump(*v);
                 }
             }
@@ -203,6 +228,8 @@ fn successors(term: &Terminator) -> Vec<RegionId> {
             ..
         } => vec![*then_region, *else_region],
         Terminator::Jmp { target, .. } => vec![*target],
+        Terminator::Suspend(target, _) => vec![*target],
+        Terminator::Yield(_, target, _) => vec![*target],
         _ => Vec::new(),
     }
 }
@@ -241,8 +268,18 @@ fn rename_uses(
                 swap(v);
             }
         }
-        Terminator::Ret(vs, _) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
+        Terminator::Ret(vs, _) | Terminator::Stop(vs) => {
             for v in vs.iter_mut() {
+                swap(v);
+            }
+        }
+        Terminator::Yield(vs, _, args) => {
+            for v in vs.iter_mut().chain(args.iter_mut()) {
+                swap(v);
+            }
+        }
+        Terminator::Suspend(_, args) => {
+            for v in args.iter_mut() {
                 swap(v);
             }
         }
@@ -301,6 +338,16 @@ fn wire_edges(f: &mut CoreFn, origin_of: &BTreeMap<ValueId, ValueId>) {
                 *else_args = build(&e, &ea);
             }
             Terminator::Jmp { target, args } => {
+                let t = *target;
+                let old = args.clone();
+                *args = build(&t, &old);
+            }
+            Terminator::Suspend(target, args) => {
+                let t = *target;
+                let old = args.clone();
+                *args = build(&t, &old);
+            }
+            Terminator::Yield(_, target, args) => {
                 let t = *target;
                 let old = args.clone();
                 *args = build(&t, &old);

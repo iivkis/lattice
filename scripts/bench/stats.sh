@@ -5,12 +5,12 @@
 #   scripts/bench/stats.sh                the six benchmarks at their bench sizes
 #   scripts/bench/stats.sh --only arith   one of them
 #
-# This is the measurement `docs/EXECUTION.md` §6 asks for before any speed work:
+# This is the measurement `docs/design/EXECUTION.md` §6 asks for before any speed work:
 # counts are exact (`LAT_STATS=1` does not time anything and does not change the
 # program it measures), and the columns are the three levers the plan names —
 # instructions (`family` rows), transitions (`region entries`) and frames
 # (`frames`, i.e. `Machine::call` entries — a runtime primitive is a `call`
-# instruction dispatched in place and does not build a frame). `docs/EXECUTION.md`
+# instruction dispatched in place and does not build a frame). `docs/design/EXECUTION.md`
 # §2 prices each of them.
 #
 # The answer each program prints is checked against `scripts/bench/run.sh`'s

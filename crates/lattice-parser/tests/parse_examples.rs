@@ -54,9 +54,9 @@ fn bin_search[const n: Nat](sorted: &Arr[u64, n], key: u64)
     if lo < hi {
       let mid = mid(lo, hi);
       match xs[mid].cmp(key) {
-        Ordering::Lt => { next lo = mid + 1, hi = hi, xs = xs; }
-        Ordering::Eq => { done Some(mid); }
-        Ordering::Gt => { next lo = lo, hi = mid, xs = xs; }
+        Ordering::Less => { next lo = mid + 1, hi = hi, xs = xs; }
+        Ordering::Equal => { done Some(mid); }
+        Ordering::Greater => { next lo = lo, hi = mid, xs = xs; }
       }
     } else { done None; }
   }
@@ -390,7 +390,7 @@ fn outer[F: Fn(u64) -> bool, T: Copy + Send](f: F, xs: &[T]) -> u64 {
   n
 }
 
-fn clos() -> impl Fn(u64) -> u64 {
+fn clos() -> some Fn(u64) -> u64 {
   move |x| x + 1
 }
 "#,
@@ -399,15 +399,23 @@ fn clos() -> impl Fn(u64) -> u64 {
 
 #[test]
 fn syntax_and_macros() {
+    // One mechanism (SYNTAX.md §0): a single `surface` declaration carries
+    // pattern rules, grammar productions, context/binding clauses and its
+    // token bound. There is no `syntax` keyword and no `macro` keyword.
     parse_ok(
-        "macros",
+        "surfaces",
         r#"
-syntax dsl {
-  Query ::= "select" ident ("," ident)* ;
+surface twice {
+  ($e:expr) => { $e + $e };
 }
 
-macro twice {
-  ($e:expr) => { $e + $e };
+surface style {
+  context item;
+  sheet ::= (rule)*;
+  rule ::= $name:ident "{" $decls:(decl)* "}" => pub fn $name() -> u64 { 0 };
+  decl ::= "padding" ":" $px:int "px" ";" => padding: $px;
+  bind $name = export;
+  bound tokens <= 4096;
 }
 
 fn use_it(x: u64) -> u64 {
@@ -507,5 +515,28 @@ fn heads(c: bool, e: E, n: u64) -> u64 {
   t
 }
 "#,
+    );
+}
+
+/// COST-AUTO §4: `= auto` is refused at the token — a synthesised bound is an
+/// upper estimate, never an exact value. `<= auto` parses clean.
+#[test]
+fn eq_auto_is_refused_and_le_auto_is_grammatical() {
+    let bad =
+        lattice_parser::parse_program(0, "pub fn f(x: u64) -> u64 eff() cost(time = auto) { x }");
+    assert!(
+        bad.diagnostics
+            .iter()
+            .any(|d| d.code == lattice_ast::diag::ErrorCode::Parse
+                && d.message.contains("`<= auto`")),
+        "expected the E1002 refusal: {:?}",
+        bad.diagnostics
+    );
+    let good =
+        lattice_parser::parse_program(0, "pub fn f(x: u64) -> u64 eff() cost(time <= auto) { x }");
+    assert!(
+        good.diagnostics.is_empty(),
+        "`<= auto` must parse clean: {:?}",
+        good.diagnostics
     );
 }

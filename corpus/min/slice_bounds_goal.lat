@@ -2,11 +2,7 @@
 // Closed: slice bounds are stated over the source `lo`/`hi` ghost names, and
 // the path hypotheses include `lo <= hi` and `hi <= n`.  Weakening either
 // requirement still produces E2002.
-pub fn win[const n: Nat](xs: &Arr[f64, n], lo: u64, hi: u64) -> u64
-  requires n >= 1 && lo <= hi && hi <= n
-  ensures true
-  eff() cost(time <= 8, work <= 8, mem = 0)
-{
-  let win = &xs[lo..hi];
-  win.len()
+pub fn win[const n: Nat](xs: &Arr[f64, n], lo: u64, hi: u64) -> u64 requires n >= 1 && lo <= hi && hi <= n eff() cost(time <= 8, work <= 8, mem = 0) {
+    let win = &xs[lo..hi];
+    win.len()
 }

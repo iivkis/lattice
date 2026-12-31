@@ -293,6 +293,12 @@ fn collect_mentions_item(
                     collect_type_mentions(&c.ty, out);
                 }
             }
+            // A `provides(k = <expr>)` value is evaluated in the root's own
+            // scope (Block 8), so a helper called only from the clause is
+            // reachable through it.
+            for prov in &f.clauses.provides {
+                collect_expr_mentions(&prov.value, out, seen_fields);
+            }
             collect_block_mentions(&f.body, out, seen_fields);
         }
         ItemKind::Struct(s) => {
@@ -476,7 +482,7 @@ fn collect_expr_mentions(e: &Expr, out: &mut BTreeSet<String>, fields: &mut BTre
         // reported as `E7001` unreachable. Every identifier in the invocation is
         // treated as a mention: a conservative over-approximation, which can lose
         // a dead-declaration finding but cannot invent one.
-        ExprKind::MacroCall { tokens, .. } => {
+        ExprKind::SurfaceCall { tokens, .. } => {
             let mut pending: Vec<&lattice_ast::surface::TokenTree> = tokens.iter().collect();
             while let Some(tt) = pending.pop() {
                 match tt {
@@ -923,9 +929,13 @@ fn check_layering(items: &[Item], tree: &ModuleTree, shape: &CrateShape, out: &m
     // `eff(c)` must carry `cap = "c"`.
     for item in items {
         if let ItemKind::Extern(b) = &item.kind {
-            let has_cap = b
+            // Item attrs first: `#[bind(...)]` precedes `extern` in the
+            // source, so it lands on the item, not the block (the union
+            // `bind::collect_blocks` reads).
+            let has_cap = item
                 .attrs
                 .iter()
+                .chain(b.attrs.iter())
                 .any(|a| matches!(a.name(), "bind") && a.string_arg("cap").is_some());
             let caps_needed: BTreeSet<String> = items
                 .iter()

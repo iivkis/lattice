@@ -3,12 +3,12 @@
 //! `LAT_DUMP_*` prints an intermediate representation to stderr and
 //! `LAT_TRACE_VM` traces execution. They are developer aids, not part of the
 //! language, the CLI contract or the JSON surface: nothing machine-reads their
-//! output, they are silent unless set, and [`docs/DEBUGGING.md`] lists every
+//! output, they are silent unless set, and [`docs/tools/DEBUGGING.md`] lists every
 //! one. Each name used to be spelled out at its call site, which left fifteen
 //! undocumented environment reads scattered over five crates; asking here
 //! makes the set enumerable (DIRECTION §10.1).
 //!
-//! [`docs/DEBUGGING.md`]: ../../../docs/DEBUGGING.md
+//! [`docs/tools/DEBUGGING.md`]: ../../../docs/tools/DEBUGGING.md
 
 /// `LAT_DUMP_<WHAT>` — set and non-empty to dump `what` to stderr.
 ///
@@ -26,7 +26,7 @@ pub fn dump(what: &str) -> bool {
 /// instruction. Reading one is `std::env::var_os`: on Unix a lock, a key
 /// `CString` and a value `OsString` per call. The VM used to call it on every
 /// region entry and every derived call, which measured 26 ns per region entry
-/// and 41 % of `fib` (`docs/BENCH.md` §2.8). The environment is fixed when the
+/// and 41 % of `fib` (`docs/perf/BENCH.md` §2.8). The environment is fixed when the
 /// process starts, so it is read once, here, and every site reads a field.
 #[derive(Clone, Copy, Debug)]
 pub struct Switches {
@@ -61,7 +61,7 @@ pub fn derive_values() -> bool {
 }
 
 /// `LAT_STATS` — `Some(1)` counts instructions per opcode family, `Some(2)`
-/// also times each family (`docs/DEBUGGING.md`). Unset or empty is `None`.
+/// also times each family (`docs/tools/DEBUGGING.md`). Unset or empty is `None`.
 ///
 /// Level 2 puts a clock in the interpreter's hot loop, so it measures a slower
 /// program than level 1; the report says which level produced the numbers.

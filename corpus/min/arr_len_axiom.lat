@@ -2,10 +2,6 @@
 // Closed: the array type contributes both directions of `#len(a) == n`, and
 // return-path checking instantiates the result with the actual returned value.
 // The mutated `n + 1` postcondition remains an E2002 negative control.
-pub fn len_is_n[const n: Nat](a: &Arr[u64, n]) -> ret: u64
-  requires n >= 1
-  ensures ret == n
-  eff() cost(time <= 2, work <= 2, mem = 0)
-{
-  a.len()
+pub fn len_is_n[const n: Nat](a: &Arr[u64, n]) -> ret: u64 requires n >= 1 ensures ret == n eff() cost(time <= 2, work <= 2, mem = 0) {
+    a.len()
 }

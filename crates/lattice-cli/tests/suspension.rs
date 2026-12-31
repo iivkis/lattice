@@ -1,24 +1,21 @@
-//! A suspension point is refused by `check`, not discovered by `run`.
+//! `async`/`await` were removed from the surface (no-legacy, D-104).
 //!
-//! Before this test the two legs disagreed: `.await` erased to
-//! `LirTerm::PollPending`, the machine answered `pending`, and the *runtime* was
-//! the first thing to say no —
+//! The §4.6.3 surface (`async fn`, `Future[T]`, `.await`) briefly executed
+//! in the VM (phase 1), but the approved model is strands, not futures
+//! (`docs/design/ASYNC.md`): suspension is an effect, a suspending function
+//! is called directly in direct style, and concurrency is born only in a
+//! `task::scope` nursery. Keeping the old keywords as a compatibility
+//! surface would be exactly the legacy retention this project deletes
+//! (D-61, D-84), so every spelling of the removed surface now answers
+//! `E1002/ASYNC_REMOVED` — like a retired flag, the removal explains itself
+//! and names the replacement instead of failing with a bare parse error.
 //!
-//! ```text
-//! $ lat check a.lat     # rc=0, no diagnostics
-//! $ lat run a.lat
-//! REJECT a.lat:1 [E3007/VM]: future.poll requires the runtime, which is not attached
-//! ```
-//!
-//! — while a `stream fn` *call* was worse than a refusal: `stream fn s(x) ->
-//! u64 { yield x }` called as `s(1) + 1` printed `1`, because the body stops at
-//! the first `yield` and nothing resumes it (D-104).
-//!
-//! The boundary this test draws: the *declaration* of a `stream fn` stays legal
-//! (it is what §14.9 and `corpus/min/cap_in_stream_state.lat` measure — a state
-//! binding's capabilities), and so does creating an `async fn` future, because
-//! an unpolled future is not a wrong answer. What is refused is the construct
-//! that promises a value no leg can produce.
+//! What did *not* change: a `stream fn` *call* is still refused at `check`
+//! (`E3007/SUSPEND_UNEXECUTED`) until the nursery driver pumps it through a
+//! bounded channel, and the *declaration* of a `stream fn` stays legal —
+//! it is what §14.9 and `corpus/min/cap_in_stream_state.lat` measure. The
+//! direct-style control at the bottom pins the target shape: a plain `fn`
+//! called directly.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -44,12 +41,149 @@ fn text(o: &Output) -> String {
     )
 }
 
-/// The reproduction from D-104, verbatim.
-const AWAIT: &str = "async fn fetch() -> i64 { 41 }\n\
-                     pub fn main() -> i64 { fetch().await + 1 }\n";
+/// Assert the removed-surface refusal: `check` fails, and the diagnostic is
+/// the explanatory `E1002/ASYNC_REMOVED` naming the strands replacement.
+fn assert_removed(name: &str, src: &str) {
+    let out = run("check", name, src);
+    let t = text(&out);
+    assert!(!out.status.success(), "removed surface accepted: {t}");
+    assert!(t.contains("E1002/ASYNC_REMOVED"), "got: {t}");
+    assert!(
+        t.contains("strands"),
+        "the removal must name its replacement: {t}"
+    );
+}
+
+#[test]
+fn an_async_fn_declaration_is_removed() {
+    assert_removed(
+        "async-fn",
+        "pub async fn fetch(x: u64) -> u64\n\
+         \x20 eff() cost(time <= 4, work <= 4, mem = 0)\n\
+         {\n\
+         \x20 x + 1\n\
+         }\n\
+         pub fn main() -> u64\n\
+         \x20 eff() cost(time <= 8, work <= 8, mem = 0)\n\
+         {\n\
+         \x20 fetch(41) + fetch(0) - 1\n\
+         }\n",
+    );
+}
+
+#[test]
+fn the_await_postfix_is_removed() {
+    assert_removed(
+        "await",
+        "pub fn fetch(x: u64) -> u64\n\
+         \x20 eff() cost(time <= 4, work <= 4, mem = 0)\n\
+         {\n\
+         \x20 x + 1\n\
+         }\n\
+         pub fn main() -> u64\n\
+         \x20 eff() cost(time <= 8, work <= 8, mem = 0)\n\
+         {\n\
+         \x20 fetch(41).await + fetch(0) - 1\n\
+         }\n",
+    );
+}
+
+#[test]
+fn an_async_closure_is_removed() {
+    assert_removed(
+        "async-closure",
+        "pub fn main() -> u64\n\
+         \x20 eff() cost(time <= 8, work <= 8, mem = 0)\n\
+         {\n\
+         \x20 let f = async |x: u64| x + 1;\n\
+         \x20 42\n\
+         }\n",
+    );
+}
+
+#[test]
+fn an_async_trait_method_is_removed() {
+    assert_removed(
+        "async-trait",
+        "pub trait Greeter eff() cost(time <= 100, work <= 100, mem = 0) {\n\
+         \x20 async fn greet(&self, x: u64) -> u64\n\
+         \x20   eff() cost(time <= 4, work <= 4, mem = 0);\n\
+         }\n\
+         pub struct S { n: u64 }\n\
+         impl Greeter for S {\n\
+         \x20 async fn greet(&self, x: u64) -> u64\n\
+         \x20   eff() cost(time <= 4, work <= 4, mem = 0)\n\
+         \x20 {\n\
+         \x20   x + self.n\n\
+         \x20 }\n\
+         }\n\
+         pub fn main() -> u64\n\
+         \x20 eff() cost(time <= 8, work <= 8, mem = 0)\n\
+         {\n\
+         \x20 let s = S { n: 1 };\n\
+         \x20 s.greet(41) + s.greet(0)\n\
+         }\n",
+    );
+}
+
+#[test]
+fn an_async_impl_method_is_removed() {
+    assert_removed(
+        "async-method",
+        "struct Counter { n: u64 }\n\
+         impl Counter {\n\
+         \x20 async fn get(&self) -> u64\n\
+         \x20   eff() cost(time <= 4, work <= 4, mem = 0)\n\
+         \x20 {\n\
+         \x20   self.n\n\
+         \x20 }\n\
+         }\n\
+         pub fn main() -> u64\n\
+         \x20 eff() cost(time <= 8, work <= 8, mem = 0)\n\
+         {\n\
+         \x20 let c = Counter { n: 41 };\n\
+         \x20 c.get() + c.get()\n\
+         }\n",
+    );
+}
+
+#[test]
+fn the_old_program_is_rejected_wholesale() {
+    // The complete pre-removal shape — `async fn` + `async main` + `.await` —
+    // gets the removal diagnostic at every removed spelling, and no
+    // `Future[T]` vocabulary leaks back in.
+    let src = "pub async fn fetch(x: u64) -> u64\n\
+               \x20 eff() cost(time <= 4, work <= 4, mem = 0)\n\
+               {\n\
+               \x20 x + 1\n\
+               }\n\
+               pub async fn main() -> u64\n\
+               \x20 eff() cost(time <= 8, work <= 8, mem = 0)\n\
+               {\n\
+               \x20 fetch(41).await\n\
+               }\n";
+    let out = run("check", "old-program", src);
+    let t = text(&out);
+    assert!(!out.status.success(), "the old surface was accepted: {t}");
+    let removed = t.matches("E1002/ASYNC_REMOVED").count();
+    assert!(
+        removed >= 3,
+        "expected a removal diagnostic per removed spelling, got {removed}: {t}"
+    );
+    assert!(
+        !t.contains("Future["),
+        "the removed Future type must not be named: {t}"
+    );
+    assert!(
+        t.contains("task::scope"),
+        "the removal must point at the nursery: {t}"
+    );
+}
 
 /// A `stream fn` that is *called*. `s(1) + 1` used to print `1`: the body stops
-/// at `yield 1` and the caller receives a placeholder.
+/// at `yield 1` and the caller receives a placeholder. The call stays refused
+/// until the nursery driver exists (D-104); refusal at `check` is the honest
+/// boundary, and it is unchanged by the async-surface removal.
 const STREAM_CALL: &str = "pub stream fn s(x: u64) -> u64\n\
                            \x20 eff() cost(time <= 2, work <= 2, mem = 0)\n\
                            {\n\
@@ -59,34 +193,6 @@ const STREAM_CALL: &str = "pub stream fn s(x: u64) -> u64\n\
                            \x20 let v = s(1);\n\
                            \x20 v + 1\n\
                            }\n";
-
-#[test]
-fn await_is_refused_by_the_frontend() {
-    let out = run("check", "await", AWAIT);
-    let t = text(&out);
-    assert!(!out.status.success(), "`.await` was accepted: {t}");
-    assert!(t.contains("E3007/SUSPEND_UNEXECUTED"), "got: {t}");
-    assert!(
-        t.contains("docs/WEB.md"),
-        "the refusal must name the plan that closes it: {t}"
-    );
-}
-
-#[test]
-fn check_refuses_before_run_does() {
-    // The same verdict from both legs, and the frontend one comes first.
-    let check = text(&run("check", "await-run", AWAIT));
-    let run = text(&run("run", "await-run2", AWAIT));
-    assert!(
-        check.contains("SUSPEND_UNEXECUTED"),
-        "check did not refuse: {check}"
-    );
-    assert!(
-        !run.contains("E3007/VM"),
-        "`run` still reached the VM, which means `check` let it through: {run}"
-    );
-    assert!(run.contains("SUSPEND_UNEXECUTED"), "run said: {run}");
-}
 
 #[test]
 fn calling_a_stream_fn_is_refused() {
@@ -130,19 +236,31 @@ fn a_stream_declaration_still_checks() {
 }
 
 #[test]
-fn an_unpolled_future_is_not_a_wrong_answer() {
-    // Creating the future runs nothing; there is no value to get wrong. Refusing
-    // this would be a rule against dead code, which the language has elsewhere
-    // (`E7001`/`E7004`) and not a reason to touch the async type.
+fn the_direct_style_call_still_runs() {
+    // The target shape of the strands model: a suspending function is a
+    // plain `fn` called directly. No keyword, no future, no postfix.
     let out = run(
-        "check",
-        "future",
-        "pub async fn f(x: u64) -> u64 {\n\x20 x + 1\n}\n\
-         pub fn main() -> u64 {\n\x20 let fut = f(1);\n\x20 2u64\n}\n",
+        "run",
+        "direct",
+        "pub fn fetch(x: u64) -> u64\n\
+         \x20 eff() cost(time <= 4, work <= 4, mem = 0)\n\
+         {\n\
+         \x20 x + 1\n\
+         }\n\
+         pub fn main() -> u64\n\
+         \x20 eff() cost(time <= 12, work <= 12, mem = 0)\n\
+         {\n\
+         \x20 fetch(41) + fetch(0) - 1\n\
+         }\n",
     );
     assert!(
         out.status.success(),
-        "an unpolled future was refused: {}",
+        "a plain program stopped working: {}",
+        text(&out)
+    );
+    assert!(
+        text(&out).trim().ends_with("42"),
+        "expected 42: {}",
         text(&out)
     );
 }

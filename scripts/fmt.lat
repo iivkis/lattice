@@ -8,16 +8,14 @@
 // implements (D-65): a program that formats one cannot be built natively at all,
 // so this file stays inside the rendering both targets share. The derived half of
 // the expansion is pinned by `tests/format_expand.rs` instead.
-pub fn main(cap: &Cap[stdio]) -> i64
-  requires true
-  ensures true
-  eff(stdio) cost(time <= 4096, work <= 4096, mem <= 8192)
-{
-    print!("[{}][{}][{}][{}][{}][{:?}][{:?}][{}]\n",
-      42u64, -7i64, 255u8, true, 'x', "hey", 'y', "z");
-    print!("{} {}\n", 18446744073709551615u64, -9223372036854775808i64);
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 4Ki, work <= 4Ki, mem <= 8Ki) {
+    print!(r"[{}][{}][{}][{}][{}][{:?}][{:?}][{}]
+", 42u64, - 7i64, 255u8, true, 'x', "hey", 'y', "z");
+    print!(r"{} {}
+", 18446744073709551615u64, - 9223372036854775808i64);
     println!("{}", "héllo");
-    println!("{:?}", "q\"b\\t\tn\nc\u{1}");
+    println!("{:?}", r#"q"b\t	n
+c"#);
     println!("{:?}", '\'');
     println!("{:?}", '\n');
     println!();
@@ -26,7 +24,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
     // `Debug` a `.` or an exponent always present. Both runtimes find the
     // digits by the same precision ladder, so this line is a differential test
     // of the two ladders, not only of two printers.
-    println!("{} {} {} {}", 0.0f64, -0.0f64, 1.0f64, 0.1f64);
+    println!("{} {} {} {}", 0.0f64, - 0.0f64, 1.0f64, 0.1f64);
     println!("{} {} {}", 1e15f64, 1e16f64, 1e-5f64);
     println!("{} {}", 3.14159265358979f64, 0.0001f64);
     println!("{:?} {:?} {:?}", 1e16f64, 2.5f64, 0.0f64);

@@ -7,7 +7,9 @@
 //! program and nothing is silently dropped.
 
 use crate::layout::{Layout, LayoutEnv};
-use crate::lir::{LirField, LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy, LirValue};
+use crate::lir::{
+    FfiParamMode, LirField, LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy, LirValue,
+};
 use lattice_ast::core::{
     ArithKind, CallTarget, CoreFn, CoreInstr, CoreProgram, FloatTy, FnKind, LitVal, Op, PrimTy,
     RegionId, Terminator,
@@ -161,7 +163,7 @@ fn prim_ty(p: PrimTy) -> LirTy {
 fn lit_ty(l: &LitVal) -> LirTy {
     match l {
         LitVal::Int(_) => LirTy::int(64, true),
-        LitVal::Float(_) => LirTy::Float { bits: 64 },
+        LitVal::Float(_) => LirTy::float(FloatTy::F64),
         LitVal::Bool(_) => LirTy::Bool,
         LitVal::Char(_) => LirTy::int(32, false),
         LitVal::Unit => LirTy::Unit,
@@ -188,6 +190,16 @@ fn lit_ty(l: &LitVal) -> LirTy {
 /// width, so two erasures of the same Core function always agree.
 fn ty_name(name: &str) -> LirTy {
     match name {
+        // The C aliases take their C signedness here (`ffi_lir_ty`): without
+        // these arms a cast keyed `c_int` fell through to the `u64` default,
+        // so `rc != 0` over a `c_int` compared an `i32` load against an
+        // identity-cast `i64` literal and the module did not assemble.
+        "c_int" => LirTy::int(32, true),
+        "c_uint" => LirTy::int(32, false),
+        "c_long" => LirTy::int(64, true),
+        "c_ulong" => LirTy::int(64, false),
+        "c_size_t" => LirTy::int(64, false),
+        "c_ssize_t" => LirTy::int(64, true),
         "i8" => LirTy::int(8, true),
         "i16" => LirTy::int(16, true),
         "i32" => LirTy::int(32, true),
@@ -196,9 +208,10 @@ fn ty_name(name: &str) -> LirTy {
         "u16" => LirTy::int(16, false),
         "u32" => LirTy::int(32, false),
         "u64" | "usize" => LirTy::int(64, false),
-        "f16" | "bf16" => LirTy::Float { bits: 16 },
-        "f32" => LirTy::Float { bits: 32 },
-        "f64" => LirTy::Float { bits: 64 },
+        "f16" => LirTy::float(FloatTy::F16),
+        "bf16" => LirTy::float(FloatTy::BF16),
+        "f32" => LirTy::float(FloatTy::F32),
+        "f64" => LirTy::float(FloatTy::F64),
         "bool" => LirTy::Bool,
         "char" => LirTy::int(32, false),
         _ => LirTy::u64(),
@@ -206,11 +219,7 @@ fn ty_name(name: &str) -> LirTy {
 }
 
 fn float_ty(f: FloatTy) -> LirTy {
-    match f {
-        FloatTy::F16 | FloatTy::BF16 => LirTy::Float { bits: 16 },
-        FloatTy::F32 => LirTy::Float { bits: 32 },
-        FloatTy::F64 => LirTy::Float { bits: 64 },
-    }
+    LirTy::float(f)
 }
 
 /// The LIR type of a Core type *key* (`Op::Read { ty }` carries
@@ -222,9 +231,40 @@ fn float_ty(f: FloatTy) -> LirTy {
 /// `own`/`&` forms) keep the 8-byte opaque slot they had, which the backend
 /// passes as `ptr`.
 fn elem_lir_ty(key: &str) -> LirTy {
+    // An enum tag's stored form is the symbol pointer the constructor
+    // writes (`constructor_parts` spells it `Ptr`): a read must load that
+    // pointer back. Spelling it as an opaque `Struct` here made the LLVM
+    // inline arm take the slot's address instead, and every tag
+    // comparison read false (D-31 successor fix, 2026-12-30).
+    if key == "variant" {
+        return LirTy::Ptr {
+            to: Box::new(LirTy::int(8, false)),
+            mutable: false,
+        };
+    }
     const PRIMS: &[&str] = &[
-        "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f16", "bf16",
-        "f32", "f64", "bool", "char",
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "isize",
+        "u8",
+        "u16",
+        "u32",
+        "u64",
+        "usize",
+        "f16",
+        "bf16",
+        "f32",
+        "f64",
+        "bool",
+        "char",
+        "c_int",
+        "c_uint",
+        "c_long",
+        "c_ulong",
+        "c_size_t",
+        "c_ssize_t",
     ];
     if PRIMS.contains(&key) {
         ty_name(key)
@@ -235,6 +275,27 @@ fn elem_lir_ty(key: &str) -> LirTy {
             align: 8,
         }
     }
+}
+
+/// The `Arr { elem, len }` shape of a type key spelled `Arr[T, n]`.
+///
+/// `None` unless both parts are closed and the element has a size: a copy whose
+/// byte count is not known must not be guessed (that is the difference between a
+/// value and a wrong value).
+fn array_key_lir_ty(key: &str) -> Option<LirTy> {
+    let inner = key.strip_prefix("Arr[")?.strip_suffix(']')?;
+    let (elem, len) = inner.split_once(',')?;
+    let elem = elem_lir_ty(elem.trim());
+    if matches!(elem, LirTy::Struct { .. }) {
+        // An element this erasure only knows as an opaque word cannot be copied
+        // by size; the array is not closed.
+        return None;
+    }
+    let len: u32 = len.trim().parse().ok()?;
+    Some(LirTy::Arr {
+        elem: Box::new(elem),
+        len,
+    })
 }
 
 /// The runtime representation of a type that erases *unless a value is used*:
@@ -371,12 +432,26 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
                 "i16" => LirTy::int(16, true),
                 "u32" => LirTy::int(32, false),
                 "i32" | "c_int" | "c_uint" => LirTy::int(32, true),
-                "u64" | "c_size_t" | "c_ssize_t" | "usize" => LirTy::int(64, false),
+                // Channel endpoints (D-104 phase 2) are machine-int handles
+                // below LIR, exactly like `Fin`/`Nat` below `stored_lir_ty`:
+                // without a slot type here, erasure would drop every
+                // parameter and operand that mentions them.
+                "u64" | "c_size_t" | "c_ssize_t" | "usize" | "Sender" | "Receiver" | "Scope"
+                | "JoinHandle" | "Conn" | "Listener" => LirTy::int(64, false),
                 "i64" | "isize" | "c_long" | "c_ulong" => LirTy::int(64, true),
+                // A callable value (D-93 option (b)) is one machine word: the
+                // VM stores the callee's index in the program's function table,
+                // the native backend stores its address. Nothing in the language
+                // inspects the word — it is opaque, and only `call_value` reads
+                // it — so the two backends may disagree about its contents while
+                // agreeing about its size and about every observable answer.
+                "FnPtr" => LirTy::int(64, false),
                 "u128" => LirTy::int(128, false),
                 "i128" => LirTy::int(128, true),
-                "f32" => LirTy::Float { bits: 32 },
-                "f64" => LirTy::Float { bits: 64 },
+                "f16" => LirTy::float(FloatTy::F16),
+                "bf16" => LirTy::float(FloatTy::BF16),
+                "f32" => LirTy::float(FloatTy::F32),
+                "f64" => LirTy::float(FloatTy::F64),
                 // `&str` is a view of bytes, with the one bit that says the
                 // bytes are text (D-01.4/D-01.5).
                 "Str" | "str" => LirTy::Slice {
@@ -478,11 +553,126 @@ fn view_element_ty(ins: &CoreInstr, env: &LayoutEnv) -> Option<LirTy> {
     }
 }
 
+/// The LIR type a bind parameter crosses the C boundary with (§7.2, D-105).
+///
+/// Distinct from [`stored_lir_ty`] in exactly the places the C ABI is:
+/// a borrow crosses as a pointer (the language's by-value `&scalar`
+/// representation is not an ABI), an `own` crosses as its payload, and the
+/// `c_*` aliases take their C signedness (`lir_ty` spells `c_uint` signed).
+pub fn ffi_lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
+    use lattice_ast::surface::TypeKind;
+    match &ty.kind {
+        TypeKind::Borrow { inner, .. } => {
+            // `&CStr`/`&String` and friends are already pointer-shaped in
+            // LIR; a second indirection would declare `char**` for a `char*`.
+            if matches!(
+                head_name_of(inner).as_str(),
+                "CStr" | "String" | "Vec" | "Box" | "Ptr"
+            ) {
+                return Some(LirTy::Ptr {
+                    to: Box::new(LirTy::int(8, false)),
+                    mutable: false,
+                });
+            }
+            Some(LirTy::Ptr {
+                to: Box::new(ffi_lir_ty(inner, env)?),
+                mutable: false,
+            })
+        }
+        TypeKind::Own(inner) => ffi_lir_ty(inner, env),
+        TypeKind::Path { path, .. } => {
+            let name = path.segments.last()?.name.as_str();
+            Some(match name {
+                "c_int" => LirTy::int(32, true),
+                "c_uint" => LirTy::int(32, false),
+                "c_long" => LirTy::int(64, true),
+                "c_ulong" => LirTy::int(64, false),
+                "c_size_t" => LirTy::int(64, false),
+                "c_ssize_t" => LirTy::int(64, true),
+                _ => stored_lir_ty(ty, env)?,
+            })
+        }
+        _ => stored_lir_ty(ty, env),
+    }
+}
+
+fn head_name_of(ty: &Type) -> String {
+    use lattice_ast::surface::TypeKind;
+    match &ty.kind {
+        TypeKind::Path { path, .. } => path
+            .segments
+            .last()
+            .map(|i| i.name.clone())
+            .unwrap_or_default(),
+        TypeKind::Own(inner) | TypeKind::Borrow { inner, .. } => head_name_of(inner),
+        _ => String::new(),
+    }
+}
+
+/// Whether a bind parameter head already *is* a C pointer in LIR
+/// (`&CStr`, `own String`, …), so the operand crosses directly.
+fn ffi_ptr_shaped(head: &str) -> bool {
+    matches!(head, "CStr" | "String" | "StringBuf" | "ByteBuf" | "Ptr")
+}
+
+/// How one declared bind parameter becomes its C argument (§7.2, D-105).
+/// Mirrors the shape rules lowering enforces; anything exotic lands on
+/// `Value`/`PtrDirect` and is refused by the executors' own checks rather
+/// than silently mis-marshalled here.
+fn ffi_mode(ty: &Type, env: &LayoutEnv) -> FfiParamMode {
+    match &ty.kind {
+        TypeKind::Borrow { inner, .. } => {
+            let head = head_name_of(inner);
+            if ffi_ptr_shaped(&head) {
+                return FfiParamMode::PtrDirect;
+            }
+            if env.foreign.contains(&head) {
+                return FfiParamMode::HandleDeref;
+            }
+            match stored_lir_ty(inner, env) {
+                Some(LirTy::Int { .. } | LirTy::Float { .. } | LirTy::Bool) => {
+                    FfiParamMode::RefCell
+                }
+                // An aggregate borrow crosses as its image address.
+                _ => FfiParamMode::PtrDirect,
+            }
+        }
+        TypeKind::Own(inner) => ffi_mode_value(inner, env),
+        _ => ffi_mode_value(ty, env),
+    }
+}
+
+fn ffi_mode_value(ty: &Type, env: &LayoutEnv) -> FfiParamMode {
+    let _ = env;
+    match &ty.kind {
+        TypeKind::Own(inner) => ffi_mode_value(inner, env),
+        _ if ffi_ptr_shaped(&head_name_of(ty)) => FfiParamMode::PtrDirect,
+        _ => FfiParamMode::Value,
+    }
+}
+
 pub fn stored_lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
     if matches!(&ty.kind, TypeKind::Path { path, .. }
         if matches!(path.segments.last().map(|i| i.name.as_str()), Some("Fin" | "Nat")))
     {
         return Some(LirTy::u64());
+    }
+    // A `#[foreign]` handle is stored as the one machine word it crosses
+    // the C boundary as (§7.2): without a stored type erasure dropped
+    // every value that mentions one, which is why no bind result could
+    // ever be typed (D-105).
+    if let TypeKind::Path { path, .. } = &ty.kind {
+        if let Some(head) = path.segments.last().map(|i| i.name.as_str()) {
+            let qualified = path
+                .segments
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect::<Vec<_>>()
+                .join("::");
+            if env.foreign.contains(head) || env.foreign.contains(&qualified) {
+                return Some(LirTy::int(64, false));
+            }
+        }
     }
     match &ty.kind {
         TypeKind::Own(inner) => stored_lir_ty(inner, env),
@@ -545,7 +735,7 @@ fn parameter_candidates(core: &CoreFn) -> Vec<ValueId> {
                 used.extend(else_args.iter().copied());
             }
             Terminator::Jmp { args, .. } => used.extend(args.iter().copied()),
-            Terminator::Ret(vs, _) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
+            Terminator::Ret(vs, _) | Terminator::Yield(vs, ..) | Terminator::Stop(vs) => {
                 used.extend(vs.iter().copied());
             }
             _ => {}
@@ -1015,6 +1205,42 @@ pub fn result_layout(ty: &Type, env: &LayoutEnv) -> Option<ResultLayout> {
     })
 }
 
+/// Whether a field projection's result is the field's *address* rather
+/// than its stored value. Taking a borrow of a field (`&h.inner`,
+/// `&mut h.items`) declares a reference to the field's own type; reading
+/// a reference-typed field as a value (`s.p` for `p: &Inner`) declares
+/// the reference type itself. Both erase to a `Ptr` result, and the VM
+/// cannot tell them apart — its image representation conflates a
+/// subobject handle with a stored pointer — but LLVM storage does: an
+/// inline subobject has no stored word to load. The comparison is on
+/// stored LIR types, which are span-free (D-31 successor fix).
+fn field_is_address(
+    declared: Option<&Type>,
+    field_ty: Option<&Type>,
+    env: &LayoutEnv,
+    result_ty: &LirTy,
+) -> bool {
+    // Only a `Ptr` result can be ambiguous: a scalar or aggregate result
+    // already says whether to load or address. The lowering also
+    // annotates value reads through a borrowed base with the
+    // borrow-of-field type (derived `cmp` over `&self`, `Option` payload
+    // extraction) — those erase to scalar results and must load, so the
+    // declared-type test below is only consulted for `Ptr` results.
+    if !matches!(result_ty, LirTy::Ptr { .. }) {
+        return false;
+    }
+    let (Some(declared), Some(field_ty)) = (declared, field_ty) else {
+        return false;
+    };
+    let TypeKind::Borrow { inner, .. } = &declared.kind else {
+        return false;
+    };
+    match (stored_lir_ty(inner, env), stored_lir_ty(field_ty, env)) {
+        (Some(pointee), Some(stored)) => pointee == stored,
+        _ => false,
+    }
+}
+
 /// Resolve a field projection against the declared aggregate, including its
 /// byte offset and its index in the erased aggregate. `index` is the source
 /// declaration index; erased zero-sized fields consume neither an offset nor a
@@ -1291,7 +1517,7 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
     };
     // S2: a header region whose body is the comparison stops being a region, so
     // a loop pays one entry per iteration instead of two
-    // (`docs/SPECIALISATION.md`). This is still erasure: the program the
+    // (`docs/design/SPECIALISATION.md`). This is still erasure: the program the
     // executors run and the `.latb` claim describes is the shorter one.
     crate::specialise::inline_single_instruction_regions(&mut f);
     f.compute_hash();
@@ -1305,7 +1531,7 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
     report.promoted_arrays += ctx.promoted;
     report.zeroized += ctx.zeroized;
 
-    if core.kind == FnKind::Async {
+    if matches!(core.kind, FnKind::Async | FnKind::Stream) {
         let polls = state_machines(&f, core);
         if !polls.is_empty() {
             report.poll_functions += polls.len();
@@ -1381,7 +1607,7 @@ fn remap_params(core: &CoreFn, opts: &EraseOptions, ctx: &mut Ctx, params: &mut 
                 used.extend(else_args.iter().copied());
             }
             Terminator::Jmp { args, .. } => used.extend(args.iter().copied()),
-            Terminator::Ret(vs, _) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
+            Terminator::Ret(vs, _) | Terminator::Yield(vs, ..) | Terminator::Stop(vs) => {
                 used.extend(vs.iter().copied());
             }
             _ => {}
@@ -1857,11 +2083,46 @@ fn translate(
                 )
             }
         }
+        CopyArr { ty } => {
+            // A deep array copy (D-132): the size is the closed array type's own
+            // size, so the LIR instruction carries the type and nothing else.
+            let declared = ins
+                .result_ty
+                .as_ref()
+                .or_else(|| ins.result.and_then(|v| value_types.get(&v)))
+                .and_then(|t| stored_lir_ty(t, &opts.layout));
+            // The copy's own `ty` is spelled `Arr[T, n]`, so a closed key carries
+            // the closed size even when the erasure named no array type for the
+            // value (an `Arr::from_static` result, for one).
+            let arr = match declared {
+                Some(arr @ LirTy::Arr { .. }) => Some(arr),
+                _ => array_key_lir_ty(ty),
+            };
+            let Some(ty) = arr else {
+                // Fail closed: an array copy whose size is unknown cannot be
+                // executed, and guessing a size would copy the wrong bytes.
+                drop_value(ctx, ins);
+                ctx.layout_errors.push(format!(
+                    "array copy {} of `{ty}` has no closed `Arr[T, n]` result type",
+                    ins.result.unwrap_or(0)
+                ));
+                return None;
+            };
+            (
+                LirInstr::CopyArr {
+                    src: a(ctx, 0)?,
+                    ty,
+                },
+                true,
+            )
+        }
         Copy { .. } => {
             // A value copy is the operand under a fresh SSA name. Its LIR form is
             // `Copy`, which both backends execute without a stack slot: the VM
-            // returns the value, LLVM adds zero (or a null-offset `gep` for a
-            // pointer). `Ghost` cannot express it — erasure drops that result.
+            // returns the value, LLVM bitcasts it to its own type (a null-offset
+            // `gep` for a pointer) — a move, never an arithmetic step, so -0 and
+            // NaN payloads survive identically on both legs. `Ghost` cannot
+            // express it — erasure drops that result.
             (LirInstr::Copy(a(ctx, 0)?), true)
         }
         Offset { ty } => {
@@ -2009,12 +2270,15 @@ fn translate(
                     .unwrap_or(0);
                 (fallback, offset, *index)
             });
+            let address =
+                field_is_address(declared, source_field_ty.as_ref(), &opts.layout, &result_ty);
             (
                 LirInstr::Field {
                     base: a(ctx, 0)?,
                     index: retained_index,
                     ty: result_ty,
                     offset,
+                    address,
                 },
                 true,
             )
@@ -2085,12 +2349,15 @@ fn translate(
                     return None;
                 }
             };
+            let address =
+                field_is_address(declared, source_field_ty.as_ref(), &opts.layout, &result_ty);
             (
                 LirInstr::Field {
                     base: a(ctx, 0)?,
                     index: retained_index,
                     ty: result_ty,
                     offset,
+                    address,
                 },
                 true,
             )
@@ -2212,12 +2479,51 @@ fn translate(
                 ins.result.is_some(),
             )
         }
-        FfiCall { symbol, .. } => {
+        FfiCall {
+            symbol,
+            lib,
+            cap,
+            replayable,
+            outs,
+            passes,
+            ..
+        } => {
+            // A certified bind call (§7.2, D-105): the C parameter list and
+            // the canonical return slots ride on the instruction signature
+            // lowering annotated. The mapping is strict — a parameter or
+            // slot with no LIR type fails the whole erasure rather than
+            // silently shifting `outs`/`passes` indices onto wrong
+            // arguments. (Lowering refuses the shapes it can see; this is
+            // the backstop for the ones it cannot.)
             ctx.runtime += 1;
+            let sig = ins.signature.as_ref()?;
+            let mut params = Vec::with_capacity(sig.params.len());
+            let mut modes = Vec::with_capacity(sig.params.len());
+            for t in &sig.params {
+                params.push(ffi_lir_ty(t, &opts.layout)?);
+                modes.push(ffi_mode(t, &opts.layout));
+            }
+            let mut rets = Vec::with_capacity(sig.rets.len());
+            for t in &sig.rets {
+                rets.push(stored_lir_ty(t, &opts.layout)?);
+            }
+            let rets = if rets.is_empty() {
+                vec![LirTy::Unit]
+            } else {
+                rets
+            };
             (
-                LirInstr::Runtime {
-                    primitive: format!("ffi:{symbol}"),
+                LirInstr::FfiCall {
+                    symbol: symbol.clone(),
+                    lib: lib.clone(),
+                    cap: cap.clone(),
+                    replayable: *replayable,
                     args: ctx.values(&ins.operands),
+                    params,
+                    modes,
+                    rets,
+                    outs: outs.clone(),
+                    passes: passes.clone(),
                 },
                 true,
             )
@@ -2237,8 +2543,6 @@ fn translate(
         | BoxNew
         | BoxIntoInner
         | Atomic { .. }
-        | FutureNew { .. }
-        | Poll
         | Spawn
         | Join
         | Cancel
@@ -2365,6 +2669,60 @@ fn translate(
                 )
             }
         }
+        // An indirect call is structural, not a runtime primitive (D-93): the
+        // callee is an operand, so falling into the arm below would have made it
+        // `Runtime { primitive: "op:call_value" }` — a hook nothing implements.
+        FnAddr { symbol } => {
+            let ty = ins
+                .result_ty
+                .clone()
+                .and_then(|t| stored_lir_ty(&t, &opts.layout))
+                .unwrap_or(LirTy::int(64, false));
+            (
+                LirInstr::FnAddr {
+                    symbol: symbol.clone(),
+                    ty,
+                },
+                true,
+            )
+        }
+        CallValue { nargs } => {
+            let callee = a(ctx, 0)?;
+            let formal = ins.signature.as_ref().map(|s| s.params.clone());
+            let mut args = Vec::new();
+            for (i, operand) in ins
+                .operands
+                .iter()
+                .skip(1)
+                .take((*nargs as usize).min(ins.operands.len().saturating_sub(1)))
+                .enumerate()
+            {
+                let ty = formal
+                    .as_ref()
+                    .and_then(|ps| ps.get(i))
+                    .and_then(|t| stored_lir_ty(t, &opts.layout))
+                    .or_else(|| {
+                        value_types
+                            .get(operand)
+                            .and_then(|t| stored_lir_ty(t, &opts.layout))
+                    });
+                let Some(ty) = ty else { continue };
+                if let Some(value) = ctx.value(*operand) {
+                    args.push((value, ty));
+                }
+            }
+            let returns = ins
+                .signature
+                .as_ref()
+                .map(|s| s.rets.clone())
+                .or_else(|| ins.result_ty.clone().map(|t| vec![t]))
+                .unwrap_or_default();
+            let rets = returns
+                .iter()
+                .filter_map(|t| stored_lir_ty(t, &opts.layout))
+                .collect::<Vec<_>>();
+            (LirInstr::CallValue { callee, args, rets }, true)
+        }
         other => {
             // Everything else (tensors, vector lanes, gradients) is a runtime
             // primitive: the VM and the LLVM backend implement the same set.
@@ -2425,8 +2783,6 @@ fn op_primitive(op: &Op) -> String {
         Op::BoxNew => "box.new".into(),
         Op::BoxIntoInner => "box.into_inner".into(),
         Op::Atomic { op, .. } => format!("atomic:{op:?}"),
-        Op::FutureNew { .. } => "future.new".into(),
-        Op::Poll => "future.poll".into(),
         Op::Spawn => "task.spawn".into(),
         Op::Join => "task.join".into(),
         Op::Cancel => "task.cancel".into(),
@@ -2438,7 +2794,7 @@ fn op_primitive(op: &Op) -> String {
 fn translate_term(
     t: &Terminator,
     ctx: &Ctx,
-    entry: RegionId,
+    _entry: RegionId,
     core: &CoreFn,
     opts: &EraseOptions,
 ) -> LirTerm {
@@ -2506,15 +2862,33 @@ fn translate_term(
             )
         }
         Terminator::Unreachable => LirTerm::Unreachable,
-        Terminator::Suspend(target) => LirTerm::Jmp {
+        Terminator::Suspend(target, args) => LirTerm::Suspend {
             target: *target,
-            args: Vec::new(),
+            args: args_to(*target, args),
         },
         Terminator::FoldBrk(t) | Terminator::ParJoin(t) => LirTerm::Jmp {
             target: *t,
             args: Vec::new(),
         },
-        Terminator::Yield(_) | Terminator::Stop(_) => LirTerm::PollPending(entry),
+        Terminator::Yield(vs, target, args) => LirTerm::Yield {
+            values: vs.iter().filter_map(|v| ctx.value(*v)).collect(),
+            target: *target,
+            args: args_to(*target, args),
+        },
+        Terminator::Stop(vs) => {
+            // A stream `stop` is the pump's completion: the retained
+            // values are the task result, exactly like a return.
+            let values = if core.rets.len() == vs.len() {
+                vs.iter()
+                    .zip(&core.rets)
+                    .filter(|(_, ty)| stored_lir_ty(ty, &opts.layout).is_some())
+                    .filter_map(|(v, _)| ctx.value(*v))
+                    .collect()
+            } else {
+                ctx.values(vs)
+            };
+            LirTerm::Ret(values, Vec::new())
+        }
     }
 }
 
@@ -2524,7 +2898,10 @@ fn state_machines(f: &LirFn, core: &CoreFn) -> Vec<LirFn> {
         .regions
         .iter()
         .filter_map(|r| match r.term {
-            Terminator::Suspend(t) => Some(t),
+            Terminator::Suspend(t, _) => Some(t),
+            // A stream yield cuts the poll the same way (D-104 driver):
+            // its continuation region's parameters are future state.
+            Terminator::Yield(_, t, _) => Some(t),
             _ => None,
         })
         .collect();
@@ -2543,11 +2920,18 @@ fn state_machines(f: &LirFn, core: &CoreFn) -> Vec<LirFn> {
         }
     }
     let mut polls = vec![LirFn {
-        name: format!("{}$poll", f.name),
+        // The poll function keeps the original name: entry lookup (`main`)
+        // and call targets resolve by it, and `is_poll` distinguishes it
+        // (renaming to `$poll` broke entry resolution, D-104 phase 2).
+        name: f.name.clone(),
         core_hash: f.core_hash.clone(),
         hash: Hash::zero(),
         params: f.params.clone(),
-        rets: vec![LirTy::u64()],
+        // The poll function keeps the original result types: `Ret` is Ready
+        // with typed values, `Suspend` is Pending with resume inputs
+        // (D-104 phase 2). Encoding Ready as one u64 state word was the
+        // sketch this replaces.
+        rets: f.rets.clone(),
         entry: f.entry,
         regions: f.regions.clone(),
         is_poll: true,
@@ -2571,6 +2955,7 @@ pub fn erase_program(prog: &CoreProgram, opts: &EraseOptions) -> (LirProgram, Er
     for f in &prog.functions {
         functions.push(erase_fn(f, opts, &mut report));
     }
+    resolve_short_targets(&mut functions);
     let exports = crate::exports::ExportTable::build(&functions, opts);
     let mut program = LirProgram {
         functions,
@@ -2586,6 +2971,54 @@ pub fn erase_program(prog: &CoreProgram, opts: &EraseOptions) -> (LirProgram, Er
     // carry a program without carrying the frontend (`lattice_lir::payload`).
     program.resolve_aggregates();
     (program, report)
+}
+
+/// Short method targets (`Fnv1a64::write_u64`, `u64::hash`) are emitted by
+/// lowering/monomorphisation when the concrete impl lives in a stdlib
+/// module: the runtime symbol is qualified (`core::hash::Fnv1a64::write_u64`)
+/// and no backend resolved the short form, so the call died with
+/// `no such function` (Phase C). Resolve each call target that is not
+/// already a function name to the unique function whose name (before any
+/// `@` specialization suffix) ends with `::{target}`; ambiguous or
+/// unmatched targets are left untouched so they fail loudly at the backend
+/// that cannot resolve them.
+fn resolve_short_targets(functions: &mut [LirFn]) {
+    let names: Vec<String> = functions.iter().map(|f| f.name.clone()).collect();
+    let known: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    for f in functions.iter_mut() {
+        for region in &mut f.regions {
+            for ins in &mut region.instrs {
+                let target = match ins {
+                    LirInstr::Call { target, .. } => target,
+                    _ => continue,
+                };
+                if known.contains(target.as_str())
+                    || !target.contains("::")
+                    || target.starts_with("__lat")
+                    || target.starts_with("cap:")
+                    || target.starts_with("fnptr")
+                    || target.starts_with('#')
+                {
+                    continue;
+                }
+                let suffix = format!("::{target}");
+                let mut found: Option<String> = None;
+                for name in &names {
+                    let base = name.split('@').next().unwrap_or(name);
+                    if base.ends_with(&suffix) {
+                        if found.is_some() {
+                            found = None;
+                            break;
+                        }
+                        found = Some(name.clone());
+                    }
+                }
+                if let Some(full) = found {
+                    *target = full;
+                }
+            }
+        }
+    }
 }
 
 fn erasure_diagnostic(function: &str, message: impl Into<String>) -> Diagnostic {
@@ -2784,11 +3217,21 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
                 LirTerm::Jmp { target, args } => {
                     check_edge(*target, args, "jump")?;
                 }
+                LirTerm::Suspend { target, args } => {
+                    check_edge(*target, args, "suspend")?;
+                }
+                LirTerm::Yield {
+                    values,
+                    target,
+                    args,
+                } => {
+                    check_lir_values(defined, &f.name, r.id, values.iter().copied(), "yield")?;
+                    check_edge(*target, args, "yield edge")?;
+                }
                 LirTerm::Ret(values, _) => {
                     check_lir_values(defined, &f.name, r.id, values.iter().copied(), "return")?;
-                    // Generated poll functions retain the original region bodies
-                    // but expose an encoded-state return ABI, so their original
-                    // return lists are intentionally not the poll signature.
+                    // Generated poll functions retain the original regions and
+                    // result types: `Ret` is Ready, `Suspend` is Pending.
                     if !poll && reachable.contains(&r.id) && values.len() != f.rets.len() {
                         return Err(erasure_diagnostic(
                             &f.name,
@@ -2926,7 +3369,7 @@ mod tests {
                 assert_eq!(op, "fsub");
                 assert_eq!(args, &vec![0, 1]);
                 assert_eq!(*order, lattice_ast::core::ReduceOrder::Tree);
-                assert_eq!(ty, &LirTy::Float { bits: 64 });
+                assert_eq!(ty, &LirTy::float(FloatTy::F64));
             }
             other => panic!("expected structured reduce, got {other:?}"),
         }
@@ -2979,6 +3422,22 @@ mod tests {
             LirInstr::Const(LitVal::Int(42), ty) => assert_eq!(*ty, LirTy::int(64, true)),
             other => panic!("expected a const, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn c_alias_type_keys_take_c_signedness() {
+        // `ty_name` keys the cast operands erasure derives from Core type
+        // keys: without the `c_*` arms a cast to `c_int` fell through to the
+        // `u64` default, so `rc != 0` over a bind result compared an `i32`
+        // load against an identity-cast `i64` literal and the module did
+        // not assemble (D-105).
+        assert_eq!(ty_name("c_int"), LirTy::int(32, true));
+        assert_eq!(ty_name("c_uint"), LirTy::int(32, false));
+        assert_eq!(ty_name("c_long"), LirTy::int(64, true));
+        assert_eq!(ty_name("c_ulong"), LirTy::int(64, false));
+        assert_eq!(ty_name("c_size_t"), LirTy::int(64, false));
+        assert_eq!(ty_name("c_ssize_t"), LirTy::int(64, true));
+        assert_eq!(elem_lir_ty("c_int"), LirTy::int(32, true));
     }
 
     #[test]
@@ -3131,7 +3590,7 @@ mod tests {
             rets: vec![crate::test_type("u32")],
             entry: 0,
             regions: vec![
-                region(0, vec![], Terminator::Suspend(1)),
+                region(0, vec![], Terminator::Suspend(1, Vec::new())),
                 CoreRegion {
                     id: 1,
                     label: "resume".into(),
@@ -3147,7 +3606,7 @@ mod tests {
         let mut report = EraseReport::default();
         let lir = erase_fn(&f, &EraseOptions::default(), &mut report);
         assert!(lir.is_poll);
-        assert_eq!(lir.name, "fetch$poll");
+        assert_eq!(lir.name, "fetch", "the poll function keeps the name");
         assert_eq!(report.poll_functions, 1);
         assert_eq!(
             lir.state_slots.len(),
@@ -3156,8 +3615,12 @@ mod tests {
         );
         assert_eq!(
             lir.rets,
-            vec![LirTy::u64()],
-            "poll returns an encoded state"
+            vec![LirTy::int(32, false)],
+            "poll keeps the original result types: Ret is Ready"
+        );
+        assert!(
+            matches!(lir.regions[0].term, LirTerm::Suspend { target: 1, .. }),
+            "the suspend point survives erasure as a cut, not a jump"
         );
     }
 
@@ -3261,7 +3724,7 @@ mod tests {
             lhs: 0,
             rhs: 1,
             addend: 999,
-            ty: LirTy::Float { bits: 64 },
+            ty: LirTy::float(FloatTy::F64),
         };
         let error = validate_program(&LirProgram {
             functions: vec![invalid],

@@ -26,7 +26,7 @@
 # the *minimum* of `--repeat` runs is kept, alternating which side goes first: a
 # minimum is the least noisy estimator on a shared machine, and the alternation is
 # what stopped link-order and thermal drift from being read as a win in
-# `docs/BENCH.md` §2.1. Answers are compared byte for byte in the same run.
+# `docs/perf/BENCH.md` §2.1. Answers are compared byte for byte in the same run.
 #
 # What the numbers mean, and what they do not
 #
@@ -49,7 +49,7 @@ node=$(command -v node 2>/dev/null || true)
 # Flags for the engine itself. `--js-flags --jitless` runs the same program on
 # V8's interpreter (Ignition) instead of its optimising tiers, which separates
 # "a JIT is faster" from "their interpreter is faster" — the control experiment
-# `docs/BENCH.md` §2.3 reports.
+# `docs/perf/BENCH.md` §2.3 reports.
 jsflags=()
 
 usage() {
@@ -223,5 +223,5 @@ How to read it
     arena, `Vec`/`VecDeque`/`String` from the runtime); the `.js` programs are the
     same algorithms in JavaScript's own idiom (doubles, V8's heap). That is the
     comparison a parity check wants: not two registers sets, but two languages.
-  * `docs/BENCH.md` §2.3 records the result and what was made of it.
+  * `docs/perf/BENCH.md` §2.3 records the result and what was made of it.
 FOOT

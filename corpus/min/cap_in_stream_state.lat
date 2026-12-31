@@ -2,17 +2,10 @@
 // Closed: signature state is included in reachable capabilities, so this
 // declared `eff(net)` is justified.  The variant without a state capability
 // (`effect_without_cap.lat`) remains the E3005 negative control.
-trait BotApi eff(net) cost(time <= 300000, work <= 300000, mem <= 65536) {
-  fn send_text(&self, chat_id: i64, text: &str) -> bool;
+trait BotApi eff(net) cost(time <= 300K, work <= 300K, mem <= 64Ki) {
+    fn send_text(&self, chat_id: i64, text: &str) -> bool;
 }
-
-pub stream fn step[Api: BotApi](chat_id: i64, is_start: bool) -> bool
-  state(api: own Api, net_cap: &Cap[net])
-  inv true
-  requires true
-  ensures true
-  eff(net) cost(time <= 500000, work <= 500000, mem <= 131072)
-{
-  let sent = api.send_text(chat_id, "hi");
-  yield sent && is_start;
+pub stream fn step[Api: BotApi](chat_id: i64, is_start: bool) -> bool state(api: own Api, net_cap: &Cap[net]) eff(net) cost(time <= 500K, work <= 500K, mem <= 128Ki) {
+    let sent = api.send_text(chat_id, "hi");
+    yield sent && is_start;
 }

@@ -1,6 +1,6 @@
 //! Compile-time specialisation of erased LIR.
 //!
-//! The first entry here is `S1` from `docs/SPECIALISATION.md`: a literal that
+//! The first entry here is `S1` from `docs/design/SPECIALISATION.md`: a literal that
 //! only ever feeds a binary operation becomes part of that operation
 //! (`LirInstr::BinK`), instead of being materialised in a slot by a `Const` that
 //! the interpreter then dispatches, writes and reads.
@@ -158,7 +158,13 @@ fn term_reads(term: &LirTerm) -> Vec<LirValue> {
             out.extend(then_args.iter().copied());
             out.extend(else_args.iter().copied());
         }
-        LirTerm::Jmp { args, .. } => out.extend(args.iter().copied()),
+        LirTerm::Jmp { args, .. } | LirTerm::Suspend { args, .. } => {
+            out.extend(args.iter().copied())
+        }
+        LirTerm::Yield { values, args, .. } => {
+            out.extend(values.iter().copied());
+            out.extend(args.iter().copied());
+        }
         LirTerm::Ret(values, writebacks) => {
             out.extend(values.iter().copied());
             out.extend(writebacks.iter().map(|(_, value)| *value));
@@ -170,7 +176,7 @@ fn term_reads(term: &LirTerm) -> Vec<LirValue> {
 
 /// Inline a region whose whole body is one pure instruction into each of its
 /// predecessors, so the edge into it stops being an edge (`S2` in
-/// `docs/SPECIALISATION.md`).
+/// `docs/design/SPECIALISATION.md`).
 ///
 /// The shape this targets is the one every `while` loop erases to: a header
 /// region whose only instruction is the comparison and whose terminator is the
@@ -337,7 +343,9 @@ fn term_targets(term: &LirTerm) -> Vec<u32> {
             else_region,
             ..
         } => vec![*then_region, *else_region],
-        LirTerm::Jmp { target, .. } => vec![*target],
+        LirTerm::Jmp { target, .. }
+        | LirTerm::Suspend { target, .. }
+        | LirTerm::Yield { target, .. } => vec![*target],
         LirTerm::Ret(..) | LirTerm::PollPending(_) | LirTerm::Unreachable => Vec::new(),
     }
 }
@@ -366,6 +374,15 @@ fn subst_term(term: &LirTerm, map: &std::collections::BTreeMap<LirValue, LirValu
             values.iter().map(s).collect(),
             writebacks.iter().map(|(slot, v)| (*slot, s(v))).collect(),
         ),
+        LirTerm::Yield {
+            values,
+            target,
+            args,
+        } => LirTerm::Yield {
+            values: values.iter().map(s).collect(),
+            target: *target,
+            args: args.iter().map(s).collect(),
+        },
         other => other.clone(),
     }
 }

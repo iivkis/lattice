@@ -103,6 +103,7 @@ fn escaping_allocations(f: &LirFn) -> BTreeSet<LirValue> {
                 | LirInstr::FoldBegin { .. }
                 | LirInstr::FoldNext { .. }
                 | LirInstr::ParJoin { .. }
+                | LirInstr::FnAddr { .. }
                 | LirInstr::Const(..) => {}
                 // Native length queries read the allocation header. Promoting
                 // this block to an `alloca` would make `lat_alloc_len` inspect
@@ -116,6 +117,9 @@ fn escaping_allocations(f: &LirFn) -> BTreeSet<LirValue> {
                     mark(*value);
                 }
                 LirInstr::Copy(value) | LirInstr::Free(value) => mark(*value),
+                // A copy reads the source's bytes and returns fresh storage, so
+                // the source keeps its identity (it is not promoted to the stack).
+                LirInstr::CopyArr { src, .. } => mark(*src),
                 // A slice value holds the address of its first element, so the
                 // base keeps its identity for as long as the slice can be used.
                 LirInstr::MakeSlice { base, .. } | LirInstr::SliceAt { base, .. } => mark(*base),
@@ -135,8 +139,19 @@ fn escaping_allocations(f: &LirFn) -> BTreeSet<LirValue> {
                 LirInstr::Construct { args, .. }
                 | LirInstr::ValuedParJoin { args, .. }
                 | LirInstr::Reduce { args, .. }
+                // Arguments cross into C: the callee may retain any pointer
+                // it is handed, so every operand escapes like a call's.
+                | LirInstr::FfiCall { args, .. }
                 | LirInstr::Runtime { args, .. } => {
                     for value in args {
+                        mark(*value);
+                    }
+                }
+                // An indirect call hands its arguments to a callee the compiler
+                // cannot see, so they escape exactly like a direct call's.
+                LirInstr::CallValue { callee, args, .. } => {
+                    mark(*callee);
+                    for (value, _) in args {
                         mark(*value);
                     }
                 }
@@ -161,8 +176,15 @@ fn escaping_allocations(f: &LirFn) -> BTreeSet<LirValue> {
             }
         }
         match &region.term {
-            LirTerm::Ret(values, _) | LirTerm::Jmp { args: values, .. } => {
+            LirTerm::Ret(values, _)
+            | LirTerm::Jmp { args: values, .. }
+            | LirTerm::Suspend { args: values, .. } => {
                 for value in values {
+                    mark(*value);
+                }
+            }
+            LirTerm::Yield { values, args, .. } => {
+                for value in values.iter().chain(args.iter()) {
                     mark(*value);
                 }
             }

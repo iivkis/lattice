@@ -21,8 +21,10 @@ pub enum DeriveType {
         bits: u8,
         signed: bool,
     },
+    /// A floating-point field. The format is the type, not its width:
+    /// `f16` and `bf16` are both two bytes and round differently (D-13).
     Float {
-        bits: u8,
+        kind: crate::core::FloatTy,
     },
     Str,
     String,
@@ -188,9 +190,9 @@ fn encode_type(out: &mut Vec<u8>, ty: &DeriveType) {
             out.push(*bits);
             out.push(u8::from(*signed));
         }
-        DeriveType::Float { bits } => {
+        DeriveType::Float { kind } => {
             out.push(4);
-            out.push(*bits);
+            out.push(kind.tag());
         }
         DeriveType::Str => out.push(5),
         DeriveType::String => out.push(6),
@@ -278,7 +280,10 @@ fn decode_type(c: &mut Cursor<'_>) -> Result<DeriveType, String> {
             bits: c.u8()?,
             signed: c.u8()? != 0,
         },
-        4 => DeriveType::Float { bits: c.u8()? },
+        4 => DeriveType::Float {
+            kind: crate::core::FloatTy::from_tag(c.u8()?)
+                .ok_or("derive schema has an unknown float kind")?,
+        },
         5 => DeriveType::Str,
         6 => DeriveType::String,
         7 => DeriveType::Bytes,

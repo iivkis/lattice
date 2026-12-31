@@ -150,7 +150,7 @@ fn an_unknown_builtin_method_is_refused_by_name() {
 /// through a different path (stdlib impl, associated constructor, the
 /// `lower_vec_method`/`lower_buffer_method` planners), so the set covers all of
 /// them rather than one.
-const POSITIVE: &str = "pub fn vec_ok() -> u64 eff() cost(time <= 4, work <= 4, mem <= 8) {\n\
+const POSITIVE: &str = "pub fn vec_ok() -> u64 eff() cost(time <= 8, work <= 8, mem <= 8) {\n\
                         \x20 let mut v: own Vec[u64] = Vec::new();\n\
                         \x20 v.push(1u64);\n\
                         \x20 let n = v.len();\n\
@@ -164,7 +164,7 @@ const POSITIVE: &str = "pub fn vec_ok() -> u64 eff() cost(time <= 4, work <= 4, 
                         \x20 s.free();\n\
                         \x20 n\n\
                         }\n\
-                        pub fn buf_ok() -> u64 eff() cost(time <= 4, work <= 4, mem = 0) {\n\
+                        pub fn buf_ok() -> u64 eff() cost(time <= 16, work <= 16, mem = 0) {\n\
                         \x20 let r: Result[own StringBuf[8], u64] = StringBuf::from_str(\"ab\");\n\
                         \x20 match r {\n\
                         \x20   Ok(b) => { let n = b.len(); b.free(); n }\n\
@@ -188,7 +188,7 @@ fn the_real_vocabulary_still_checks() {
 /// The same vocabulary, in a program with a `main` — `lat run` needs an entry
 /// point, and `E7004/VACUOUS_WRAPPER` refuses a `main` that only forwards to a
 /// helper, so the control does the work itself.
-const RUNTIME: &str = "pub fn main() -> u64 eff() cost(time <= 8, work <= 8, mem <= 16) {\n\
+const RUNTIME: &str = "pub fn main() -> u64 eff() cost(time <= 16, work <= 16, mem <= 16) {\n\
                        \x20 let mut v: own Vec[u64] = Vec::new();\n\
                        \x20 v.push(2u64);\n\
                        \x20 v.push(3u64);\n\

@@ -10,13 +10,16 @@ use crate::fast::{Cmp, FastOp, FastTerm, IntOp};
 use crate::value::{canonicalize_nan, Value};
 use crate::ARENA_ALIGN;
 use lattice_ast::core::RegionId;
-use lattice_ast::core::{CmpPred, LitVal, ReduceOrder};
+use lattice_ast::core::{CmpPred, FloatTy, LitVal, ReduceOrder};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
-use lattice_lir::lir::{reduction_plan, LirFn, LirInstr, LirProgram, LirTerm, LirTy, LirValue};
+use lattice_lir::lir::{
+    reduction_plan, FfiParamMode, LirFn, LirInstr, LirProgram, LirTerm, LirTy, LirValue,
+};
 use lattice_runtime::record::{RecordKind, TraceRecord};
 use lattice_runtime::recorder::Recorder;
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -302,6 +305,148 @@ impl RuntimeHook for RecordingRuntime {
     }
 }
 
+/// One bounded channel (SPEC §4.6.4, D-104 phase 2): a FIFO of at most
+/// `cap` values with a sender census — `recv` answers `None` once the
+/// queue is drained and the census reaches zero, and a dead receiver
+/// fails every later `send` with the value handed back.
+struct ChanState {
+    cap: usize,
+    queue: VecDeque<Value>,
+    senders: u32,
+    receiver_alive: bool,
+}
+
+/// What a strand is parked on in the fake reactor (REACTOR.md §2/§7):
+/// the wakeup contract is by connection index and generation — the
+/// deterministic VM twin of a CQE's `(conn_idx, generation, op)`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetPend {
+    Accept,
+    Recv(usize),
+    Send(usize),
+}
+
+/// One provided-buffer pool slot: an arena allocation the handler may
+/// borrow as a slice. `borrowed` is set by `net.recv` and cleared by
+/// release/eviction — the pool lent it, the handler must give it back.
+struct FakeSlot {
+    ptr: u32,
+    len: usize,
+    borrowed: bool,
+}
+
+/// Per-connection state in the fake reactor (REACTOR.md §3): the owned
+/// accumulation buffer (`acc`) and its send twin are the connection's
+/// own memory, never the pool's; `ready` holds delivered-but-unconsumed
+/// pool slots, whose count is the burst accounting of §3.
+struct FakeConn {
+    generation: u64,
+    acc: Vec<u8>,
+    send_acc: Vec<u8>,
+    ready: VecDeque<usize>,
+    in_flight_send: bool,
+    slow: bool,
+    /// The peer half-closed its side: `recv` answers end-of-stream once the
+    /// delivered slots are drained. The fake has no sockets, so this is the
+    /// only way a scripted scenario can say "the client is done sending" —
+    /// without it a keep-alive worker waits for a second request forever
+    /// (D-122).
+    eof: bool,
+}
+
+/// One scripted network event (REACTOR.md §7): the fake is fed by
+/// scripts, applied at scheduler-idle points (when nothing is runnable
+/// the kernel has, in effect, already delivered them).
+enum NetEvent {
+    Accept,
+    Arrive {
+        conn: usize,
+        generation: u64,
+        data: Vec<u8>,
+    },
+    SendDone {
+        conn: usize,
+        generation: u64,
+        n: usize,
+    },
+    /// The peer closed its write side (`net::script_close`).
+    Eof {
+        conn: usize,
+        generation: u64,
+    },
+}
+
+/// The deterministic fake reactor: a provided-buffer pool, the
+/// connection table, and the event script. `net.*` primitives are
+/// driver-owned like `chan.*`; handles pack `(generation, conn_idx)`.
+struct FakeReactor {
+    pool: Vec<Option<FakeSlot>>,
+    slot_bytes: usize,
+    cap_acc: usize,
+    cap_acc_out: usize,
+    k_burst: usize,
+    conns: Vec<Option<FakeConn>>,
+    generations: Vec<u64>,
+    accept_q: VecDeque<usize>,
+    script: VecDeque<NetEvent>,
+    configured: bool,
+    /// Events addressed to a `(conn, generation)` that is not live. §2 says the
+    /// kernel already spent the slot, so they are dropped rather than fatal —
+    /// but a script that asks for a connection nobody opened is a mistake, and
+    /// a deadlock is the wrong way to learn about it. Kept for the report.
+    stale: Vec<String>,
+}
+
+impl FakeReactor {
+    fn new() -> FakeReactor {
+        FakeReactor {
+            pool: Vec::new(),
+            slot_bytes: 0,
+            cap_acc: 0,
+            cap_acc_out: 0,
+            k_burst: 0,
+            conns: Vec::new(),
+            generations: Vec::new(),
+            accept_q: VecDeque::new(),
+            script: VecDeque::new(),
+            configured: false,
+            stale: Vec::new(),
+        }
+    }
+
+    fn free_slot(&self) -> Option<usize> {
+        self.pool.iter().position(|s| s.is_none())
+    }
+
+    fn pool_free(&self) -> usize {
+        self.pool.iter().filter(|s| s.is_none()).count()
+    }
+
+    /// The live connection for a packed handle, generation checked:
+    /// a stale handle (index reused by a newer incarnation) is absent,
+    /// which is the §2 drop-by-generation rule at the primitive level.
+    fn live(&self, idx: usize, generation: u64) -> Option<&FakeConn> {
+        let conn = self.conns.get(idx)?.as_ref()?;
+        (conn.generation == generation).then_some(conn)
+    }
+
+    fn live_mut(&mut self, idx: usize, generation: u64) -> Option<&mut FakeConn> {
+        let conn = self.conns.get_mut(idx)?.as_mut()?;
+        (conn.generation == generation).then_some(conn)
+    }
+}
+
+fn pack_conn(idx: usize, generation: u64) -> i128 {
+    ((generation as i128) << 32) | idx as i128
+}
+
+fn unpack_conn(handle: i128) -> Option<(usize, u64)> {
+    if handle < 0 {
+        return None;
+    }
+    Some(((handle & 0xffff_ffff) as usize, (handle >> 32) as u64))
+}
+
 /// What a run produced.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunOutcome {
@@ -313,6 +458,9 @@ pub struct RunOutcome {
     pub zeroized: usize,
     /// True when the function suspended instead of returning (async `$poll`).
     pub pending: Option<u32>,
+    /// Values handed to the driver by a stream `yield` (D-104 stream
+    /// driver); empty on every other exit.
+    pub yielded: Vec<Value>,
 }
 
 /// How an unboxed integer chain (`crate::fast`) hands control back.
@@ -322,6 +470,11 @@ enum FastExit {
     Next(u32),
     /// The chain reached a return, with the values the interpreter would return.
     Return(Vec<Value>, Vec<(usize, Value)>),
+    /// Smart tier-up: the interpreted chain banked enough steps for machine
+    /// code (`tier_threshold`). The named region is already bound (its
+    /// parameters are in their slots); the interpreter re-enters it and
+    /// `try_jit` compiles it now.
+    TierUp(u32),
 }
 
 /// One `u64` operation of a chain, on 64-bit lanes.
@@ -393,6 +546,26 @@ pub(crate) fn fast_int(kind: IntOp, x: u64, y: u64) -> Result<u64, Trap> {
     }
 }
 
+/// Interpreted steps a region/function must bank before smart tier-up
+/// compiles it (`LAT_JIT` unset; `LAT_JIT=1` compiles at first entry).
+///
+/// The constants are a breakeven with a safety factor, in the step currency
+/// the `cost` clauses already use. Measured on this machine (release):
+/// compiling costs ~8us + 0.14us per instruction (encode probe against
+/// `Program::compile_chain`), and a step saved by machine code is worth
+/// ~6.6ns (J1 `arith` against the J0 interpreted chain), so breakeven is
+/// ~1200 + 21xinstrs banked steps. The threshold sits ~6x past breakeven,
+/// which buys the guarantee that matters: by the time anything compiles,
+/// the interpreted work already done would have paid for the compilation
+/// several times over, so smart mode is never slower than the pure
+/// interpreter by more than one compilation per region - and regions
+/// executed once (the common case in short `lat run` invocations and test
+/// suites) are never compiled at all. A debug build scales both sides
+/// together and lands on the same breakeven within the safety factor.
+fn tier_threshold(instrs: u64) -> u64 {
+    8192 + 128 * instrs
+}
+
 /// What `LAT_JIT_STATS` measures: the second executor's own bookkeeping.
 ///
 /// `LAT_STATS` counts what the interpreter did and must not see a compiled
@@ -416,6 +589,10 @@ pub struct JitStats {
     /// Regions compiled, and regions answered by the process-wide cache (J4).
     pub compiled: u64,
     pub reused: u64,
+    /// Tier-up deferrals (smart mode): entries that interpreted instead of
+    /// compiling, and compilations that happened after banking the threshold.
+    pub tier_deferred: u64,
+    pub tier_compiled: u64,
     /// Bytes of machine code the cache is holding, and the ones it turned away
     /// because the budget was full.
     pub bytes: usize,
@@ -432,12 +609,14 @@ impl JitStats {
             self.entries, self.steps, self.edges, self.returns, self.traps
         ));
         out.push_str(&format!(
-            "  compiled {} reused {} refused {} bytes {} uncached {}\n",
+            "  compiled {} reused {} refused {} bytes {} uncached {} tier-deferred {} tier-compiled {}\n",
             self.compiled,
             self.reused,
             self.refusals.values().sum::<u64>(),
             self.bytes,
-            self.uncached
+            self.uncached,
+            self.tier_deferred,
+            self.tier_compiled
         ));
         for (reason, n) in &self.refusals {
             out.push_str(&format!("  refused {n} x {reason}\n"));
@@ -446,7 +625,7 @@ impl JitStats {
     }
 }
 
-/// What `LAT_STATS` measures (`docs/DEBUGGING.md`), and nothing else.
+/// What `LAT_STATS` measures (`docs/tools/DEBUGGING.md`), and nothing else.
 ///
 /// The counters are a developer aid, not part of the language or of the CLI
 /// contract: they are silent unless the switch is set, and the report says which
@@ -461,9 +640,12 @@ pub struct Stats {
     pub runtime: BTreeMap<String, u64>,
     /// `Call` targets by symbol, for the same reason.
     pub callees: BTreeMap<String, u64>,
-    /// Entries into a region, i.e. the transitions `docs/EXECUTION.md` §2
+    /// Entries into a region, i.e. the transitions `docs/design/EXECUTION.md` §2
     /// prices separately from instructions.
     pub region_entries: u64,
+    /// Certified slices taken inside poll segments (D-104 phase 2): the
+    /// counter that proves `LAT_SLICE` actually cut.
+    pub slices: u64,
     /// `Machine::call`s, i.e. how many frames were built.
     pub calls: u64,
     /// The largest number of bound value slots any one frame reached.
@@ -485,10 +667,11 @@ impl Stats {
         let _ = writeln!(
             out,
             "lat stats: {total} instructions, {} region entries, {} calls, max frame {} slots, \
-             {} steps{}",
+             {} slices, {} steps{}",
             self.region_entries,
             self.calls,
             self.max_frame_slots,
+            self.slices,
             total,
             if self.timed {
                 format!(" (timed, {} ms)", self.elapsed.as_millis())
@@ -561,13 +744,79 @@ struct Frame {
     width: usize,
 }
 
+/// A parked strand (D-104 phase 3): its frames (bases rebased to the
+/// first parked frame, so the snapshot is position-independent) and the
+/// slot tail they own, plus the machine depth at park time.
+struct StrandSnap {
+    frames: Vec<Frame>,
+    slots: Vec<Option<Value>>,
+    depth: usize,
+}
+
+/// Why a poll segment ended (D-104 phase 3): the scheduler's wakeup
+/// condition for the strand is read off this, never off a re-poll.
+#[derive(Clone, Copy)]
+enum PendReason {
+    /// Certified slice: immediately runnable again.
+    Slice,
+    /// Virtual-clock wake time (`task.sleep`).
+    Sleep(u64),
+    /// Blocked on a channel operation: `(channel id, was_send)`.
+    Chan(usize, bool),
+    /// Blocked on the fake reactor (REACTOR.md §2): accept, recv or send.
+    Net(NetPend),
+    /// Blocked in `scope.join` on this nursery task id.
+    Join(usize),
+    /// A stream pump yielded a value and sent it: runnable again, but
+    /// the scheduler should offer the turn to another strand first
+    /// (fairness between producer and consumer, D-104 driver).
+    YieldBreak,
+}
+
+/// One strand of the nursery scheduler: the poll entry body (`is_body`)
+/// or a spawned task, carrying everything a segment boundary swaps:
+/// parked frames, the resume region, the pending reason, the result.
+struct PollStrand {
+    index: usize,
+    /// Trace label (`--trace`): the entry name for the body strand, the
+    /// spawn target for a task (D-104 phase 3 events).
+    label: String,
+    args: Vec<Value>,
+    started: bool,
+    is_body: bool,
+    /// Frame index where the strand starts in `Machine::frames`.
+    frame0: usize,
+    /// Slot index where the strand's first frame began.
+    origin_base: usize,
+    /// Machine depth when `frames.len() == frame0` (the strand boundary).
+    base_depth: usize,
+    snap: Option<StrandSnap>,
+    resume: Option<(u32, Vec<Value>)>,
+    pending: Option<PendReason>,
+    done: Option<Vec<Value>>,
+    /// Stream-pump strands (D-104 driver): the channel this strand
+    /// sends yielded values into, and a yielded value waiting for room.
+    pump_tx: Option<usize>,
+    pending_yield: Option<Value>,
+}
+
+struct NurseryTask {
+    strand: PollStrand,
+}
+
+struct Nursery {
+    /// `None` only while the scheduler has the task taken out to run a
+    /// segment of it (the borrow rules take it out; the id is stable).
+    tasks: Vec<Option<NurseryTask>>,
+}
+
 /// The number of slots a function's frame needs: one past the largest value id
 /// the function names, in its parameters, its instructions, its terminators or
 /// its results.
 ///
 /// Computed once, in `Machine::new`. A frame is sized from it at call entry, so
 /// the interpreter's slot access is an index and not a "is the frame long
-/// enough" decision per store (`docs/BENCH.md` §2.9).
+/// enough" decision per store (`docs/perf/BENCH.md` §2.9).
 fn frame_width(f: &LirFn) -> usize {
     let mut top: LirValue = 0;
     let mut note = |v: LirValue| top = top.max(v);
@@ -692,7 +941,7 @@ fn takes(mask: u64, i: usize) -> bool {
 /// Whether a `Value` of this type owns a `Vec` (or a `String`/byte buffer) that a
 /// clone has to duplicate. Only those are worth moving: for an `Int` a move and
 /// a copy cost the same, and `fib` — which moves nothing but scalars — got
-/// slower when the plan moved everything (`docs/EXECUTION.md` §3).
+/// slower when the plan moved everything (`docs/design/EXECUTION.md` §3).
 fn copies_an_allocation(ty: &LirTy) -> bool {
     matches!(ty, LirTy::Struct { .. } | LirTy::Arr { .. })
 }
@@ -703,7 +952,7 @@ fn copies_an_allocation(ty: &LirTy) -> bool {
 /// A region's exit is a read like any other: `jmp R [v]` reads `v`. Copying it
 /// is what the SSA form makes unnecessary — the value is dead unless something
 /// else reads it — and for an aggregate a copy is an allocation, which is where
-/// `structure` and `vec` spend their time (`docs/EXECUTION.md` §3).
+/// `structure` and `vec` spend their time (`docs/design/EXECUTION.md` §3).
 ///
 /// The rule is deliberately local and conservative. A value may be moved on an
 /// exit argument when *all* of the following hold:
@@ -816,7 +1065,11 @@ fn term_reads_of(term: &LirTerm) -> Vec<&LirValue> {
             out.extend(then_args.iter());
             out.extend(else_args.iter());
         }
-        LirTerm::Jmp { args, .. } => out.extend(args.iter()),
+        LirTerm::Jmp { args, .. } | LirTerm::Suspend { args, .. } => out.extend(args.iter()),
+        LirTerm::Yield { values, args, .. } => {
+            out.extend(values.iter());
+            out.extend(args.iter());
+        }
         LirTerm::Ret(values, writebacks) => {
             out.extend(values.iter());
             out.extend(writebacks.iter().map(|(_, value)| value));
@@ -837,12 +1090,12 @@ pub struct Machine<'p> {
     caps: Vec<String>,
     /// The trace sink (§12.6): capability checks are recorded when present.
     trace: Option<Arc<Recorder>>,
-    /// `LAT_STATS` counters (`docs/DEBUGGING.md`). `None` means the switch is
+    /// `LAT_STATS` counters (`docs/tools/DEBUGGING.md`). `None` means the switch is
     /// off, which is the only difference the hot loop can see.
     stats: Option<Stats>,
     /// The debug switches the loop reads, resolved once in `Machine::new`
     /// (`lattice_ast::debug::switches`): reading them is a `getenv`, and doing
-    /// that per region entry cost 41 % of `fib` (`docs/BENCH.md` §2.8).
+    /// that per region entry cost 41 % of `fib` (`docs/perf/BENCH.md` §2.8).
     trace_vm: bool,
     derive_values: bool,
     /// Every function's region table and resolved name: built once, in
@@ -858,6 +1111,46 @@ pub struct Machine<'p> {
     /// is entered and advanced by the `Call` arm, so a region that makes no
     /// calls — `arith` makes none at all — reads nothing per instruction.
     cursor: usize,
+    /// Resume inputs of the last `Suspend` cut (D-104 phase 2): the poll
+    /// driver in `call` reads these when a poll returns Pending.
+    pending_args: Vec<Value>,
+    /// Duration registered by the `task.sleep` primitive just before a cut.
+    pending_sleep_ns: Option<u64>,
+    /// Virtual clock in nanoseconds (§12.6): only the poll driver advances
+    /// it, by declared sleep durations. Deterministic by construction.
+    virtual_now_ns: u64,
+    /// The channel table (D-104 phase 2): `chan.*` primitives are
+    /// driver-owned like `task.sleep`, and handles are indices here.
+    /// Shared behind `Rc` so the phase-3 scheduler can give several
+    /// strand machines one table.
+    chans: Rc<RefCell<Vec<ChanState>>>,
+    /// The fake reactor (REACTOR.md §7, R1): the deterministic VM twin
+    /// of the io_uring provided-buffer ring. `net.*` primitives are
+    /// driver-owned like `chan.*`.
+    nets: Rc<RefCell<FakeReactor>>,
+    /// A channel operation that answered `Pending` in the current poll
+    /// segment: `(channel id, was_send)`. The poll driver reads it at the
+    /// cut to decide between resuming and the deadlock trap.
+    pending_chan: Option<(usize, bool)>,
+    /// A net operation that answered `Pending` in the current segment.
+    pending_net: Option<NetPend>,
+    /// Certified-slicing budget F (D-104 phase 2): inside a poll segment,
+    /// a loop back-edge after F steps cuts the segment into a slice.
+    /// `None` (the default) runs whole segments.
+    slice_budget: Option<u64>,
+    /// Step counter at the start of the current poll segment.
+    seg_start_steps: u64,
+    /// The last cut was a certified slice, not a suspension.
+    pending_slice: bool,
+    /// Certified slices taken by this machine (stats and tests; the
+    /// programme cannot observe them).
+    slices_taken: u64,
+    /// The nursery stack (D-104 phase 3): `nursery.enter` pushes,
+    /// `nursery.exit` pops, `nursery.spawn`/`nursery.join` address the
+    /// top. Lowering keeps the depth at one (no nested scopes yet).
+    nurseries: Vec<Nursery>,
+    /// A `nursery.join` that answered `Pending` in the current segment.
+    pending_join: Option<usize>,
     /// The call stack: `frames.last()` is the frame `exec` is running in.
     frames: Vec<Frame>,
     /// Every live frame's slots, in one array: frame `i` owns
@@ -896,15 +1189,18 @@ pub struct Machine<'p> {
     fast_cycles: Vec<Vec<Vec<u32>>>,
     /// Compiled regions (`lattice-jit`), by function and region. `None` is "not
     /// tried yet", `Some(None)` is "the generator refused this region", and
-    /// `Some(Some(_))` is machine code. Machine code is on by default
-    /// (`Machine::new`), and `LAT_JIT=0` — or `disable_jit` — makes the machine
-    /// the interpreter of `docs/JIT.md` §7, which is the oracle.
+    /// `Some(Some(_))` is machine code. Machine code is on by default in
+    /// smart tier-up mode (`Machine::new`, `docs/perf/JIT.md` J4): a region is
+    /// compiled only after banking `tier_threshold` interpreted steps.
+    /// `LAT_JIT=1` compiles at first entry; `LAT_JIT=0` — or `disable_jit` —
+    /// makes the machine
+    /// the interpreter of `docs/perf/JIT.md` §7, which is the oracle.
     jit: Vec<Vec<Option<Option<Rc<lattice_jit::Program>>>>>,
     /// The register file and counters generated code works on, kept across calls
     /// so a compiled region costs no allocation.
     jit_state: Box<lattice_jit::JitState>,
     /// The frame pool a [`lattice_jit::Op::FnCall`] takes its frames from
-    /// (`docs/JIT.md` §6, J5).
+    /// (`docs/perf/JIT.md` §6, J5).
     ///
     /// One `JitState` per call depth, allocated once and never moved: the emitted
     /// code computes a frame's address from the pool's base, so a `Vec` that
@@ -918,8 +1214,16 @@ pub struct Machine<'p> {
     /// has one: the emitted code holds its address.
     jit_entries: Vec<usize>,
     /// The compiled body of a function, by function index: `None` is "not tried
-    /// yet", `Some(None)` is "refused, do not try again" (`docs/JIT.md` §7, D-70).
+    /// yet", `Some(None)` is "refused, do not try again" (`docs/perf/JIT.md` §7, D-70).
     jit_fn: Vec<Option<Option<Rc<lattice_jit::Program>>>>,
+    /// Interpreted steps banked per region chain while a smart tier-up
+    /// decision is pending (see `tier_threshold`). Parallel to `jit`.
+    jit_region_work: Vec<Vec<u64>>,
+    /// Interpreted instructions banked per function body, same decision.
+    jit_fn_work: Vec<u64>,
+    /// Static instruction total per function (the bank unit above), 0 = not
+    /// computed yet.
+    jit_fn_size: Vec<u64>,
     /// The byte offset of the next free frame, for a function enterd from Rust.
     ///
     /// The same counter the emitted code bumps (`JitState::frame_cur`): a callback
@@ -934,6 +1238,11 @@ pub struct Machine<'p> {
     jit_pending: Option<Trap>,
     /// Whether machine code is on for this machine (`LAT_JIT=0` turns it off).
     jit_on: bool,
+    /// Default when `LAT_JIT` is unset: compile a region/function only once
+    /// the interpreted steps banked for it clear `tier_threshold` - the
+    /// breakeven point of compiling versus interpreting, in the language's
+    /// own step currency (`docs/perf/JIT.md` §6, J4).
+    jit_smart: bool,
     /// `LAT_JIT_STATS`: regions run, edges taken, steps executed in machine
     /// code, and how many plans were refused. Counted only when the variable is
     /// set; `LAT_STATS` deliberately does not see the second executor.
@@ -1028,10 +1337,18 @@ impl<'p> Machine<'p> {
                 regions
             })
             .collect();
+        // Certified slicing (D-104 phase 2): `LAT_SLICE=F` bounds poll
+        // segments to F steps between loop back-edges. Unset: no slicing.
+        let slice_budget: Option<u64> =
+            std::env::var("LAT_SLICE").ok().and_then(|v| v.parse().ok());
+        let jit_env = std::env::var_os("LAT_JIT");
+        let jit_on = jit_env.as_ref().is_none_or(|v| v != "0");
+        let jit_eager = jit_env.as_ref().is_some_and(|v| v == "1");
+        let jit_smart = jit_on && !jit_eager;
         let mut machine = Machine {
             program,
-            arena: Arena::new(crate::ARENA_BYTES),
-            budget: 10_000_000,
+            arena: Arena::new(crate::arena_bytes()),
+            budget: crate::step_budget(),
             steps: 0,
             depth: 0,
             runtime: Box::new(NoRuntime),
@@ -1045,6 +1362,19 @@ impl<'p> Machine<'p> {
             by_name: BTreeMap::new(),
             plans: Vec::new(),
             cursor: 0,
+            pending_args: Vec::new(),
+            pending_sleep_ns: None,
+            virtual_now_ns: 0,
+            chans: Rc::new(RefCell::new(Vec::new())),
+            nets: Rc::new(RefCell::new(FakeReactor::new())),
+            pending_net: None,
+            pending_chan: None,
+            slice_budget,
+            seg_start_steps: 0,
+            pending_slice: false,
+            slices_taken: 0,
+            nurseries: Vec::new(),
+            pending_join: None,
             frames: Vec::new(),
             slots: Vec::new(),
             widths: Vec::new(),
@@ -1065,7 +1395,11 @@ impl<'p> Machine<'p> {
             jit_busy: Vec::new(),
             jit_pending: None,
 
-            jit_on: std::env::var_os("LAT_JIT").is_none_or(|v| v != "0"),
+            jit_on,
+            jit_smart,
+            jit_region_work: Vec::new(),
+            jit_fn_work: Vec::new(),
+            jit_fn_size: Vec::new(),
             jit_stats: std::env::var_os("LAT_JIT_STATS").map(|_| JitStats::default()),
         };
         machine.tables = tables;
@@ -1085,6 +1419,7 @@ impl<'p> Machine<'p> {
             machine.fast_enter.push(enter);
             machine.fast_cycles.push(cycles);
             machine.jit.push((0..plans_len).map(|_| None).collect());
+            machine.jit_region_work.push(vec![0; plans_len]);
         }
         machine.exec = program.functions.iter().collect();
         machine.by_name = by_name;
@@ -1218,6 +1553,335 @@ impl<'p> Machine<'p> {
         })
     }
 
+    /// Execute one certified bind call (§7.2, D-105). Marshalling is
+    /// the VM's (it owns the arena the C pointers must address); the
+    /// foreign call itself is `lattice_runtime::ffi::call`. A
+    /// `#[replayable]` bind records a canonical hash of its arguments
+    /// and results into the `.latr` v3 trace (§12.6): deterministic
+    /// binds replay identical, nondeterministic ones (a clock) diverge
+    /// — which is the replayable contract, not a bug.
+    #[allow(clippy::too_many_arguments)]
+    fn ffi_call(
+        &mut self,
+        symbol: &str,
+        lib: &str,
+        cap: &Option<String>,
+        replayable: bool,
+        args: &[LirValue],
+        params: &[LirTy],
+        modes: &[FfiParamMode],
+        rets: &[LirTy],
+        outs: &[u32],
+        passes: &[u32],
+    ) -> Result<Value, Trap> {
+        use lattice_runtime::ffi::{ArgVal, RetVal, ScalTy};
+        // Capability gate first, mirroring `cap:` calls: a denied bind
+        // traps before any marshalling side effects.
+        if let Some(cap) = cap {
+            if !self.caps.iter().any(|c| c == cap) {
+                return Err(Trap::CapDenied(cap.clone()));
+            }
+        }
+        let record = replayable && self.trace.is_some();
+        let mut canon = String::new();
+        if record {
+            canon.push_str(&format!("bind:{lib}:{symbol}:"));
+        }
+        let mut vals = Vec::with_capacity(args.len());
+        for a in args {
+            vals.push(self.value(*a)?);
+        }
+        let pointee_of = |i: usize| -> Result<LirTy, Trap> {
+            match &params[i] {
+                LirTy::Ptr { to, .. } => Ok((**to).clone()),
+                other => Err(Trap::Unsupported(format!(
+                    "ffi {symbol}: parameter {i} ({other:?}) is not a pointer"
+                ))),
+            }
+        };
+        // Out buffers first: fresh zeroed cells the callee fills.
+        let mut out_cells: Vec<(u32, u32)> = Vec::new();
+        for &oi in outs {
+            let pointee = pointee_of(oi as usize)?;
+            let size = pointee.size().ok_or_else(|| {
+                Trap::Unsupported(format!(
+                    "ffi {symbol}: out parameter {oi} type {pointee:?} has no size"
+                ))
+            })? as usize;
+            let addr = self.arena.alloc(size.max(1))?;
+            out_cells.push((oi, addr));
+        }
+        let mut arg_of_param: Vec<Option<usize>> = Vec::with_capacity(params.len());
+        {
+            let mut next = 0usize;
+            for i in 0..params.len() {
+                if outs.contains(&(i as u32)) {
+                    arg_of_param.push(None);
+                } else {
+                    arg_of_param.push(Some(next));
+                    next += 1;
+                }
+            }
+        }
+        if arg_of_param.iter().flatten().count() != vals.len() {
+            return Err(Trap::Unsupported(format!(
+                "ffi {symbol}: argument count mismatch"
+            )));
+        }
+        // Marshal. Arena addresses are collected now; host pointers are
+        // computed after the last allocation, when the arena's storage
+        // cannot move under us.
+        let mut c_args: Vec<(ScalTy, ArgVal)> = Vec::with_capacity(params.len());
+        let mut addrs: Vec<Option<u32>> = vec![None; params.len()];
+        for i in 0..params.len() {
+            let ty = &params[i];
+            if outs.contains(&(i as u32)) {
+                let addr = out_cells
+                    .iter()
+                    .find(|(oi, _)| *oi == i as u32)
+                    .expect("out cell")
+                    .1;
+                addrs[i] = Some(addr);
+                c_args.push((ScalTy::Ptr, ArgVal::Int(0)));
+                continue;
+            }
+            let ai = arg_of_param[i].expect("caller argument");
+            let v = vals[ai].clone();
+            let mode = modes.get(i).copied().unwrap_or(FfiParamMode::Value);
+            match mode {
+                FfiParamMode::Value => {
+                    let val = ffi_arg_val(&v, ty, symbol)?;
+                    if record {
+                        canon.push_str(&match val {
+                            ArgVal::Int(b) => format!("i{b:x};"),
+                            ArgVal::Float(f) => format!("f{:x};", f.to_bits()),
+                        });
+                    }
+                    c_args.push((ffi_scal_ty(ty, symbol)?, val));
+                }
+                FfiParamMode::RefCell => {
+                    let pointee = pointee_of(i)?;
+                    let bytes = write_scalar_opt(&v, &pointee)?.ok_or_else(|| {
+                        Trap::Unsupported(format!(
+                            "ffi {symbol}: parameter {i} value {v:?} is not a scalar cell"
+                        ))
+                    })?;
+                    let addr = self.arena.alloc(bytes.len().max(1))?;
+                    self.arena.write(addr, 0, &bytes)?;
+                    addrs[i] = Some(addr);
+                    if record {
+                        canon.push_str(&format!("c{};", hex_bytes(&bytes)));
+                    }
+                    c_args.push((ScalTy::Ptr, ArgVal::Int(0)));
+                }
+                FfiParamMode::PtrDirect => {
+                    let addr = self.ffi_ptr_addr(&v, ty, symbol)?;
+                    addrs[i] = Some(addr);
+                    if record {
+                        let size =
+                            pointee_of(i).ok().and_then(|pt| pt.size()).unwrap_or(8) as usize;
+                        let bytes = self
+                            .arena
+                            .read(addr, 0, size)
+                            .map(|b| b.to_vec())
+                            .unwrap_or_default();
+                        canon.push_str(&format!("p{};", hex_bytes(&bytes)));
+                    }
+                    c_args.push((ScalTy::Ptr, ArgVal::Int(0)));
+                }
+                FfiParamMode::HandleDeref => {
+                    let h = match &v {
+                        Value::Ptr(a) => {
+                            let b = self.arena.read(*a, 0, 8)?;
+                            u64::from_le_bytes(
+                                b.try_into()
+                                    .map_err(|_| Trap::Unsupported("ffi handle cell".into()))?,
+                            )
+                        }
+                        Value::Int(n) => *n as u64,
+                        _ => {
+                            return Err(Trap::Unsupported(format!(
+                                "ffi {symbol}: handle borrow is {v:?}"
+                            )))
+                        }
+                    };
+                    if record {
+                        canon.push_str(&format!("h{h:x};"));
+                    }
+                    c_args.push((ScalTy::U64, ArgVal::Int(h)));
+                }
+            }
+        }
+        for (i, addr) in addrs.iter().enumerate() {
+            if let Some(addr) = addr {
+                c_args[i] = (ScalTy::Ptr, ArgVal::Int(self.arena_host_ptr(*addr)));
+            }
+        }
+        let ret_ty = rets.first().cloned().unwrap_or(LirTy::Unit);
+        let ret_shape = ffi_scal_ty(&ret_ty, symbol)?;
+        let ret_val = lattice_runtime::ffi::call(lib, symbol, ret_shape, &c_args)
+            .map_err(|e| Trap::Unsupported(format!("ffi {symbol}: {e}")))?;
+        if record {
+            canon.push_str("->");
+            canon.push_str(&match ret_val {
+                RetVal::Void => "void".to_string(),
+                RetVal::Int(b) => format!("i{b:x}"),
+                RetVal::Float(f) => format!("f{:x}", f.to_bits()),
+            });
+        }
+        let mut slots: Vec<Value> = Vec::with_capacity(rets.len());
+        slots.push(match (&ret_ty, &ret_val) {
+            (LirTy::Unit, _) => Value::Unit,
+            (LirTy::Bool, RetVal::Int(b)) => Value::Bool(*b != 0),
+            (LirTy::Int { bits, signed }, RetVal::Int(b)) => {
+                let masked = if *bits >= 64 {
+                    *b
+                } else {
+                    b & ((1u64 << bits) - 1)
+                };
+                let v = if *signed && *bits > 0 && *bits < 64 && (masked >> (bits - 1)) & 1 == 1 {
+                    masked as i128 - (1i128 << bits)
+                } else {
+                    masked as i128
+                };
+                Value::Int(v)
+            }
+            (LirTy::Float { kind: FloatTy::F32 }, RetVal::Float(f)) => {
+                Value::Float((*f as f32).to_bits() as u64)
+            }
+            (LirTy::Float { kind: FloatTy::F64 }, RetVal::Float(f)) => Value::Float(f.to_bits()),
+            _ => {
+                return Err(Trap::Unsupported(format!(
+                    "ffi {symbol}: cannot decode return as {ret_ty:?}"
+                )))
+            }
+        });
+        for &oi in outs {
+            let pointee = pointee_of(oi as usize)?;
+            let addr = out_cells
+                .iter()
+                .find(|(p, _)| *p == oi)
+                .expect("out cell")
+                .1;
+            if record {
+                let size = pointee.size().unwrap_or(0) as usize;
+                let bytes = self
+                    .arena
+                    .read(addr, 0, size)
+                    .map(|b| b.to_vec())
+                    .unwrap_or_default();
+                canon.push_str(&format!("o{};", hex_bytes(&bytes)));
+            }
+            let v = match &pointee {
+                LirTy::Struct { .. } => Value::Ptr(addr),
+                LirTy::Ptr { .. } => {
+                    return Err(Trap::Unsupported(format!(
+                        "ffi {symbol}: pointer out slot not dispatched"
+                    )))
+                }
+                _ => {
+                    let size = pointee.size().ok_or_else(|| {
+                        Trap::Unsupported(format!("ffi {symbol}: out slot {pointee:?} has no size"))
+                    })? as usize;
+                    let bytes = self.arena.read(addr, 0, size)?.to_vec();
+                    read_scalar(&bytes, &pointee)?
+                }
+            };
+            slots.push(v);
+        }
+        // Pass-through slots: the moved argument, returned untouched.
+        for &pi in passes {
+            let ai = arg_of_param[pi as usize].ok_or_else(|| {
+                Trap::Unsupported(format!(
+                    "ffi {symbol}: pass-through parameter {pi} has no argument"
+                ))
+            })?;
+            slots.push(vals[ai].clone());
+        }
+        if slots.len() != rets.len() {
+            return Err(Trap::Unsupported(format!(
+                "ffi {symbol}: {} slots for {} returns",
+                slots.len(),
+                rets.len()
+            )));
+        }
+        if record {
+            if let Some(t) = &self.trace {
+                let payload = lattice_ast::hash::hash_str(&canon).to_string();
+                t.event(RecordKind::Bind, payload);
+            }
+        }
+        Ok(if rets.len() == 1 {
+            slots.into_iter().next().expect("one slot")
+        } else {
+            Value::Agg(slots)
+        })
+    }
+
+    /// The arena address a pointer-shaped bind argument crosses as:
+    /// already-addressed values keep their address; text/byte views are
+    /// copied NUL-terminated (C reads a terminator the slice may not
+    /// carry); a by-value aggregate is materialised as its image the
+    /// way `Construct` does.
+    fn ffi_ptr_addr(&mut self, v: &Value, ty: &LirTy, symbol: &str) -> Result<u32, Trap> {
+        match v {
+            Value::Ptr(a) => Ok(*a),
+            Value::Str(_) | Value::Bytes(_) | Value::Slice { .. } => {
+                let mut bytes = match v {
+                    Value::Str(s) => s.as_bytes().to_vec(),
+                    Value::Bytes(b) => b.clone(),
+                    _ => self.slice_bytes(v)?,
+                };
+                bytes.push(0);
+                let addr = self.arena.alloc(bytes.len())?;
+                self.arena.write(addr, 0, &bytes)?;
+                Ok(addr)
+            }
+            Value::Agg(vals) => {
+                let (name, size) = match ty {
+                    LirTy::Ptr { to, .. } => match &**to {
+                        LirTy::Struct { name, size, .. } => (name.clone(), *size as usize),
+                        _ => {
+                            return Err(Trap::Unsupported(format!(
+                                "ffi {symbol}: aggregate argument has no image shape"
+                            )))
+                        }
+                    },
+                    LirTy::Struct { name, size, .. } => (name.clone(), *size as usize),
+                    _ => {
+                        return Err(Trap::Unsupported(format!(
+                            "ffi {symbol}: aggregate argument has no image shape"
+                        )))
+                    }
+                };
+                let agg = self.program.aggregates.get(&name).ok_or_else(|| {
+                    Trap::Unsupported(format!("ffi {symbol}: no layout for `{name}`"))
+                })?;
+                let addr = self.arena.alloc(size.max(1))?;
+                for ((offset, fty), val) in agg.fields.iter().zip(vals.iter()) {
+                    if handle_slot(fty) {
+                        let bytes = put_handle(val)?;
+                        self.arena.write(addr, *offset as usize, &bytes)?;
+                    } else if let Some(bytes) = write_scalar_opt(val, fty)? {
+                        self.arena.write(addr, *offset as usize, &bytes)?;
+                    }
+                }
+                Ok(addr)
+            }
+            _ => Err(Trap::Unsupported(format!(
+                "ffi {symbol}: pointer argument is {v:?}"
+            ))),
+        }
+    }
+
+    /// Host address of an arena block. Computed after the last
+    /// allocation before a foreign call (the arena storage must not
+    /// move between this cast and the call); the VM never dereferences
+    /// it — libffi's callee does.
+    fn arena_host_ptr(&self, addr: u32) -> u64 {
+        self.arena.data.as_ptr() as u64 + u64::from(addr)
+    }
+
     /// A view on a literal's bytes, allocating the block once per distinct
     /// literal. The bytes outlive every use: a literal has no owner to free it.
     fn text_value(&mut self, bytes: &[u8], text: bool) -> Result<Value, Trap> {
@@ -1257,6 +1921,20 @@ impl<'p> Machine<'p> {
     pub fn with_runtime(mut self, runtime: Box<dyn RuntimeHook>) -> Machine<'p> {
         self.runtime = runtime;
         self
+    }
+
+    /// Set the certified-slicing budget F (D-104 phase 2): poll segments
+    /// cut at loop back-edges once they exceed F steps. `None` disables
+    /// slicing (the phase-2a whole-segment behaviour).
+    pub fn with_slice_budget(mut self, budget: Option<u64>) -> Machine<'p> {
+        self.slice_budget = budget;
+        self
+    }
+
+    /// Certified slices taken so far. Tests use it to show the cut
+    /// happened; programmes cannot observe a slice.
+    pub fn slices_done(&self) -> u64 {
+        self.slices_taken
     }
 
     pub fn with_budget(mut self, budget: u64) -> Machine<'p> {
@@ -1310,7 +1988,7 @@ impl<'p> Machine<'p> {
     /// The equivalence claim counts on this number: a compiled region must charge
     /// exactly one step per instruction it stands in for, so the same program run
     /// by the interpreter and by machine code must report the same count
-    /// (`tests/op_semantics.rs`, `docs/JIT.md` §7.3). `LAT_STATS` prints it; this is
+    /// (`tests/op_semantics.rs`, `docs/perf/JIT.md` §7.3). `LAT_STATS` prints it; this is
     /// the same counter, for the gate.
     pub fn steps(&self) -> u64 {
         self.steps
@@ -1330,22 +2008,38 @@ impl<'p> Machine<'p> {
     ///
     /// `LAT_JIT` is the switch a run uses, but a test cannot set a process-wide
     /// variable without racing every other test in the binary, and the two
-    /// executors of `docs/JIT.md` §7 have to be compared inside one process: the
+    /// executors of `docs/perf/JIT.md` §7 have to be compared inside one process: the
     /// same program, interpreted and compiled, is the only thing that proves a
     /// body computes what the interpreter computes.
     pub fn enable_jit(&mut self) {
         self.jit_on = true;
+        // Explicitly asking for the second executor means compiling now:
+        // `--backend jit` claims its steps as evidence (D-70), and a smart
+        // deferral that compiled nothing on a short test would read as a
+        // comparison that never happened. The smart default is for runs
+        // that did not ask (`Machine::new`, `LAT_JIT` unset).
+        self.jit_smart = false;
+        self.jit_stats = Some(JitStats::default());
+    }
+
+    /// Turn machine code on in smart tier-up mode (`tier_threshold`), and
+    /// start counting: the mode `Machine::new` selects when `LAT_JIT` is
+    /// unset, addressed directly so a test need not race an env var.
+    pub fn enable_smart_jit(&mut self) {
+        self.jit_on = true;
+        self.jit_smart = true;
         self.jit_stats = Some(JitStats::default());
     }
 
     /// Turn machine code off: this machine is the interpreter, and the
-    /// interpreter is the oracle (`docs/JIT.md` §7).
+    /// interpreter is the oracle (`docs/perf/JIT.md` §7).
     ///
     /// Machine code is on by default, so "the two executors agree" needs a way
     /// to *name* the interpreter inside one process — a test that compares
     /// machine code against `Machine::new` would compare it against itself.
     pub fn disable_jit(&mut self) {
         self.jit_on = false;
+        self.jit_smart = false;
         self.jit_stats = None;
     }
 
@@ -1418,7 +2112,7 @@ impl<'p> Machine<'p> {
         // the plain interpreter has no `LAT_STATS` code in it at all: branching
         // over `self.stats` on every instruction and every region entry measured
         // 4 % on `arith` and 8 % on the call-heavy benchmarks
-        // (`docs/BENCH.md` §2.6). Two instantiations of one source, which is the
+        // (`docs/perf/BENCH.md` §2.6). Two instantiations of one source, which is the
         // same trade the docs already make for the timed mode: the instrumented
         // interpreter is a different program.
         // Three instantiations, not four: the instrumented one never runs a chain
@@ -1426,16 +2120,20 @@ impl<'p> Machine<'p> {
         // function with no enterable region gets a loop with the chain code
         // compiled out entirely — that is what keeps a program whose regions are
         // not chains from paying for the feature at all (`fib` and `structure`:
-        // 4–5% before this split, `docs/BENCH.md` §2.19).
+        // 4–5% before this split, `docs/perf/BENCH.md` §2.19).
         let chains = self
             .fast_enter
             .get(index)
             .is_some_and(|enter| enter.iter().any(|worth| *worth))
             && !self.trace_vm;
-        let outcome = match (self.stats.is_some(), chains) {
-            (true, _) => self.run_body::<true, false>(index),
-            (false, true) => self.run_body::<false, true>(index),
-            (false, false) => self.run_body::<false, false>(index),
+        let outcome = if f.is_poll {
+            self.run_stranded(index)
+        } else {
+            match (self.stats.is_some(), chains) {
+                (true, _) => self.run_body::<true, false>(index, None),
+                (false, true) => self.run_body::<false, true>(index, None),
+                (false, false) => self.run_body::<false, false>(index, None),
+            }
         };
         let outcome = match outcome {
             Ok(outcome) => outcome,
@@ -1445,7 +2143,11 @@ impl<'p> Machine<'p> {
                 if let Some(frame) = self.frames.pop() {
                     self.slots.truncate(frame.base);
                 }
-                self.depth -= 1;
+                // saturating: a strand parked by `park_strand` has its
+                // depth already rewound to the strand's base, so an
+                // error raised while parked (e.g. the fake reactor's
+                // idle advance, REACTOR.md §7) must not underflow.
+                self.depth = self.depth.saturating_sub(1);
                 self.cursor = resume;
                 return Err(trap);
             }
@@ -1461,16 +2163,1572 @@ impl<'p> Machine<'p> {
         Ok(outcome)
     }
 
+    /// Nursery primitives (D-104 phase 3), driver-owned like the channel
+    /// ones: `nursery.enter`/`nursery.exit` bracket a `task::scope`,
+    /// `nursery.spawn:<fn>` (the target rides in the primitive name,
+    /// chosen at lowering) records a task strand, and `nursery.join`
+    /// answers `Ready(value)` when the task has finished, or registers
+    /// `pending_join` and answers `Pending` — the blocking-receive shape
+    /// with the task table as the wakeup source. The scheduler owns the
+    /// wakeup decision; this is only the table.
+    /// Bytes of a value handed to a net primitive (a scripted arrival
+    /// or a send payload): string, byte string, or slice view.
+    fn net_bytes(&self, v: &Value, primitive: &str) -> Result<Vec<u8>, Trap> {
+        match v {
+            Value::Str(text) => Ok(text.as_bytes().to_vec()),
+            Value::Bytes(bytes) => Ok(bytes.clone()),
+            Value::Slice { ptr, len, .. } => {
+                let len = usize::try_from(*len).map_err(|_| {
+                    Trap::Runtime(format!("{primitive}: slice length out of range"))
+                })?;
+                Ok(self.arena.read(*ptr, 0, len)?.to_vec())
+            }
+            _ => Err(Trap::Runtime(format!(
+                "{primitive}: expected bytes, got a non-byte value"
+            ))),
+        }
+    }
+
+    fn net_wakeable(&self, pend: NetPend) -> bool {
+        let r = self.nets.borrow();
+        match pend {
+            NetPend::Accept => !r.accept_q.is_empty(),
+            NetPend::Recv(c) => {
+                r.conns.get(c).is_some_and(|slot| match slot {
+                    // A half-closed peer wakes the strand for the same reason a
+                    // delivery does: the re-poll answers end-of-stream (D-122).
+                    Some(cn) => !cn.ready.is_empty() || cn.eof,
+                    // Closed (or never existed): a re-poll answers closed.
+                    None => true,
+                })
+            }
+            NetPend::Send(c) => r.conns.get(c).is_some_and(|slot| match slot {
+                Some(cn) => cn.send_acc.is_empty(),
+                None => true,
+            }),
+        }
+    }
+
+    /// Scheduler-idle work for the fake reactor (REACTOR.md §3/§7):
+    /// apply scripted events in order while they can proceed — a free
+    /// pool slot and, for arrivals on a live connection, per-connection
+    /// burst-budget headroom (`ready.len() < K_BURST`). A stale arrival
+    /// always proceeds: it takes a slot and the §2 rule returns it on
+    /// the generation drop. Returns whether anything was applied.
+    fn reactor_advance(&mut self) -> Result<bool, Trap> {
+        let mut progress = false;
+        loop {
+            let applicable = {
+                let r = self.nets.borrow();
+                r.configured
+                    && match r.script.front() {
+                        None => false,
+                        Some(NetEvent::Accept)
+                        | Some(NetEvent::SendDone { .. })
+                        | Some(NetEvent::Eof { .. }) => true,
+                        Some(NetEvent::Arrive {
+                            conn, generation, ..
+                        }) => {
+                            r.free_slot().is_some()
+                                && match r.live(*conn, *generation) {
+                                    Some(cn) => cn.ready.len() < r.k_burst,
+                                    None => true,
+                                }
+                        }
+                    }
+            };
+            if !applicable {
+                let burst_blocked = {
+                    let r = self.nets.borrow();
+                    matches!(
+                        r.script.front(),
+                        Some(NetEvent::Arrive {
+                            conn,
+                            generation,
+                            ..
+                        }) if r.live(*conn, *generation)
+                            .is_some_and(|cn| cn.ready.len() >= r.k_burst)
+                    )
+                };
+                if burst_blocked {
+                    self.trace_event(RecordKind::Channel, "net:burst-stop");
+                }
+                break;
+            }
+            self.apply_net_event()?;
+            progress = true;
+        }
+        Ok(progress)
+    }
+
+    fn apply_net_event(&mut self) -> Result<(), Trap> {
+        let event = self
+            .nets
+            .borrow_mut()
+            .script
+            .pop_front()
+            .expect("reactor_advance checked the script is non-empty");
+        match event {
+            NetEvent::Accept => {
+                let (idx, generation) = {
+                    let mut r = self.nets.borrow_mut();
+                    let idx = match r.conns.iter().position(|c| c.is_none()) {
+                        Some(i) => i,
+                        None => {
+                            r.conns.push(None);
+                            r.generations.push(0);
+                            r.conns.len() - 1
+                        }
+                    };
+                    r.generations[idx] += 1;
+                    let generation = r.generations[idx];
+                    r.conns[idx] = Some(FakeConn {
+                        generation,
+                        acc: Vec::new(),
+                        send_acc: Vec::new(),
+                        ready: VecDeque::new(),
+                        in_flight_send: false,
+                        slow: false,
+                        eof: false,
+                    });
+                    r.accept_q.push_back(idx);
+                    (idx, generation)
+                };
+                self.trace_event(
+                    RecordKind::Channel,
+                    &format!("net:accept:{idx}g{generation}"),
+                );
+                Ok(())
+            }
+            NetEvent::Arrive {
+                conn,
+                generation,
+                data,
+            } => {
+                let slot_bytes = self.nets.borrow().slot_bytes;
+                if data.len() > slot_bytes {
+                    return Err(Trap::Runtime(format!(
+                        "net: scripted arrival of {} bytes exceeds the pool slot ({slot_bytes})",
+                        data.len()
+                    )));
+                }
+                // The slot is taken first, whatever the generation: the
+                // kernel already spent it on this CQE (§2).
+                let slot =
+                    self.nets.borrow().free_slot().ok_or_else(|| {
+                        Trap::Runtime("net: arrival with no free pool slot".into())
+                    })?;
+                let ptr = self.arena.alloc(data.len().max(1))?;
+                self.arena.write(ptr, 0, &data)?;
+                let live = {
+                    let mut r = self.nets.borrow_mut();
+                    if r.live(conn, generation).is_some() {
+                        r.pool[slot] = Some(FakeSlot {
+                            ptr,
+                            len: data.len(),
+                            borrowed: false,
+                        });
+                        if let Some(cn) = r.live_mut(conn, generation) {
+                            cn.ready.push_back(slot);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !live {
+                    self.nets
+                        .borrow_mut()
+                        .stale
+                        .push(format!("arrival {conn}g{generation}"));
+                }
+                if live {
+                    self.trace_event(
+                        RecordKind::Channel,
+                        &format!("net:arrive:{conn}:slot{slot}"),
+                    );
+                } else {
+                    // §2 unconditional bid return: the slot the stale CQE
+                    // consumed goes straight back to the ring.
+                    self.arena.free(ptr)?;
+                    self.trace_event(RecordKind::Channel, &format!("net:stale-drop:{conn}"));
+                }
+                Ok(())
+            }
+            NetEvent::SendDone {
+                conn,
+                generation,
+                n,
+            } => {
+                let drained = {
+                    let mut r = self.nets.borrow_mut();
+                    match r.live_mut(conn, generation) {
+                        Some(cn) => {
+                            let take = n.min(cn.send_acc.len());
+                            cn.send_acc.drain(..take);
+                            cn.in_flight_send = false;
+                            Some(take)
+                        }
+                        None => None,
+                    }
+                };
+                match drained {
+                    Some(take) => self
+                        .trace_event(RecordKind::Channel, &format!("net:send-done:{conn}:{take}")),
+                    None => self
+                        .trace_event(RecordKind::Channel, &format!("net:stale-send-done:{conn}")),
+                }
+                Ok(())
+            }
+            NetEvent::Eof { conn, generation } => {
+                let marked = {
+                    let mut r = self.nets.borrow_mut();
+                    match r.live_mut(conn, generation) {
+                        Some(cn) => {
+                            cn.eof = true;
+                            true
+                        }
+                        None => false,
+                    }
+                };
+                if marked {
+                    self.trace_event(RecordKind::Channel, &format!("net:eof:{conn}"));
+                } else {
+                    self.nets
+                        .borrow_mut()
+                        .stale
+                        .push(format!("close {conn}g{generation}"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The fake reactor's primitives (REACTOR.md §2/§3/§7, R1):
+    /// driver-owned like `chan.*`, handles are `(generation, conn_idx)`
+    /// packed into the machine int. Borrowed slots are arena slices;
+    /// eviction copies the remainder into the connection's own `acc`
+    /// and returns the slot — the trace makes both visible.
+    #[allow(clippy::too_many_lines)]
+    fn net_call(&mut self, primitive: &str, vals: &[Value]) -> Result<Value, Trap> {
+        fn arg(vals: &[Value], i: usize, prim: &str) -> Result<Value, Trap> {
+            vals.get(i)
+                .cloned()
+                .ok_or_else(|| Trap::Runtime(format!("{prim} called with too few arguments")))
+        }
+        fn uint(vals: &[Value], i: usize, prim: &str) -> Result<usize, Trap> {
+            match arg(vals, i, prim)? {
+                Value::Int(n) if n >= 0 => Ok(n as usize),
+                _ => Err(Trap::Runtime(format!(
+                    "{prim}: argument {i} is not a non-negative integer"
+                ))),
+            }
+        }
+        fn conn_of(vals: &[Value], i: usize, prim: &str) -> Result<(usize, u64), Trap> {
+            match arg(vals, i, prim)? {
+                Value::Int(h) => unpack_conn(h)
+                    .ok_or_else(|| Trap::Runtime(format!("{prim}: bad connection handle"))),
+                _ => Err(Trap::Runtime(format!(
+                    "{prim}: connection handle is not a machine int"
+                ))),
+            }
+        }
+        fn some(v: Value) -> Value {
+            Value::Agg(vec![Value::Sym("Some".to_string()), v])
+        }
+        fn none() -> Value {
+            Value::Agg(vec![Value::Sym("None".to_string())])
+        }
+        fn pending() -> Value {
+            Value::Agg(vec![Value::Sym("Pending".to_string())])
+        }
+        fn slot_of<'a>(
+            nets: &'a FakeReactor,
+            slot: usize,
+            prim: &str,
+        ) -> Result<&'a FakeSlot, Trap> {
+            nets.pool
+                .get(slot)
+                .and_then(|s| s.as_ref())
+                .ok_or_else(|| Trap::Runtime(format!("{prim}: no such pool slot {slot}")))
+        }
+        match primitive {
+            "net.setup" => {
+                let pool_slots = uint(vals, 0, primitive)?;
+                let slot_bytes = uint(vals, 1, primitive)?;
+                let cap_acc = uint(vals, 2, primitive)?;
+                let cap_acc_out = uint(vals, 3, primitive)?;
+                let k_burst = uint(vals, 4, primitive)?;
+                {
+                    let mut r = self.nets.borrow_mut();
+                    *r = FakeReactor::new();
+                    r.pool = (0..pool_slots).map(|_| None).collect();
+                    r.slot_bytes = slot_bytes;
+                    r.cap_acc = cap_acc;
+                    r.cap_acc_out = cap_acc_out;
+                    r.k_burst = k_burst;
+                    r.configured = true;
+                }
+                self.trace_event(
+                    RecordKind::Channel,
+                    &format!("net:setup:{pool_slots}x{slot_bytes}"),
+                );
+                Ok(Value::Unit)
+            }
+            "net.script_accept" => {
+                let mut r = self.nets.borrow_mut();
+                if !r.configured {
+                    return Err(Trap::Runtime(
+                        "net: scripted before net.setup (fake reactor, REACTOR.md §7)".into(),
+                    ));
+                }
+                r.script.push_back(NetEvent::Accept);
+                Ok(Value::Unit)
+            }
+            "net.script_arrive" => {
+                let conn = uint(vals, 0, primitive)?;
+                let generation = uint(vals, 1, primitive)? as u64;
+                let data = self.net_bytes(&arg(vals, 2, primitive)?, primitive)?;
+                let mut r = self.nets.borrow_mut();
+                if !r.configured {
+                    return Err(Trap::Runtime(
+                        "net: scripted before net.setup (fake reactor, REACTOR.md §7)".into(),
+                    ));
+                }
+                r.script.push_back(NetEvent::Arrive {
+                    conn,
+                    generation,
+                    data,
+                });
+                Ok(Value::Unit)
+            }
+            "net.script_send_done" => {
+                let conn = uint(vals, 0, primitive)?;
+                let generation = uint(vals, 1, primitive)? as u64;
+                let n = uint(vals, 2, primitive)?;
+                self.nets.borrow_mut().script.push_back(NetEvent::SendDone {
+                    conn,
+                    generation,
+                    n,
+                });
+                Ok(Value::Unit)
+            }
+            "net.script_close" => {
+                let conn = uint(vals, 0, primitive)?;
+                let generation = uint(vals, 1, primitive)? as u64;
+                self.nets
+                    .borrow_mut()
+                    .script
+                    .push_back(NetEvent::Eof { conn, generation });
+                Ok(Value::Unit)
+            }
+            "net.set_slow" => {
+                let (idx, generation) = conn_of(vals, 0, primitive)?;
+                let on = match arg(vals, 1, primitive)? {
+                    Value::Int(n) => n != 0,
+                    Value::Bool(b) => b,
+                    _ => {
+                        return Err(Trap::Runtime("net.set_slow: expected a bool".into()));
+                    }
+                };
+                if let Some(cn) = self.nets.borrow_mut().live_mut(idx, generation) {
+                    cn.slow = on;
+                }
+                Ok(Value::Unit)
+            }
+            "net.listen" => Ok(Value::Int(0)),
+            "net.accept" | "net.try_accept" => {
+                let blocking = primitive == "net.accept";
+                let next = self.nets.borrow_mut().accept_q.pop_front();
+                match next {
+                    Some(idx) => {
+                        let generation = self.nets.borrow().conns[idx]
+                            .as_ref()
+                            .expect("accept queue names a live connection")
+                            .generation;
+                        self.trace_event(
+                            RecordKind::Channel,
+                            &format!("net:accepted:{idx}g{generation}"),
+                        );
+                        Ok(some(Value::Int(pack_conn(idx, generation))))
+                    }
+                    None => {
+                        if blocking {
+                            self.pending_net = Some(NetPend::Accept);
+                            Ok(pending())
+                        } else {
+                            Ok(none())
+                        }
+                    }
+                }
+            }
+            "net.recv" | "net.try_recv" => {
+                let blocking = primitive == "net.recv";
+                let (idx, generation) = conn_of(vals, 0, primitive)?;
+                let slot = {
+                    let mut r = self.nets.borrow_mut();
+                    match r.live_mut(idx, generation) {
+                        Some(cn) => cn.ready.pop_front(),
+                        None => None,
+                    }
+                };
+                match slot {
+                    Some(slot) => {
+                        let mut r = self.nets.borrow_mut();
+                        if let Some(s) = r.pool.get_mut(slot).and_then(|x| x.as_mut()) {
+                            s.borrowed = true;
+                        }
+                        self.trace_event(
+                            RecordKind::Channel,
+                            &format!("net:recv:{idx}:slot{slot}"),
+                        );
+                        Ok(some(Value::Int(slot as i128)))
+                    }
+                    None => {
+                        let (live, eof) = {
+                            let r = self.nets.borrow();
+                            match r.live(idx, generation) {
+                                Some(cn) => (true, cn.eof),
+                                None => (false, false),
+                            }
+                        };
+                        // A peer half-close is data: the frame answers
+                        // end-of-stream instead of parking for a request no
+                        // socket will ever send (D-122).
+                        if blocking && live && !eof {
+                            self.pending_net = Some(NetPend::Recv(idx));
+                            Ok(pending())
+                        } else {
+                            // Closed or stale handle: the §2 drop, answered
+                            // as closed instead of parking forever.
+                            Ok(none())
+                        }
+                    }
+                }
+            }
+            "net.slot_len" => {
+                let slot = uint(vals, 0, primitive)?;
+                let len = {
+                    let r = self.nets.borrow();
+                    slot_of(&r, slot, primitive)?.len
+                };
+                Ok(Value::Int(len as i128))
+            }
+            "net.slot_at" => {
+                let slot = uint(vals, 0, primitive)?;
+                let off = uint(vals, 1, primitive)?;
+                let len = uint(vals, 2, primitive)?;
+                let (ptr_at, total) = {
+                    let r = self.nets.borrow();
+                    let s = slot_of(&r, slot, primitive)?;
+                    if !s.borrowed {
+                        return Err(Trap::Runtime(format!(
+                            "net.slot_at: pool slot {slot} is not borrowed (REACTOR.md §3)"
+                        )));
+                    }
+                    (s.ptr, s.len)
+                };
+                if off.checked_add(len).is_none_or(|end| end > total) {
+                    return Err(Trap::Runtime(format!(
+                        "net.slot_at: [{off}, {}) outside slot of {total} bytes",
+                        off + len
+                    )));
+                }
+                Ok(Value::Slice {
+                    ptr: ptr_at + off as u32,
+                    len: len as u64,
+                    text: false,
+                })
+            }
+            "net.evict" => {
+                let (idx, generation) = conn_of(vals, 0, primitive)?;
+                let slot = uint(vals, 1, primitive)?;
+                let from = uint(vals, 2, primitive)?;
+                let to = uint(vals, 3, primitive)?;
+                if to < from {
+                    return Err(Trap::Runtime("net.evict: from > to".into()));
+                }
+                let (ptr, bytes) = {
+                    let r = self.nets.borrow();
+                    let s = slot_of(&r, slot, primitive)?;
+                    if !s.borrowed {
+                        return Err(Trap::Runtime(format!(
+                            "net.evict: pool slot {slot} is not borrowed"
+                        )));
+                    }
+                    if to > s.len {
+                        return Err(Trap::Runtime(format!(
+                            "net.evict: [{from}, {to}) outside slot of {} bytes",
+                            s.len
+                        )));
+                    }
+                    (s.ptr, self.arena.read(s.ptr, from, to - from)?.to_vec())
+                };
+                {
+                    let mut r = self.nets.borrow_mut();
+                    let cap_acc = r.cap_acc;
+                    let cn = r.live_mut(idx, generation).ok_or_else(|| {
+                        Trap::Runtime("net.evict: stale connection handle".into())
+                    })?;
+                    if cn.acc.len() + bytes.len() > cap_acc {
+                        return Err(Trap::Runtime(
+                            "net.evict: acc overflow — the library checks acc_free                              and answers 431/413 first (REACTOR.md §3)"
+                                .into(),
+                        ));
+                    }
+                    cn.acc.extend_from_slice(&bytes);
+                    r.pool[slot] = None;
+                }
+                self.arena.free(ptr)?;
+                self.trace_event(
+                    RecordKind::Channel,
+                    &format!("net:evict:{idx}:slot{slot}:{}", bytes.len()),
+                );
+                Ok(Value::Int(bytes.len() as i128))
+            }
+            "net.release" => {
+                let slot = uint(vals, 0, primitive)?;
+                let ptr = {
+                    let mut r = self.nets.borrow_mut();
+                    let s = r
+                        .pool
+                        .get_mut(slot)
+                        .and_then(|x| x.as_mut())
+                        .ok_or_else(|| {
+                            Trap::Runtime(format!("net.release: no such pool slot {slot}"))
+                        })?;
+                    if !s.borrowed {
+                        return Err(Trap::Runtime(format!(
+                            "net.release: pool slot {slot} is not borrowed (double release?)"
+                        )));
+                    }
+                    let ptr = s.ptr;
+                    r.pool[slot] = None;
+                    ptr
+                };
+                self.arena.free(ptr)?;
+                self.trace_event(RecordKind::Channel, &format!("net:release:slot{slot}"));
+                Ok(Value::Unit)
+            }
+            "net.acc_len" | "net.acc_free" | "net.send_acc_len" => {
+                let (idx, generation) = conn_of(vals, 0, primitive)?;
+                let r = self.nets.borrow();
+                let cn = r.live(idx, generation).ok_or_else(|| {
+                    Trap::Runtime(format!("{primitive}: stale connection handle"))
+                })?;
+                let v = match primitive {
+                    "net.acc_len" => cn.acc.len(),
+                    "net.acc_free" => r.cap_acc - cn.acc.len(),
+                    _ => cn.send_acc.len(),
+                };
+                Ok(Value::Int(v as i128))
+            }
+            "net.acc_at" => {
+                let (idx, generation) = conn_of(vals, 0, primitive)?;
+                let off = uint(vals, 1, primitive)?;
+                let len = uint(vals, 2, primitive)?;
+                let bytes = {
+                    let r = self.nets.borrow();
+                    let cn = r.live(idx, generation).ok_or_else(|| {
+                        Trap::Runtime("net.acc_at: stale connection handle".into())
+                    })?;
+                    let end = off
+                        .checked_add(len)
+                        .ok_or_else(|| Trap::Runtime("net.acc_at: range overflow".into()))?;
+                    if end > cn.acc.len() {
+                        return Err(Trap::Runtime(format!(
+                            "net.acc_at: [{off}, {end}) outside acc of {} bytes",
+                            cn.acc.len()
+                        )));
+                    }
+                    cn.acc[off..end].to_vec()
+                };
+                // The acc lives outside the arena in the fake; a view
+                // materialises its bytes once (the slow path — the
+                // zero-copy fast path is the pool slot, §3).
+                let ptr = self.arena.alloc(bytes.len().max(1))?;
+                self.arena.write(ptr, 0, &bytes)?;
+                Ok(Value::Slice {
+                    ptr,
+                    len: bytes.len() as u64,
+                    text: false,
+                })
+            }
+            "net.acc_drop" => {
+                let (idx, generation) = conn_of(vals, 0, primitive)?;
+                let n = uint(vals, 1, primitive)?;
+                let mut r = self.nets.borrow_mut();
+                let cn = r
+                    .live_mut(idx, generation)
+                    .ok_or_else(|| Trap::Runtime("net.acc_drop: stale connection handle".into()))?;
+                if n > cn.acc.len() {
+                    return Err(Trap::Runtime(format!(
+                        "net.acc_drop: dropping {n} of {} acc bytes",
+                        cn.acc.len()
+                    )));
+                }
+                cn.acc.drain(..n);
+                Ok(Value::Unit)
+            }
+            "net.send" | "net.try_send" => {
+                let blocking = primitive == "net.send";
+                let (idx, generation) = conn_of(vals, 0, primitive)?;
+                let data = self.net_bytes(&arg(vals, 1, primitive)?, primitive)?;
+                enum Act {
+                    Pend,
+                    Direct(usize),
+                    CopyOut(usize),
+                    NoSlot,
+                }
+                let act = {
+                    let (send_acc_empty, slow, in_flight, has_slot, cap_out) = {
+                        let r = self.nets.borrow();
+                        let Some(cn) = r.live(idx, generation) else {
+                            return Ok(none());
+                        };
+                        (
+                            cn.send_acc.is_empty(),
+                            cn.slow,
+                            cn.in_flight_send,
+                            r.free_slot().is_some(),
+                            r.cap_acc_out,
+                        )
+                    };
+                    if blocking && !send_acc_empty {
+                        Act::Pend
+                    } else if !slow && !in_flight && has_slot {
+                        if let Some(cn) = self.nets.borrow_mut().live_mut(idx, generation) {
+                            cn.in_flight_send = true;
+                        }
+                        Act::Direct(data.len())
+                    } else if blocking {
+                        // send_acc is empty here (checked above).
+                        if data.len() > cap_out {
+                            return Err(Trap::Runtime(format!(
+                                "net.send: {} bytes exceed CAP_ACC_OUT ({}); chunk the write (REACTOR.md §3)",
+                                data.len(),
+                                cap_out
+                            )));
+                        }
+                        if !has_slot {
+                            return Err(Trap::Runtime(
+                                "net.send: no output slot and nothing in flight to wait for — pool discipline bug (REACTOR.md §3)"
+                                    .into(),
+                            ));
+                        }
+                        if let Some(cn) = self.nets.borrow_mut().live_mut(idx, generation) {
+                            cn.send_acc.extend_from_slice(&data);
+                        }
+                        Act::CopyOut(data.len())
+                    } else if !has_slot {
+                        Act::NoSlot
+                    } else {
+                        let take = {
+                            let mut r = self.nets.borrow_mut();
+                            match r.live_mut(idx, generation) {
+                                Some(cn) => {
+                                    let space = cap_out - cn.send_acc.len();
+                                    let take = space.min(data.len());
+                                    cn.send_acc.extend_from_slice(&data[..take]);
+                                    take
+                                }
+                                None => 0,
+                            }
+                        };
+                        Act::CopyOut(take)
+                    }
+                };
+                match act {
+                    Act::Pend => {
+                        self.pending_net = Some(NetPend::Send(idx));
+                        Ok(pending())
+                    }
+                    Act::Direct(n) => {
+                        self.trace_event(
+                            RecordKind::Channel,
+                            &format!("net:send-direct:{idx}:{n}"),
+                        );
+                        Ok(some(Value::Int(n as i128)))
+                    }
+                    Act::CopyOut(n) => {
+                        self.trace_event(
+                            RecordKind::Channel,
+                            &format!("net:send-copyout:{idx}:{n}"),
+                        );
+                        Ok(some(Value::Int(n as i128)))
+                    }
+                    Act::NoSlot => {
+                        self.trace_event(RecordKind::Channel, &format!("net:send-noslot:{idx}"));
+                        Ok(some(Value::Int(0)))
+                    }
+                }
+            }
+            "net.close" => {
+                let (idx, generation) = conn_of(vals, 0, primitive)?;
+                let mut ptrs = Vec::new();
+                {
+                    let mut r = self.nets.borrow_mut();
+                    if r.live(idx, generation).is_some() {
+                        if let Some(cn) = r.conns[idx].take() {
+                            for slot in cn.ready {
+                                if let Some(s) = r.pool.get_mut(slot).and_then(|x| x.take()) {
+                                    ptrs.push(s.ptr);
+                                }
+                            }
+                        }
+                    }
+                }
+                let freed = ptrs.len();
+                for ptr in ptrs {
+                    self.arena.free(ptr)?;
+                }
+                if freed > 0 {
+                    self.trace_event(RecordKind::Channel, &format!("net:close:{idx}"));
+                }
+                Ok(Value::Unit)
+            }
+            "net.pool_free" => {
+                let n = self.nets.borrow().pool_free();
+                Ok(Value::Int(n as i128))
+            }
+            "net.conn_generation" => {
+                let idx = uint(vals, 0, primitive)?;
+                let g = self
+                    .nets
+                    .borrow()
+                    .generations
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(0);
+                Ok(Value::Int(g as i128))
+            }
+            other => Err(Trap::Runtime(format!(
+                "unknown net primitive `{other}` (fake reactor, REACTOR.md §7)"
+            ))),
+        }
+    }
+
+    fn nursery_call(&mut self, primitive: &str, vals: &[Value]) -> Result<Value, Trap> {
+        fn arg(vals: &[Value], i: usize, prim: &str) -> Result<Value, Trap> {
+            vals.get(i)
+                .cloned()
+                .ok_or_else(|| Trap::Runtime(format!("{prim} called with too few arguments")))
+        }
+        match primitive {
+            "nursery.enter" => {
+                self.nurseries.push(Nursery { tasks: Vec::new() });
+                Ok(Value::Int((self.nurseries.len() - 1) as i128))
+            }
+            "nursery.exit" => {
+                self.nurseries.pop();
+                Ok(Value::Unit)
+            }
+            "nursery.join" => {
+                let id = match arg(vals, 0, primitive)? {
+                    Value::Int(i) if i >= 0 => i as usize,
+                    _ => {
+                        return Err(Trap::Runtime(
+                            "nursery.join handle is not a machine int".into(),
+                        ));
+                    }
+                };
+                let done = self
+                    .nurseries
+                    .last()
+                    .and_then(|n| n.tasks.get(id))
+                    .and_then(|t| t.as_ref())
+                    .and_then(|t| t.strand.done.clone());
+                match done {
+                    Some(rets) => {
+                        let v = match rets.len() {
+                            0 => Value::Unit,
+                            1 => rets.into_iter().next().expect("len checked"),
+                            _ => Value::Agg(rets),
+                        };
+                        Ok(Value::Agg(vec![Value::Sym("Ready".to_string()), v]))
+                    }
+                    None => {
+                        if self.nurseries.last().is_none_or(|n| id >= n.tasks.len()) {
+                            return Err(Trap::Runtime(format!(
+                                "nursery.join of unknown task {id}"
+                            )));
+                        }
+                        self.pending_join = Some(id);
+                        Ok(Value::Agg(vec![Value::Sym("Pending".to_string())]))
+                    }
+                }
+            }
+            _ => {
+                if let Some(target) = primitive.strip_prefix("nursery.pump:") {
+                    // The stream driver (D-104): the spawned strand is the
+                    // stream fn itself; each `yield` sends one value into
+                    // the channel (vals[1]), `stop` closes it. Arguments
+                    // after the channel are the stream fn's own.
+                    let index = self.index_of(target).ok_or_else(|| {
+                        Trap::Runtime(format!("nursery.pump: unknown stream fn `{target}`"))
+                    })?;
+                    let tx = match arg(vals, 1, primitive)? {
+                        Value::Int(i) if i >= 0 => i as usize,
+                        _ => {
+                            return Err(Trap::Runtime(
+                                "nursery.pump channel is not a machine int".into(),
+                            ));
+                        }
+                    };
+                    let nursery = self.nurseries.last_mut().ok_or_else(|| {
+                        Trap::Runtime(
+                            "nursery.pump outside a `task::scope` (D-104 stream driver)".into(),
+                        )
+                    })?;
+                    let id = nursery.tasks.len();
+                    nursery.tasks.push(Some(NurseryTask {
+                        strand: PollStrand {
+                            index,
+                            label: format!("pump:{target}"),
+                            args: vals.iter().skip(2).cloned().collect(),
+                            started: false,
+                            is_body: false,
+                            frame0: 0,
+                            origin_base: 0,
+                            base_depth: 0,
+                            snap: None,
+                            resume: None,
+                            pending: None,
+                            done: None,
+                            pump_tx: Some(tx),
+                            pending_yield: None,
+                        },
+                    }));
+                    self.trace_event(RecordKind::Schedule, &format!("spawn:pump:{target}#{id}"));
+                    return Ok(Value::Int(id as i128));
+                }
+                let Some(target) = primitive.strip_prefix("nursery.spawn:") else {
+                    return Err(Trap::Runtime(format!(
+                        "unknown nursery primitive {primitive}"
+                    )));
+                };
+                let index = self.index_of(target).ok_or_else(|| {
+                    Trap::Runtime(format!("nursery.spawn: unknown task `{target}`"))
+                })?;
+                let nursery = self.nurseries.last_mut().ok_or_else(|| {
+                    Trap::Runtime("nursery.spawn outside a `task::scope` (D-104 phase 3)".into())
+                })?;
+                let id = nursery.tasks.len();
+                nursery.tasks.push(Some(NurseryTask {
+                    strand: PollStrand {
+                        index,
+                        label: target.to_string(),
+                        args: vals.iter().skip(1).cloned().collect(),
+                        started: false,
+                        is_body: false,
+                        frame0: 0,
+                        origin_base: 0,
+                        base_depth: 0,
+                        snap: None,
+                        resume: None,
+                        pending: None,
+                        done: None,
+                        pump_tx: None,
+                        pending_yield: None,
+                    },
+                }));
+                self.trace_event(RecordKind::Schedule, &format!("spawn:{target}#{id}"));
+                Ok(Value::Int(id as i128))
+            }
+        }
+    }
+
+    /// One `.latr` event (D-104 phase 3): the recorder stamps the global
+    /// sequence number; strand-segment, spawn and channel-operation
+    /// events ride the pre-existing `Schedule`/`Resume`/`Channel` kinds.
+    fn trace_event(&self, kind: RecordKind, payload: &str) {
+        if let Some(t) = &self.trace {
+            let h = lattice_ast::hash::hash_str(payload).to_string();
+            let _ = t.record(TraceRecord::new(0, kind, h));
+        }
+    }
+
+    /// Bounded channels (SPEC §4.6.4, D-104 phase 2): the machine owns
+    /// the channel table — handles are indices into it, carried as `Int`
+    /// values in `Sender[T]`/`Receiver[T]` slots (the type system keeps
+    /// the two apart; erasure does not need to). Results use the ordinary
+    /// enum representations: `Some(v)`/`None` for recv,
+    /// `Ok(())`/`Err((v, ChanErr))` for send, and a `Pending` tag the
+    /// lowering branched on before the segment ended. A refused blocking
+    /// operation registers `pending_chan` for the poll driver.
+    fn chan_call(&mut self, primitive: &str, vals: &[Value]) -> Result<Value, Trap> {
+        fn arg(vals: &[Value], i: usize, prim: &str) -> Result<Value, Trap> {
+            vals.get(i)
+                .cloned()
+                .ok_or_else(|| Trap::Runtime(format!("{prim} called with too few arguments")))
+        }
+        fn handle(vals: &[Value], prim: &str) -> Result<usize, Trap> {
+            match arg(vals, 0, prim)? {
+                Value::Int(i) if i >= 0 => Ok(i as usize),
+                _ => Err(Trap::Runtime("channel handle is not a machine int".into())),
+            }
+        }
+        fn tag1(name: &str, payload: Value) -> Value {
+            Value::Agg(vec![Value::Sym(name.to_string()), payload])
+        }
+        fn send_err(v: Value, kind: &str) -> Value {
+            // The `ChanErr` payload is an enum value like any other: a
+            // unit variant is the one-slot aggregate `[tag]`, not a bare
+            // symbol (matching on it projects slot 0).
+            tag1(
+                "Err",
+                Value::Agg(vec![v, Value::Agg(vec![Value::Sym(kind.to_string())])]),
+            )
+        }
+        fn pending() -> Value {
+            Value::Agg(vec![Value::Sym("Pending".to_string())])
+        }
+        let mut chans = self.chans.borrow_mut();
+        match primitive {
+            "chan.bounded" => {
+                let cap = match arg(vals, 0, primitive)? {
+                    Value::Int(n) => n.max(0) as usize,
+                    _ => return Err(Trap::Runtime("chan.bounded needs a capacity".into())),
+                };
+                chans.push(ChanState {
+                    cap,
+                    queue: VecDeque::new(),
+                    senders: 1,
+                    receiver_alive: true,
+                });
+                let id = Value::Int((chans.len() - 1) as i128);
+                Ok(Value::Agg(vec![id.clone(), id]))
+            }
+            "chan.send" | "chan.try_send" => {
+                let blocking = primitive == "chan.send";
+                let id = handle(vals, primitive)?;
+                self.trace_event(RecordKind::Channel, &format!("chan:{id}:{primitive}"));
+                let v = arg(vals, 1, primitive)?;
+                let Some(c) = chans.get_mut(id) else {
+                    return Ok(send_err(v, "Closed"));
+                };
+                if !c.receiver_alive {
+                    return Ok(send_err(v, "Closed"));
+                }
+                if c.queue.len() < c.cap {
+                    c.queue.push_back(v);
+                    return Ok(tag1("Ok", Value::Unit));
+                }
+                if blocking {
+                    self.pending_chan = Some((id, true));
+                    Ok(pending())
+                } else {
+                    Ok(send_err(v, "Full"))
+                }
+            }
+            "chan.recv" | "chan.try_recv" => {
+                let blocking = primitive == "chan.recv";
+                let id = handle(vals, primitive)?;
+                self.trace_event(RecordKind::Channel, &format!("chan:{id}:{primitive}"));
+                let Some(c) = chans.get_mut(id) else {
+                    return Ok(Value::Agg(vec![Value::Sym("None".to_string())]));
+                };
+                if let Some(v) = c.queue.pop_front() {
+                    return Ok(tag1("Some", v));
+                }
+                if c.senders == 0 || !c.receiver_alive {
+                    return Ok(Value::Agg(vec![Value::Sym("None".to_string())]));
+                }
+                if blocking {
+                    self.pending_chan = Some((id, false));
+                    Ok(pending())
+                } else {
+                    Ok(Value::Agg(vec![Value::Sym("None".to_string())]))
+                }
+            }
+            "chan.clone_tx" => {
+                let id = handle(vals, primitive)?;
+                if let Some(c) = chans.get_mut(id) {
+                    c.senders = c.senders.saturating_add(1);
+                }
+                Ok(Value::Int(id as i128))
+            }
+            "chan.close_tx" => {
+                let id = handle(vals, primitive)?;
+                if let Some(c) = chans.get_mut(id) {
+                    c.senders = c.senders.saturating_sub(1);
+                }
+                Ok(Value::Unit)
+            }
+            "chan.close_rx" => {
+                let id = handle(vals, primitive)?;
+                if let Some(c) = chans.get_mut(id) {
+                    c.receiver_alive = false;
+                    c.queue.clear();
+                }
+                Ok(Value::Unit)
+            }
+            _ => Err(Trap::Runtime(format!(
+                "unknown channel primitive {primitive}"
+            ))),
+        }
+    }
+
+    /// Whether a strand blocked on channel `id` could make progress if
+    /// resumed now (D-104 phase 2). The single-strand poll driver uses it
+    /// to tell a spurious re-poll from a genuine deadlock.
+    fn chan_wakeable(&self, id: usize, is_send: bool) -> bool {
+        let chans = self.chans.borrow();
+        match chans.get(id) {
+            // A vanished channel cannot block forever; the retry answers.
+            None => true,
+            Some(c) => {
+                if is_send {
+                    !c.receiver_alive || c.queue.len() < c.cap
+                } else {
+                    !c.queue.is_empty() || c.senders == 0 || !c.receiver_alive
+                }
+            }
+        }
+    }
+
     /// The instruction loop of one call, generic over the instrumentation.
+    /// Park a strand's frames (D-104 phase 3): detach the frames from
+    /// `frame0` up and the slot tail they own into a snapshot (bases
+    /// rebased to the first parked frame), leaving the machine depth at
+    /// the strand boundary. Caller frames below `frame0` stay live.
+    fn park_strand(&mut self, frame0: usize, base_depth: usize) -> StrandSnap {
+        let origin = self.frames[frame0].base;
+        let mut frames: Vec<Frame> = self.frames.drain(frame0..).collect();
+        for f in &mut frames {
+            f.base -= origin;
+        }
+        let slots: Vec<Option<Value>> = self.slots.drain(origin..).collect();
+        StrandSnap {
+            frames,
+            slots,
+            depth: std::mem::replace(&mut self.depth, base_depth),
+        }
+    }
+
+    /// Restore a parked strand (the inverse of `park_strand`): its slots
+    /// land on top of whatever is live now, frames rebase onto them.
+    fn restore_strand(&mut self, snap: StrandSnap, frame0: usize) {
+        debug_assert_eq!(self.frames.len(), frame0);
+        let origin = self.slots.len();
+        self.slots.extend(snap.slots);
+        self.frames.extend(snap.frames.into_iter().map(|mut f| {
+            f.base += origin;
+            f
+        }));
+        self.depth = snap.depth;
+    }
+
+    /// Run one segment of one strand (D-104 phases 2–3). A parked strand
+    /// is restored first; a fresh task gets its entry frame here — the
+    /// `call` prologue replicated, because the frame belongs to the
+    /// strand, not to a Rust call. Returns the outcome when the strand
+    /// reached `Ret` (its frames are left for `call` to unwind when it
+    /// is the body; a finished task unwinds itself here), else parks
+    /// the strand and records why it stopped.
+    fn poll_step(&mut self, st: &mut PollStrand) -> Result<Option<RunOutcome>, Trap> {
+        if let Some(snap) = st.snap.take() {
+            self.restore_strand(snap, st.frame0);
+        } else if !st.started {
+            st.frame0 = self.frames.len();
+            st.origin_base = self.slots.len();
+            st.base_depth = self.depth;
+            if self.depth >= MAX_DEPTH {
+                return Err(Trap::CallDepth);
+            }
+            let f = self.exec[st.index];
+            let width = self.widths[st.index];
+            let base = self.slots.len();
+            self.slots.resize(base + width, None);
+            self.frames.push(Frame { base, width });
+            for ((v, _ty), val) in f.params.iter().zip(st.args.iter()) {
+                self.set_slot(*v, val.clone());
+            }
+            if let Some(stats) = &mut self.stats {
+                stats.calls += 1;
+            }
+            self.depth += 1;
+            st.started = true;
+        }
+        self.pending_args.clear();
+        self.pending_sleep_ns = None;
+        self.pending_chan = None;
+        self.pending_net = None;
+        self.pending_join = None;
+        self.pending_slice = false;
+        self.seg_start_steps = self.steps;
+        let resume_payload = format!("strand:{}", st.label);
+        self.trace_event(RecordKind::Resume, &resume_payload);
+        if let Some(v) = st.pending_yield.take() {
+            // The scheduler woke this pump because its channel has room
+            // again; complete the parked send before the stream resumes.
+            let tx = st.pump_tx.expect("pending_yield only on pump strands");
+            let fits = {
+                let chans = self.chans.borrow();
+                chans.get(tx).is_some_and(|c| c.queue.len() < c.cap)
+            };
+            if fits {
+                if let Some(c) = self.chans.borrow_mut().get_mut(tx) {
+                    c.queue.push_back(v);
+                }
+            } else {
+                st.pending_yield = Some(v);
+                st.pending = Some(PendReason::Chan(tx, true));
+                st.snap = Some(self.park_strand(st.frame0, st.base_depth));
+                return Ok(None);
+            }
+        }
+        let mut out = self.run_body::<false, false>(st.index, st.resume.take())?;
+        if out.pending.is_none() {
+            st.done = Some(out.rets.clone());
+            st.pending = None;
+            if let Some(tx) = st.pump_tx {
+                // Stream `stop` (or falling off the end): the pump's
+                // last act is closing the channel it owned, so the
+                // consumer drains what was yielded and then sees None.
+                if let Some(c) = self.chans.borrow_mut().get_mut(tx) {
+                    c.senders = c.senders.saturating_sub(1);
+                }
+            }
+            if !st.is_body {
+                while self.frames.len() > st.frame0 {
+                    let f = self.frames.pop().expect("strand frame present");
+                    self.slots.truncate(f.base);
+                }
+                self.slots.truncate(st.origin_base);
+                self.depth = st.base_depth;
+            }
+            return Ok(Some(out));
+        }
+        // Stream pump (D-104 driver): a yielded value enters the
+        // channel now, or parks the strand until the consumer drains.
+        // A closed receiver ends the pump: the undeliverable value is
+        // the join result.
+        let mut pump_reason: Option<PendReason> = None;
+        if !out.yielded.is_empty() {
+            if let Some(tx) = st.pump_tx {
+                let mut yielded = std::mem::take(&mut out.yielded);
+                let v = if yielded.len() == 1 {
+                    yielded.remove(0)
+                } else {
+                    Value::Agg(yielded)
+                };
+                let (alive, fits) = {
+                    let chans = self.chans.borrow();
+                    match chans.get(tx) {
+                        Some(c) => (c.receiver_alive, c.queue.len() < c.cap),
+                        None => (false, false),
+                    }
+                };
+                if !alive {
+                    st.done = Some(vec![v.clone()]);
+                    st.pending = None;
+                    while self.frames.len() > st.frame0 {
+                        let f = self.frames.pop().expect("strand frame present");
+                        self.slots.truncate(f.base);
+                    }
+                    self.slots.truncate(st.origin_base);
+                    self.depth = st.base_depth;
+                    return Ok(Some(RunOutcome {
+                        rets: vec![v],
+                        updates: out.updates,
+                        steps: out.steps,
+                        zeroized: out.zeroized,
+                        pending: None,
+                        yielded: Vec::new(),
+                    }));
+                }
+                if fits {
+                    if let Some(c) = self.chans.borrow_mut().get_mut(tx) {
+                        c.queue.push_back(v);
+                    }
+                    pump_reason = Some(PendReason::YieldBreak);
+                } else {
+                    st.pending_yield = Some(v);
+                    pump_reason = Some(PendReason::Chan(tx, true));
+                }
+            }
+        }
+        let reason = if let Some(r) = pump_reason {
+            r
+        } else if self.pending_slice {
+            // Certified slice (D-104 phase 2): immediately runnable, no
+            // waker, no clock advance, counted but unobservable.
+            self.slices_taken += 1;
+            if let Some(stats) = &mut self.stats {
+                stats.slices += 1;
+            }
+            PendReason::Slice
+        } else if let Some(ns) = self.pending_sleep_ns.take() {
+            PendReason::Sleep(self.virtual_now_ns.saturating_add(ns))
+        } else if let Some((id, is_send)) = self.pending_chan {
+            PendReason::Chan(id, is_send)
+        } else if let Some(pend) = self.pending_net {
+            PendReason::Net(pend)
+        } else if let Some(id) = self.pending_join {
+            PendReason::Join(id)
+        } else {
+            PendReason::Slice
+        };
+        st.resume = Some((
+            out.pending.expect("checked above"),
+            std::mem::take(&mut self.pending_args),
+        ));
+        st.pending = Some(reason);
+        st.snap = Some(self.park_strand(st.frame0, st.base_depth));
+        Ok(None)
+    }
+
+    /// Whether one strand could make progress right now (D-104 phase 3):
+    /// fresh strands always can; a parked one only when its recorded
+    /// wakeup condition holds.
+    fn strand_runnable(&self, current: Option<usize>, body: &PollStrand) -> bool {
+        let st = match current {
+            None => body,
+            Some(tid) => match self
+                .nurseries
+                .last()
+                .and_then(|n| n.tasks.get(tid))
+                .and_then(|t| t.as_ref())
+            {
+                Some(t) => &t.strand,
+                None => return false,
+            },
+        };
+        if st.done.is_some() {
+            return false;
+        }
+        match &st.pending {
+            None => true,
+            Some(PendReason::Slice) => true,
+            Some(PendReason::YieldBreak) => true,
+            Some(PendReason::Sleep(at)) => *at <= self.virtual_now_ns,
+            Some(PendReason::Chan(id, is_send)) => self.chan_wakeable(*id, *is_send),
+            Some(PendReason::Net(pend)) => self.net_wakeable(*pend),
+            Some(PendReason::Join(id)) => self
+                .nurseries
+                .last()
+                .and_then(|n| n.tasks.get(*id))
+                .and_then(|t| t.as_ref())
+                .is_some_and(|t| t.strand.done.is_some()),
+        }
+    }
+
+    /// The next runnable strand after `current` in round-robin order
+    /// (body first by convention, then tasks in spawn order), if any.
+    fn next_runnable(&self, current: Option<usize>, body: &PollStrand) -> Option<Option<usize>> {
+        let n = self.nurseries.last().map(|x| x.tasks.len()).unwrap_or(0);
+        let total = n + 1;
+        let after = match current {
+            None => 0,
+            Some(t) => t + 1,
+        };
+        for k in 1..=total {
+            let slot = (after + k) % total;
+            let cand = if slot == 0 { None } else { Some(slot - 1) };
+            if self.strand_runnable(cand, body) {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    /// The earliest virtual-clock wake among sleeping strands.
+    fn earliest_sleep(&self, body: &PollStrand) -> Option<u64> {
+        fn consider(best: &mut Option<u64>, st: &PollStrand) {
+            if st.done.is_none() {
+                if let Some(PendReason::Sleep(at)) = st.pending {
+                    *best = Some(best.map_or(at, |b| b.min(at)));
+                }
+            }
+        }
+        let mut best = None;
+        consider(&mut best, body);
+        if let Some(n) = self.nurseries.last() {
+            for t in n.tasks.iter().flatten() {
+                consider(&mut best, &t.strand);
+            }
+        }
+        best
+    }
+
+    fn nursery_has_unfinished(&self) -> bool {
+        self.nurseries
+            .last()
+            .is_some_and(|n| n.tasks.iter().flatten().any(|t| t.strand.done.is_none()))
+    }
+
+    fn blocked_summary(&self, body: &PollStrand, current: Option<usize>) -> String {
+        fn reason(st: &PollStrand) -> String {
+            match st.pending {
+                Some(PendReason::Chan(id, true)) => {
+                    format!("blocked on channel {id} (send)")
+                }
+                Some(PendReason::Chan(id, false)) => {
+                    format!("blocked on channel {id} (recv)")
+                }
+                Some(PendReason::Net(NetPend::Accept)) => "blocked on net accept".to_string(),
+                Some(PendReason::Net(NetPend::Recv(c))) => {
+                    format!("blocked on net recv conn {c}")
+                }
+                Some(PendReason::Net(NetPend::Send(c))) => {
+                    format!("blocked on net send conn {c}")
+                }
+                Some(PendReason::Join(id)) => format!("blocked joining task {id}"),
+                Some(PendReason::Sleep(at)) => format!("sleeping until {at}ns"),
+                Some(PendReason::Slice) => "sliced".to_string(),
+                Some(PendReason::YieldBreak) => "yielded".to_string(),
+                None => "runnable".to_string(),
+            }
+        }
+        let mut parts = vec![format!("body {}", reason(body))];
+        // A script event for a `(conn, generation)` nobody opened is dropped by
+        // §2 rather than fatal, so the script's mistake would otherwise read as
+        // a scheduler deadlock. Name it here (D-122).
+        let stale = self.nets.borrow().stale.clone();
+        if !stale.is_empty() {
+            let table: Vec<String> = self
+                .nets
+                .borrow()
+                .conns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| match c {
+                    Some(c) => format!("{i}g{}", c.generation),
+                    None => format!("{i}-"),
+                })
+                .collect();
+            parts.push(format!(
+                "script events dropped as stale: {} (connections: [{}])",
+                stale.join(", "),
+                table.join(", ")
+            ));
+        }
+        if let Some(n) = self.nurseries.last() {
+            for (i, t) in n.tasks.iter().enumerate() {
+                match t {
+                    Some(t) => parts.push(format!("task {i} {}", reason(&t.strand))),
+                    None => parts.push(format!("task {i} running")),
+                }
+            }
+        }
+        let _ = current;
+        parts.join(", ")
+    }
+
+    /// Drive a poll function and its nursery (D-104 phases 2–3): the
+    /// single-strand poll loop of phase 2, generalised to the body
+    /// strand plus every spawned task. A strand runs while it is
+    /// runnable; when nothing is runnable the virtual clock jumps to
+    /// the earliest sleep wake, and when nothing is asleep either the
+    /// run is deterministically deadlocked. If the body somehow
+    /// finishes with tasks outstanding (its auto-joins should make
+    /// that impossible), its outcome is deferred while the tasks
+    /// drain — structured exit, never orphans.
+    fn run_stranded(&mut self, index: usize) -> Result<RunOutcome, Trap> {
+        const POLL_BUDGET: u64 = 10_000_000;
+        let body_frame0 = self.frames.len() - 1;
+        let body_label = self.exec[index].name.clone();
+        let mut body = PollStrand {
+            index,
+            label: body_label,
+            args: Vec::new(),
+            started: true,
+            is_body: true,
+            frame0: body_frame0,
+            origin_base: self.frames[body_frame0].base,
+            base_depth: self.depth - 1,
+            snap: None,
+            resume: None,
+            pending: None,
+            done: None,
+            pump_tx: None,
+            pending_yield: None,
+        };
+        let mut segments: u64 = 0;
+        let mut current: Option<usize> = None;
+        let mut body_outcome: Option<RunOutcome> = None;
+        loop {
+            let must_offer_turn = matches!(
+                match current {
+                    None => body.pending,
+                    Some(tid) => self
+                        .nurseries
+                        .last()
+                        .and_then(|n| n.tasks.get(tid))
+                        .and_then(|t| t.as_ref())
+                        .map(|t| t.strand.pending)
+                        .unwrap_or(None),
+                },
+                // A certified slice cut offers the turn like a yield
+                // does: otherwise a strand burning pure steps keeps
+                // it through every cut and a ready light strand waits
+                // out the whole burn — the §5 bound (wait <= n*B)
+                // would be vacuous for compute-heavy handlers. With
+                // no LAT_SLICE there are no cuts and nothing changes.
+                Some(PendReason::YieldBreak) | Some(PendReason::Slice)
+            );
+            if must_offer_turn || !self.strand_runnable(current, &body) {
+                match self.next_runnable(current, &body) {
+                    Some(next) => current = next,
+                    None => {
+                        // Fake reactor (REACTOR.md §7): when nothing is
+                        // runnable the scripted network has, in effect,
+                        // already delivered — apply its events (burst
+                        // caps bound the pile-up) before concluding
+                        // deadlock. Kernel-burst model: userspace parked
+                        // is exactly when the queue fills ahead of it.
+                        let mut acted = false;
+                        if self.reactor_advance()? {
+                            if let Some(next) = self.next_runnable(current, &body) {
+                                current = next;
+                                acted = true;
+                            }
+                        }
+                        if acted {
+                            // fall through to the segment run below
+                        } else if let Some(wake) = self.earliest_sleep(&body) {
+                            self.virtual_now_ns = self.virtual_now_ns.max(wake);
+                            match self.next_runnable(current, &body) {
+                                Some(next) => current = next,
+                                None => {
+                                    return Err(Trap::Runtime(
+                                        "poll scheduler: sleep wake raced (D-104)".into(),
+                                    ));
+                                }
+                            }
+                        } else if body_outcome.is_some() {
+                            if let Some(snap) = body.snap.take() {
+                                self.restore_strand(snap, body.frame0);
+                            }
+                            return Ok(body_outcome.take().expect("checked above"));
+                        } else {
+                            let summary = self.blocked_summary(&body, current);
+                            if let Some(snap) = body.snap.take() {
+                                self.restore_strand(snap, body.frame0);
+                            }
+                            return Err(Trap::Runtime(format!(
+                                "deadlock: every strand is blocked ({summary}) with nothing able to wake it (D-104)"
+                            )));
+                        }
+                    }
+                }
+            }
+            segments += 1;
+            if segments > POLL_BUDGET {
+                if let Some(snap) = body.snap.take() {
+                    self.restore_strand(snap, body.frame0);
+                }
+                return Err(Trap::Runtime(
+                    "poll budget exhausted: segmented strands did not reach Ret (D-104)".into(),
+                ));
+            }
+            let outcome = match current {
+                None => match self.poll_step(&mut body) {
+                    Ok(o) => o,
+                    Err(t) => {
+                        if let Some(snap) = body.snap.take() {
+                            self.restore_strand(snap, body.frame0);
+                        }
+                        return Err(t);
+                    }
+                },
+                Some(tid) => {
+                    // Take the task out (the borrow rules require it),
+                    // run one segment, put it back at the same id.
+                    let mut task = {
+                        let nursery = self.nurseries.last_mut().ok_or_else(|| {
+                            Trap::Runtime(
+                                "nursery task vanished under the scheduler (D-104 phase 3)".into(),
+                            )
+                        })?;
+                        let slot = nursery.tasks.get_mut(tid).ok_or_else(|| {
+                            Trap::Runtime("nursery task id out of range (D-104 phase 3)".into())
+                        })?;
+                        slot.take().ok_or_else(|| {
+                            Trap::Runtime("nursery task already running (D-104 phase 3)".into())
+                        })?
+                    };
+                    let out = self.poll_step(&mut task.strand);
+                    if let Some(n) = self.nurseries.last_mut() {
+                        if let Some(slot) = n.tasks.get_mut(tid) {
+                            *slot = Some(task);
+                        }
+                    }
+                    match out {
+                        Ok(o) => o,
+                        Err(t) => {
+                            // A task that traps mid-segment leaves its
+                            // frames on the stack (nothing parked them).
+                            // Restoring the body's snapshot on top of
+                            // them trips restore_strand's boundary
+                            // assert and masks the real trap behind a
+                            // panic (found by net.evict consuming its
+                            // slot, R4). Drop the leftovers back to the
+                            // body's boundary first: the first leftover
+                            // frame's slot base is exactly the prefix
+                            // length the body's snapshot reattaches to.
+                            if self.frames.len() > body.frame0 {
+                                let prefix = self.frames[body.frame0].base;
+                                self.frames.truncate(body.frame0);
+                                self.slots.truncate(prefix);
+                            }
+                            if let Some(snap) = body.snap.take() {
+                                self.restore_strand(snap, body.frame0);
+                            }
+                            return Err(t);
+                        }
+                    }
+                }
+            };
+            if let Some(out) = outcome {
+                match current {
+                    None => {
+                        if self.nursery_has_unfinished() {
+                            body_outcome = Some(out);
+                            current = Some(0);
+                        } else {
+                            return Ok(out);
+                        }
+                    }
+                    Some(_) => {
+                        if body_outcome.is_some() && !self.nursery_has_unfinished() {
+                            return Ok(body_outcome.take().expect("checked above"));
+                        }
+                        current = None;
+                    }
+                }
+            }
+        }
+    }
+
     fn run_body<const STATS: bool, const FAST: bool>(
         &mut self,
         index: usize,
+        start: Option<(u32, Vec<Value>)>,
     ) -> Result<RunOutcome, Trap> {
         let f = self.exec[index];
         let mut region_id = f.entry;
+        if let Some((region, vals)) = &start {
+            let r = self
+                .region_of(index, *region)
+                .ok_or_else(|| Trap::Unsupported(format!("resume region {region} missing")))?;
+            for (i, (p, _)) in r.region.params.iter().enumerate() {
+                let v = vals.get(i).cloned().unwrap_or(Value::Unit);
+                self.set_slot(*p, v);
+            }
+            region_id = *region;
+        }
         let mut zeroized = 0usize;
+        // Certified slicing (D-104 phase 2) watches region re-entries: a
+        // region entered twice within one segment is a loop back-edge, the
+        // only cut points phase 2 certifies. Untracked (and free) unless a
+        // slice budget is set.
+        let slicing = self.slice_budget.is_some();
+        let mut visited: Vec<u32> = Vec::new();
         let outcome = loop {
-            if FAST
+            if start.is_none()
+                && FAST
                 && self
                     .fast_enter
                     .get(index)
@@ -1484,6 +3742,10 @@ impl<'p> Machine<'p> {
                             region_id = next;
                             continue;
                         }
+                        FastExit::TierUp(region) => {
+                            region_id = region;
+                            continue;
+                        }
                         FastExit::Return(rets, updates) => {
                             break Ok(RunOutcome {
                                 rets,
@@ -1491,6 +3753,7 @@ impl<'p> Machine<'p> {
                                 steps: self.steps,
                                 zeroized,
                                 pending: None,
+                                yielded: Vec::new(),
                             });
                         }
                     }
@@ -1507,6 +3770,44 @@ impl<'p> Machine<'p> {
                 }
             }
             let region = r.region;
+            if slicing && visited.contains(&region_id) {
+                let over = self
+                    .slice_budget
+                    .is_some_and(|f| self.steps.saturating_sub(self.seg_start_steps) > f);
+                if over {
+                    // Certified slice at a back-edge: the region's
+                    // parameters are the loop-carried state (SSA), so they
+                    // are the whole continuation; frame slots outside them
+                    // stay alive in this frame untouched.
+                    let mut pending_args = Vec::with_capacity(region.params.len());
+                    for (p, _) in &region.params {
+                        pending_args.push(
+                            self.slots
+                                .get(self.at(*p))
+                                .and_then(|slot| slot.as_ref())
+                                .cloned()
+                                .unwrap_or(Value::Unit),
+                        );
+                    }
+                    self.pending_args = pending_args;
+                    self.pending_slice = true;
+                    let mut updates = Vec::new();
+                    for (index, (param, _)) in f.params.iter().enumerate() {
+                        updates.push((index, self.value(*param)?));
+                    }
+                    break Ok(RunOutcome {
+                        rets: Vec::new(),
+                        updates,
+                        steps: self.steps,
+                        zeroized,
+                        pending: Some(region_id),
+                        yielded: Vec::new(),
+                    });
+                }
+            }
+            if slicing {
+                visited.push(region_id);
+            }
             if self.trace_vm {
                 let bound: Vec<String> = region
                     .params
@@ -1531,7 +3832,7 @@ impl<'p> Machine<'p> {
                 }
                 // Compiled out when the machine is not reporting: a `const`
                 // generic leaves the plain interpreter with no counter, no clock
-                // and no branch (`docs/BENCH.md` §2.6).
+                // and no branch (`docs/perf/BENCH.md` §2.6).
                 let family = if STATS {
                     self.stats.as_ref().map(|_| ins.family())
                 } else {
@@ -1599,7 +3900,7 @@ impl<'p> Machine<'p> {
                     // Copying every other parameter back as well was pure waste:
                     // it costs a clone, a `Value` in a `Vec` and a slot store per
                     // parameter on every return, and it measured **96 ns per
-                    // parameter** (`docs/BENCH.md` §2.5). A parameter that is not
+                    // parameter** (`docs/perf/BENCH.md` §2.5). A parameter that is not
                     // `&mut` cannot be observed by the caller at all, so writing
                     // its incoming value back into the slot it came from changes
                     // nothing.
@@ -1613,6 +3914,7 @@ impl<'p> Machine<'p> {
                         steps: self.steps,
                         zeroized,
                         pending: None,
+                        yielded: Vec::new(),
                     });
                 }
                 LirTerm::PollPending(state) => {
@@ -1626,6 +3928,59 @@ impl<'p> Machine<'p> {
                         steps: self.steps,
                         zeroized,
                         pending: Some(*state),
+                        yielded: Vec::new(),
+                    });
+                }
+                LirTerm::Suspend { target, args } => {
+                    // A segment cut (D-104 phase 2): stop before entering the
+                    // resume region; its inputs travel to the poll driver,
+                    // which rebinds them here in the same frame.
+                    let mut pending_args = Vec::with_capacity(args.len());
+                    for a in args {
+                        pending_args.push(self.value(*a)?);
+                    }
+                    self.pending_args = pending_args;
+                    let mut updates = Vec::new();
+                    for (index, (param, _)) in f.params.iter().enumerate() {
+                        updates.push((index, self.value(*param)?));
+                    }
+                    break Ok(RunOutcome {
+                        rets: Vec::new(),
+                        updates,
+                        steps: self.steps,
+                        zeroized,
+                        pending: Some(*target),
+                        yielded: Vec::new(),
+                    });
+                }
+                LirTerm::Yield {
+                    values,
+                    target,
+                    args,
+                } => {
+                    // A stream yield (D-104 driver): stop with the yielded
+                    // values for the pump strand; the continuation inputs
+                    // travel exactly like a Suspend cut.
+                    let mut yielded = Vec::with_capacity(values.len());
+                    for v in values {
+                        yielded.push(self.value(*v)?);
+                    }
+                    let mut pending_args = Vec::with_capacity(args.len());
+                    for a in args {
+                        pending_args.push(self.value(*a)?);
+                    }
+                    self.pending_args = pending_args;
+                    let mut updates = Vec::new();
+                    for (index, (param, _)) in f.params.iter().enumerate() {
+                        updates.push((index, self.value(*param)?));
+                    }
+                    break Ok(RunOutcome {
+                        rets: Vec::new(),
+                        updates,
+                        steps: self.steps,
+                        zeroized,
+                        pending: Some(*target),
+                        yielded,
                     });
                 }
                 LirTerm::Jmp { target, args } => {
@@ -1735,7 +4090,7 @@ impl<'p> Machine<'p> {
     ///
     /// Reading a slot out of the frame is a `clone`, and for an aggregate that
     /// clone is an allocation — `structure` and `vec` paid one per operand read
-    /// (`docs/EXECUTION.md` §3.2, P1 lever 1). An instruction that only *looks*
+    /// (`docs/design/EXECUTION.md` §3.2, P1 lever 1). An instruction that only *looks*
     /// at a value borrows it instead and lets the value it produces own what it
     /// needs.
     fn value_ref(&self, v: LirValue) -> Result<&Value, Trap> {
@@ -1826,6 +4181,24 @@ impl<'p> Machine<'p> {
                     _ => 1,
                 };
                 Some(Value::Ptr(self.arena.alloc(size.saturating_mul(n).max(1))?))
+            }
+            LirInstr::CopyArr { src, ty } => {
+                // A deep array copy (D-132). The length is closed in the type, so
+                // the byte count is the same constant the native backend copies.
+                let value = self.value(*src)?;
+                let size = ty.size().unwrap_or(1).max(1) as usize;
+                let source = match value {
+                    Value::Ptr(p) | Value::Slice { ptr: p, .. } => p,
+                    other => {
+                        return Err(Trap::Unsupported(format!(
+                            "an array copy needs an array value, not {other:?}"
+                        )))
+                    }
+                };
+                let dst = self.arena.alloc(size)?;
+                let bytes = self.arena.read(source, 0, size)?.to_vec();
+                self.arena.write(dst, 0, &bytes)?;
+                Some(Value::Ptr(dst))
             }
             LirInstr::Free(v) => {
                 let value = self.value(*v)?;
@@ -1994,10 +4367,11 @@ impl<'p> Machine<'p> {
                 index,
                 ty,
                 offset,
+                address: _,
             } => {
                 // The aggregate is read by reference: cloning the whole value to
                 // read one field is an allocation per access, and `structure`
-                // does 2.8M of them (`docs/EXECUTION.md` §3.2).
+                // does 2.8M of them (`docs/design/EXECUTION.md` §3.2).
                 if let Value::Agg(vs) = self.value_ref(*base)? {
                     return vs
                         .get(*index as usize)
@@ -2137,6 +4511,50 @@ impl<'p> Machine<'p> {
                         return Err(Trap::CapDenied(cap.to_string()));
                     }
                     return Ok(Some(Value::Unit));
+                }
+                if target == "task.sleep" {
+                    // Driver-owned primitive (D-104 phase 2): register the
+                    // duration for the poll loop; the following cut advances
+                    // the virtual clock by it. The call-plan cursor still
+                    // advances exactly once, as on every other Call.
+                    self.cursor += 1;
+                    if let Some((a, _)) = args.first() {
+                        if let Value::Int(ns) = self.value(*a)? {
+                            self.pending_sleep_ns = Some(ns.max(0) as u64);
+                        }
+                    }
+                    return Ok(Some(Value::Unit));
+                }
+                if target.starts_with("chan.") {
+                    // Driver-owned channel primitives (D-104 phase 2): the
+                    // call-plan cursor still advances exactly once.
+                    self.cursor += 1;
+                    let mut vals = Vec::with_capacity(args.len());
+                    for (a, _) in args {
+                        vals.push(self.value(*a)?);
+                    }
+                    return Ok(Some(self.chan_call(target, &vals)?));
+                }
+                if target.starts_with("net.") {
+                    // Driver-owned fake-reactor primitives (REACTOR.md
+                    // §7, R1): the call-plan cursor still advances
+                    // exactly once.
+                    self.cursor += 1;
+                    let mut vals = Vec::with_capacity(args.len());
+                    for (a, _) in args {
+                        vals.push(self.value(*a)?);
+                    }
+                    return Ok(Some(self.net_call(target, &vals)?));
+                }
+                if target.starts_with("nursery.") {
+                    // Driver-owned nursery primitives (D-104 phase 3):
+                    // the call-plan cursor still advances exactly once.
+                    self.cursor += 1;
+                    let mut vals = Vec::with_capacity(args.len());
+                    for (a, _) in args {
+                        vals.push(self.value(*a)?);
+                    }
+                    return Ok(Some(self.nursery_call(target, &vals)?));
                 }
                 // The classification was made when the machine was built; a
                 // target it could not classify is classified here, once, and
@@ -2282,7 +4700,7 @@ impl<'p> Machine<'p> {
                     }
                     CallPlan::User(index) => {
                         // A function with a compiled body runs in machine code, in a
-                        // frame of its own (`docs/JIT.md` §6, J5). A refusal — an
+                        // frame of its own (`docs/perf/JIT.md` §6, J5). A refusal — an
                         // aggregate parameter, a second result, a region the planner
                         // declined — is not an error: the interpreter runs it, which
                         // is what it did before this existed.
@@ -2336,6 +4754,54 @@ impl<'p> Machine<'p> {
                     _ => return Err(Trap::NoSuchFunction(target.clone())),
                 }
             }
+            // A callable value is one word: the callee's index in this
+            // machine's function table (D-93 option (b)). The language never
+            // reads the word, so its contents are the executor's business — what
+            // both sides agree on is that a `FnPtr` is one machine word and that
+            // `call_value` is the only thing that turns it into a call.
+            LirInstr::FnAddr { symbol, .. } => {
+                let Some(index) = self.by_name.get(symbol.as_str()) else {
+                    return Err(Trap::NoSuchFunction(symbol.clone()));
+                };
+                Some(Value::Int(*index as i128))
+            }
+            LirInstr::CallValue { callee, args, rets } => {
+                let Value::Int(word) = self.value(*callee)? else {
+                    return Err(Trap::Runtime(
+                        "call through a value: the callee is not a code word".into(),
+                    ));
+                };
+                let index = usize::try_from(word)
+                    .ok()
+                    .filter(|i| *i < self.exec.len())
+                    .ok_or_else(|| {
+                        Trap::Runtime(format!("call through a value: no function #{word}"))
+                    })?;
+                let mut vals = Vec::with_capacity(args.len());
+                for (a, _) in args {
+                    vals.push(self.value(*a)?);
+                }
+                // `call` is where the arity check lives: a `FnPtr` type carries
+                // its result type and nothing about its parameters, so the
+                // argument count is the one thing that cannot be checked before
+                // the word is known. A mismatch is a trap here, never a wrong
+                // frame — which is the whole reason the native backend refuses
+                // this instruction instead of emitting a call it cannot check.
+                let out = self.call(index, &vals)?;
+                for (arg_index, value) in &out.updates {
+                    if let Some((operand, _)) = args.get(*arg_index) {
+                        self.set_slot(*operand, value.clone());
+                    }
+                }
+                // The declared arity is the instruction's; the callee returns the
+                // same number, so a single declared return is a scalar and
+                // anything wider keeps the aggregate the direct path builds.
+                Some(match rets.len() {
+                    1 if out.rets.len() == 1 => out.rets.into_iter().next().unwrap_or(Value::Unit),
+                    0 => Value::Unit,
+                    _ => Value::Agg(out.rets),
+                })
+            }
             LirInstr::Zeroize(v) => {
                 let p = self.value(*v)?;
                 if let Value::Ptr(p) = p {
@@ -2355,12 +4821,55 @@ impl<'p> Machine<'p> {
                 }
                 Some(reduce_op(op, ty, &vals, *order)?)
             }
+            LirInstr::FfiCall {
+                symbol,
+                lib,
+                cap,
+                replayable,
+                args,
+                params,
+                modes,
+                rets,
+                outs,
+                passes,
+            } => {
+                // Certified bind dispatch (§7.2, D-105): marshalling in
+                // `ffi_call`, the foreign call in `lattice-runtime`.
+                Some(self.ffi_call(
+                    symbol,
+                    lib,
+                    cap,
+                    *replayable,
+                    args,
+                    params,
+                    modes,
+                    rets,
+                    outs,
+                    passes,
+                )?)
+            }
             LirInstr::Runtime { primitive, args } => {
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
                     vals.push(self.value(*a)?);
                 }
-                Some(self.runtime.call(primitive, &vals)?)
+                if primitive == "task.sleep" {
+                    // Driver-owned primitive (D-104 phase 2): register the
+                    // duration; the poll loop advances the virtual clock by
+                    // it when the following cut returns Pending.
+                    if let Some(Value::Int(ns)) = vals.first() {
+                        self.pending_sleep_ns = Some((*ns).max(0) as u64);
+                    }
+                    Some(Value::Unit)
+                } else if primitive.starts_with("chan.") {
+                    // Driver-owned channel primitives (D-104 phase 2).
+                    Some(self.chan_call(primitive, &vals)?)
+                } else if primitive.starts_with("nursery.") {
+                    // Driver-owned nursery primitives (D-104 phase 3).
+                    Some(self.nursery_call(primitive, &vals)?)
+                } else {
+                    Some(self.runtime.call(primitive, &vals)?)
+                }
             }
             LirInstr::FoldBegin { decay, state_slots } => {
                 // The decay is a proof obligation discharged at compile time; the
@@ -2678,6 +5187,12 @@ impl<'p> Machine<'p> {
         if self.jit_busy.len() < self.exec.len() {
             self.jit_busy.resize(self.exec.len(), false);
         }
+        if self.jit_fn_work.len() < self.exec.len() {
+            self.jit_fn_work.resize(self.exec.len(), 0);
+        }
+        if self.jit_fn_size.len() < self.exec.len() {
+            self.jit_fn_size.resize(self.exec.len(), 0);
+        }
     }
 
     /// The compiled body of a function: every region of it, entry first.
@@ -2901,6 +5416,35 @@ impl<'p> Machine<'p> {
             };
         }
         self.ensure_frames();
+        // Smart tier-up: bank one static body per interpreted call; compile
+        // only past the breakeven threshold (see `tier_threshold`). The slot
+        // stays `None` (undecided) while deferring - `Some(None)` still means
+        // "refused, do not try again".
+        if self.jit_smart && matches!(self.jit_fn.get(fn_at), Some(None)) {
+            let size = self.jit_fn_instrs(fn_at);
+            let banked = {
+                let work = &mut self.jit_fn_work[fn_at];
+                *work = work.saturating_add(size);
+                *work
+            };
+            // Depth is also evidence, and a bound: interpreted frames are
+            // Rust frames (D-102), so a deep recursion must not spend its
+            // first hundreds of levels on the host stack waiting to tier
+            // up. At depth 32 the function compiles regardless of the bank -
+            // thirty-two nested calls are not a one-shot region by any
+            // measure, and 32 interpreted frames fit any stack this machine
+            // runs on (a debug test thread's 2 Mi included), which is the
+            // property the bound exists to keep.
+            if banked < tier_threshold(size) && self.depth < 32 {
+                if let Some(stats) = &mut self.jit_stats {
+                    stats.tier_deferred += 1;
+                }
+                return Ok(None);
+            }
+            if let Some(stats) = &mut self.jit_stats {
+                stats.tier_compiled += 1;
+            }
+        }
         if matches!(self.jit_fn.get(fn_at), None | Some(None)) {
             let compiled = self.compile_function(fn_at);
             if let Some(slot) = self.jit_fn.get_mut(fn_at) {
@@ -3017,6 +5561,7 @@ impl<'p> Machine<'p> {
                     steps: self.steps,
                     zeroized: 0,
                     pending: None,
+                    yielded: Vec::new(),
                 }))
             }
             other => Err(self.trap_of_exit(other, Some(idx))),
@@ -3109,6 +5654,47 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// Bank interpreted steps toward a region chain's tier-up threshold.
+    fn add_region_work(&mut self, index: usize, region_id: u32, steps: u64) {
+        if steps == 0 {
+            return;
+        }
+        if let Some(row) = self.jit_region_work.get_mut(index) {
+            if let Some(work) = row.get_mut(region_id as usize) {
+                *work = work.saturating_add(steps);
+            }
+        }
+    }
+
+    /// Banked interpreted steps for a region chain (smart tier-up).
+    fn region_work(&self, index: usize, region_id: u32) -> u64 {
+        self.jit_region_work
+            .get(index)
+            .and_then(|row| row.get(region_id as usize))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Static instruction total of a function - the unit its tier-up work is
+    /// banked in, one banking per interpreted call.
+    fn jit_fn_instrs(&mut self, fn_at: usize) -> u64 {
+        if let Some(&size) = self.jit_fn_size.get(fn_at) {
+            if size != 0 {
+                return size;
+            }
+        }
+        let total: u64 = self
+            .exec
+            .get(fn_at)
+            .map(|f| f.regions.iter().map(|r| r.instrs.len() as u64).sum())
+            .unwrap_or(0)
+            .max(1);
+        if let Some(slot) = self.jit_fn_size.get_mut(fn_at) {
+            *slot = total;
+        }
+        total
+    }
+
     fn try_jit(
         &mut self,
         index: usize,
@@ -3123,6 +5709,27 @@ impl<'p> Machine<'p> {
             Some(Some(Some(program))) => program.clone(),
             Some(Some(None)) => return Ok(None),
             _ => {
+                // Smart tier-up (default): interpretation banks steps; only
+                // past `tier_threshold` is this region worth compiling. A
+                // plan with calls never reaches the interpreted chain, so
+                // its entries bank the static estimate instead.
+                if self.jit_smart {
+                    let instrs = plan.ops.len() as u64;
+                    let mut banked = self.region_work(index, region_id);
+                    if !plan.calls.is_empty() {
+                        banked += instrs + 1;
+                        self.add_region_work(index, region_id, instrs + 1);
+                    }
+                    if banked < tier_threshold(instrs) {
+                        if let Some(stats) = &mut self.jit_stats {
+                            stats.tier_deferred += 1;
+                        }
+                        return Ok(None);
+                    }
+                    if let Some(stats) = &mut self.jit_stats {
+                        stats.tier_compiled += 1;
+                    }
+                }
                 // First time through: compile, or remember the refusal.
                 // `compile_cached` remembers the answer (including a refusal)
                 // for this thread, so a program that runs the same region from a
@@ -3364,7 +5971,7 @@ impl<'p> Machine<'p> {
     /// the chain defined is written to its slot before control leaves.
     ///
     /// `LAT_STATS` and `LAT_TRACE_VM` never come here: the instrumented
-    /// interpreter is a different program by design (`docs/BENCH.md` §2.6), and
+    /// interpreter is a different program by design (`docs/perf/BENCH.md` §2.6), and
     /// the trace observes every region entry.
     fn try_fast(&mut self, index: usize, region_id: u32) -> Result<Option<FastExit>, Trap> {
         let Some(entry) = self
@@ -3430,10 +6037,40 @@ impl<'p> Machine<'p> {
                 _ => return Ok(None),
             }
         }
+        // Smart tier-up accounting: while this chain's slot is undecided and
+        // machine code is in smart mode, the interpreted steps below are
+        // banked against the entry region. At a region boundary past
+        // `tier_threshold` the chain hands back through `FastExit::TierUp`
+        // and the next entry compiles instead of interpreting.
+        let account = self.jit_on
+            && self.jit_smart
+            && matches!(
+                self.jit
+                    .get(index)
+                    .and_then(|regions| regions.get(region_id as usize)),
+                Some(None)
+            );
+        let threshold = tier_threshold(entry.ops.len() as u64);
+        let stored = self.region_work(index, region_id);
+        let mut banked: u64 = 0;
         let mut current = entry;
+        let mut current_id = region_id;
         loop {
+            if account && stored + banked >= threshold {
+                self.add_region_work(index, region_id, banked);
+                while dirty != 0 {
+                    let id = dirty.trailing_zeros();
+                    dirty &= dirty - 1;
+                    let value = Self::lane(&current, id, locals[id as usize]);
+                    self.set_slot(id, value);
+                }
+                return Ok(Some(FastExit::TierUp(current_id)));
+            }
             for op in &current.ops {
                 self.steps += 1;
+                if account {
+                    banked += 1;
+                }
                 if self.steps > self.budget {
                     return Err(Trap::Budget);
                 }
@@ -3533,7 +6170,7 @@ impl<'p> Machine<'p> {
                     // place the chain and machine code disagreed on a value's kind:
                     // `pub fn main(n: u64) -> bool` with a loop in it printed `0`
                     // under `LAT_JIT=0` and `false` under `LAT_JIT=1` (found by
-                    // `tests/op_semantics.rs`, `docs/JIT.md` §7.3).
+                    // `tests/op_semantics.rs`, `docs/perf/JIT.md` §7.3).
                     let mut values = Vec::with_capacity(rets.len());
                     for v in rets {
                         values.push(Self::lane(&current, *v, locals[*v as usize]));
@@ -3541,6 +6178,9 @@ impl<'p> Machine<'p> {
                     let mut updates = Vec::with_capacity(writebacks.len());
                     for (i, v) in writebacks {
                         updates.push((*i as usize, Self::lane(&current, *v, locals[*v as usize])));
+                    }
+                    if account {
+                        self.add_region_work(index, region_id, banked);
                     }
                     return Ok(Some(FastExit::Return(values, updates)));
                 }
@@ -3594,6 +6234,7 @@ impl<'p> Machine<'p> {
                         locals[*param as usize] = value;
                         dirty |= 1u128 << param;
                     }
+                    current_id = target;
                     current = plan;
                 }
                 Some(_) | None => {
@@ -3607,6 +6248,9 @@ impl<'p> Machine<'p> {
                         dirty &= dirty - 1;
                         let value = Self::lane(&current, id, locals[id as usize]);
                         self.set_slot(id, value);
+                    }
+                    if account {
+                        self.add_region_work(index, region_id, banked);
                     }
                     self.bind_region_from(next.region, args, moves)?;
                     return Ok(Some(FastExit::Next(target)));
@@ -3646,7 +6290,7 @@ fn bits_of(ty: &LirTy) -> Option<(u8, bool)> {
 
 /// Whether an integer `add`/`sub`/`mul` computes the machine result without
 /// asking about overflow: `*Wrap` by definition, `*Nocheck` because a discharged
-/// certificate excluded the case (§3.3, §11.2, P3 of `docs/EXECUTION.md`).
+/// certificate excluded the case (§3.3, §11.2, P3 of `docs/design/EXECUTION.md`).
 ///
 /// The mode is a *suffix*, so it is read with `ends_with` and stays inlined: a
 /// substring search for `Wrap` on every arithmetic instruction, and outlining a
@@ -3708,8 +6352,9 @@ fn fit(i: i128, ty: &LirTy) -> Result<i128, Trap> {
     }
 }
 
-/// Float results are rounded to the operation's width: an `f32` operation
-/// yields the nearest `f32`, not the `f64` intermediate (§11.3, strict mode).
+/// Float results are rounded to the operation's format: an `f32` operation
+/// yields the nearest `f32`, an `f16`/`bf16` operation the nearest binary16 /
+/// bfloat16 value — never the unrounded `f64` intermediate (§11.3, strict).
 /// Public entry points for the conformance matrix (`conformance.rs`).
 pub(crate) fn bin_op(op: &str, ty: &LirTy, a: &Value, b: &Value) -> Result<Value, Trap> {
     bin(op, ty, a, b).map(|v| round_to_width(v, ty))
@@ -3823,8 +6468,10 @@ pub(crate) fn u64_op_supported(op: &str) -> bool {
 }
 
 fn round_to_width(v: Value, ty: &LirTy) -> Value {
-    if let (Value::Float(_), LirTy::Float { bits: 32 }) = (&v, ty) {
-        return Value::float(v.as_float().unwrap_or(0.0) as f32 as f64);
+    if let (Value::Float(_), LirTy::Float { kind }) = (&v, ty) {
+        if *kind != FloatTy::F64 {
+            return Value::float(kind.round(v.as_float().unwrap_or(0.0)));
+        }
     }
     v
 }
@@ -3834,7 +6481,7 @@ fn round_to_width(v: Value, ty: &LirTy) -> Value {
 ///
 /// The general path below answers identically; what this skips is the *decoding*
 /// of the opcode string and the widening to `i128` on an operation whose width
-/// is already the machine's (`docs/SPECIALISATION.md` §3: a `Const` dispatch
+/// is already the machine's (`docs/design/SPECIALISATION.md` §3: a `Const` dispatch
 /// costs ~4 ns, so a `Bin` spending tens of nanoseconds on `strip_prefix` and
 /// `ends_with` before it adds two numbers is where the loop's time went).
 #[inline]
@@ -4207,13 +6854,21 @@ fn tern(op: &str, ty: &LirTy, a: &Value, b: &Value, c: &Value) -> Result<Value, 
         ));
     };
     let value = match ty {
-        LirTy::Float { bits: 32 } => {
+        LirTy::Float { kind: FloatTy::F32 } => {
             // Fuse at the operation's own width. Doing this in f64 and rounding
             // afterwards can double-round the result.
             Value::float((x as f32).mul_add(y as f32, z as f32) as f64)
         }
-        LirTy::Float { bits: 64 } => Value::float(x.mul_add(y, z)),
-        _ => return Err(Trap::Unsupported("ffma expects f32 or f64".into())),
+        LirTy::Float { kind: FloatTy::F64 } => Value::float(x.mul_add(y, z)),
+        // A 16-bit operand widens to `f32` exactly, the fused product rounds
+        // once at 24 bits, and the format rounding lands last. At 24 >=
+        // 2*11 + 2 intermediate bits that double rounding is innocuous for
+        // the basic operations (Roux 2014), so this agrees with a native
+        // `llvm.fma.half`/`bfloat` on every operand pair (D-13).
+        LirTy::Float { kind } => {
+            Value::float(kind.round((x as f32).mul_add(y as f32, z as f32) as f64))
+        }
+        _ => return Err(Trap::Unsupported("ffma expects float operands".into())),
     };
     Ok(round_to_width(value, ty))
 }
@@ -4232,13 +6887,15 @@ fn cast(from: &LirTy, to: &LirTy, v: &Value) -> Result<Value, Trap> {
                 },
             ))
         }
-        (LirTy::Int { .. }, LirTy::Float { bits }) => {
-            // Correctly rounded to the target width (§5: `cast(int→float)`).
+        (LirTy::Int { .. }, LirTy::Float { kind }) => {
+            // Correctly rounded to the target format (§5: `cast(int→float)`).
             let i = v.as_int().unwrap_or(0);
-            let f = if *bits == 32 {
-                (i as f32) as f64
-            } else {
-                i as f64
+            let f = match kind {
+                FloatTy::F32 => (i as f32) as f64,
+                FloatTy::F64 => i as f64,
+                // Once-rounded from the integer itself: an `f64` intermediate
+                // could double-round a wide integer at the 16-bit grid.
+                other => other.from_int(i),
             };
             Ok(Value::float(f))
         }
@@ -4266,9 +6923,9 @@ fn cast(from: &LirTy, to: &LirTy, v: &Value) -> Result<Value, Trap> {
         (LirTy::Float { .. }, LirTy::Float { .. }) => {
             let f = v.as_float().unwrap_or(0.0);
             // Narrowing rounds, and a NaN stays canonical.
-            let narrowed = match to {
-                LirTy::Float { bits: 32 } => (f as f32) as f64,
-                _ => f,
+            let narrowed = match to.float_kind() {
+                Some(kind) => kind.round(f),
+                None => f,
             };
             Ok(Value::float(narrowed))
         }
@@ -4315,6 +6972,88 @@ fn write_scalar_opt(v: &Value, ty: &LirTy) -> Result<Option<Vec<u8>>, Trap> {
     }
 }
 
+/// The C scalar shape of a by-value bind type (§7.2, D-105).
+fn ffi_scal_ty(ty: &LirTy, symbol: &str) -> Result<lattice_runtime::ffi::ScalTy, Trap> {
+    use lattice_runtime::ffi::ScalTy;
+    Ok(match ty {
+        LirTy::Unit => ScalTy::Void,
+        LirTy::Bool => ScalTy::U8,
+        LirTy::Int { bits, signed } => match (*bits, *signed) {
+            (8, true) => ScalTy::I8,
+            (8, false) => ScalTy::U8,
+            (16, true) => ScalTy::I16,
+            (16, false) => ScalTy::U16,
+            (32, true) => ScalTy::I32,
+            (32, false) => ScalTy::U32,
+            (64, true) => ScalTy::I64,
+            (64, false) => ScalTy::U64,
+            _ => {
+                return Err(Trap::Unsupported(format!(
+                    "ffi {symbol}: integer width {bits} has no C shape"
+                )))
+            }
+        },
+        LirTy::Float { kind } => match kind {
+            FloatTy::F32 => ScalTy::F32,
+            FloatTy::F64 => ScalTy::F64,
+            _ => {
+                return Err(Trap::Unsupported(format!(
+                    "ffi {symbol}: half-precision floats are not dispatched"
+                )))
+            }
+        },
+        LirTy::Ptr { .. } => ScalTy::Ptr,
+        _ => {
+            return Err(Trap::Unsupported(format!(
+                "ffi {symbol}: type {ty:?} cannot cross by value"
+            )))
+        }
+    })
+}
+
+/// The marshalled bits of one by-value bind argument.
+fn ffi_arg_val(v: &Value, ty: &LirTy, symbol: &str) -> Result<lattice_runtime::ffi::ArgVal, Trap> {
+    use lattice_runtime::ffi::ArgVal;
+    let bad = || {
+        Trap::Unsupported(format!(
+            "ffi {symbol}: argument {v:?} does not match {ty:?}"
+        ))
+    };
+    Ok(match ty {
+        LirTy::Float { kind } => match (kind, v) {
+            (FloatTy::F32, Value::Float(b)) => ArgVal::Float(f32::from_bits(*b as u32) as f64),
+            (FloatTy::F64, Value::Float(b)) => ArgVal::Float(f64::from_bits(*b)),
+            _ => return Err(bad()),
+        },
+        LirTy::Bool => ArgVal::Int(match v {
+            Value::Bool(b) => *b as u64,
+            Value::Int(n) => (*n != 0) as u64,
+            _ => return Err(bad()),
+        }),
+        LirTy::Int { bits, .. } => {
+            let raw = match v {
+                Value::Int(n) => *n as u64,
+                Value::Bool(b) => *b as u64,
+                _ => return Err(bad()),
+            };
+            ArgVal::Int(if *bits >= 64 {
+                raw
+            } else {
+                raw & ((1u64 << bits) - 1)
+            })
+        }
+        _ => return Err(bad()),
+    })
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
 fn read_scalar(bytes: &[u8], ty: &LirTy) -> Result<Value, Trap> {
     match ty {
         LirTy::Bool => {
@@ -4323,16 +7062,22 @@ fn read_scalar(bytes: &[u8], ty: &LirTy) -> Result<Value, Trap> {
                 .ok_or_else(|| Trap::Unsupported("empty boolean memory read".into()))?;
             Ok(Value::Bool(byte != 0))
         }
-        LirTy::Float { bits: 64 } => {
+        LirTy::Float { kind: FloatTy::F64 } => {
             let b = scalar_array::<8>(bytes, ty)?;
             Ok(Value::Float(canonicalize_nan(u64::from_le_bytes(b))))
         }
-        LirTy::Float { bits: 32 } => {
+        LirTy::Float { kind: FloatTy::F32 } => {
             let b = scalar_array::<4>(bytes, ty)?;
             // Value::Float stores an f64 bit pattern. Convert through the
             // actual f32 value rather than returning a zero integer or
             // mistaking the four f32 bytes for an f64 value.
             Ok(Value::float(f32::from_le_bytes(b) as f64))
+        }
+        LirTy::Float { kind } => {
+            // A 16-bit field is two bytes in memory (D-13): decode through
+            // its own format, never through the `f64` carrier's bytes.
+            let b = scalar_array::<2>(bytes, ty)?;
+            Ok(Value::float(kind.from_bits(u16::from_le_bytes(b) as u64)))
         }
         LirTy::Int { bits, signed } => {
             let n = (*bits as usize / 8).min(16);
@@ -4374,7 +7119,7 @@ fn write_scalar(v: &Value, ty: &LirTy, size: usize) -> Result<Vec<u8>, Trap> {
             }
             out[0] = value as u8;
         }
-        LirTy::Float { bits: 32 } => {
+        LirTy::Float { kind: FloatTy::F32 } => {
             if size < 4 {
                 return Err(Trap::Unsupported("short f32 memory store".into()));
             }
@@ -4386,7 +7131,7 @@ fn write_scalar(v: &Value, ty: &LirTy, size: usize) -> Result<Vec<u8>, Trap> {
             // representation held by Value::Float.
             out[..4].copy_from_slice(&f.to_bits().to_le_bytes());
         }
-        LirTy::Float { bits: 64 } => {
+        LirTy::Float { kind: FloatTy::F64 } => {
             if size < 8 {
                 return Err(Trap::Unsupported("short f64 memory store".into()));
             }
@@ -4395,7 +7140,21 @@ fn write_scalar(v: &Value, ty: &LirTy, size: usize) -> Result<Vec<u8>, Trap> {
                 .ok_or_else(|| Trap::Unsupported("f64 store requires a float".into()))?;
             out[..8].copy_from_slice(&f.to_bits().to_le_bytes());
         }
-        LirTy::Float { .. } => return Err(Trap::Unsupported(format!("memory store of {ty:?}"))),
+        LirTy::Float { kind } => {
+            // The remaining formats are the two 16-bit ones (D-13): store
+            // the format's own two bytes, not the carrier's.
+            if size < 2 {
+                return Err(Trap::Unsupported(format!(
+                    "short {} memory store",
+                    kind.name()
+                )));
+            }
+            let f = v
+                .as_float()
+                .ok_or_else(|| Trap::Unsupported("16-bit float store requires a float".into()))?;
+            let bits = kind.to_bits(f) as u16;
+            out[..2].copy_from_slice(&bits.to_le_bytes());
+        }
         LirTy::Int { bits, .. } => {
             let i = v
                 .as_int()
@@ -4574,6 +7333,7 @@ mod tests {
                 index: 0,
                 ty: ty(),
                 offset: 0,
+                address: false,
             }],
             LirTerm::Ret(vec![12], Vec::new()),
         );
@@ -4795,7 +7555,7 @@ mod tests {
     #[test]
     fn structured_reduction_preserves_seq_and_tree_order() {
         for (order, expected) in [(ReduceOrder::Seq, 4.0), (ReduceOrder::Tree, 6.0)] {
-            let float = LirTy::Float { bits: 64 };
+            let float = LirTy::float(FloatTy::F64);
             let program = LirProgram {
                 functions: vec![LirFn {
                     name: "main".into(),
@@ -5068,7 +7828,7 @@ mod tests {
     #[test]
     fn f32_results_are_rounded_to_single_precision() {
         // 1/3 in f32 is 0.3333333432674408 (the nearest f32), not the f64 quotient.
-        let t = LirTy::Float { bits: 32 };
+        let t = LirTy::float(FloatTy::F32);
         let r = bin("fDiv", &t, &Value::float(1.0), &Value::float(3.0)).expect("divides");
         assert_eq!(r.as_float(), Some((1.0f32 / 3.0f32) as f64));
         let s = round_to_width(un("fsqrt", &t, &Value::float(2.0)).expect("roots"), &t);
@@ -5077,7 +7837,7 @@ mod tests {
 
     #[test]
     fn fmin_fmax_propagate_nan_and_order_signed_zeros() {
-        let t = LirTy::Float { bits: 64 };
+        let t = LirTy::float(FloatTy::F64);
         let nan = bin("fmin", &t, &Value::float(f64::NAN), &Value::float(1.0)).unwrap();
         assert!(nan.as_float().unwrap().is_nan());
         let nan = bin("fmax", &t, &Value::float(2.0), &Value::float(f64::NAN)).unwrap();
@@ -5231,13 +7991,13 @@ mod tests {
     fn floats_canonicalise_nan_and_keep_signed_zero() {
         let prog = fn_with(
             vec![
-                LirInstr::Const(LitVal::Float(0.0), LirTy::Float { bits: 64 }),
-                LirInstr::Const(LitVal::Float(-0.0), LirTy::Float { bits: 64 }),
+                LirInstr::Const(LitVal::Float(0.0), LirTy::float(FloatTy::F64)),
+                LirInstr::Const(LitVal::Float(-0.0), LirTy::float(FloatTy::F64)),
                 LirInstr::Bin {
                     op: "fDiv".into(),
                     lhs: 1,
                     rhs: 1,
-                    ty: LirTy::Float { bits: 64 },
+                    ty: LirTy::float(FloatTy::F64),
                 },
             ],
             vec![Some(1), Some(2), Some(3)],
@@ -5257,7 +8017,7 @@ mod tests {
         let mut m = Machine::new(&prog);
         // `exec` reads the frame `call` pushed; this test drives one instruction
         // directly, so it pushes a frame the same way.
-        // The frame is a range of the machine's slots (`docs/BENCH.md` §2.9), so
+        // The frame is a range of the machine's slots (`docs/perf/BENCH.md` §2.9), so
         // the slots are pushed the same way `call` pushes them.
         m.slots = vec![Some(Value::Int(100)), Some(Value::Int(100))];
         m.frames.push(Frame { base: 0, width: 2 });
@@ -5299,7 +8059,7 @@ mod tests {
 
     #[test]
     fn f32_memory_uses_f32_bytes_and_reads_f32_values() {
-        let f32ty = LirTy::Float { bits: 32 };
+        let f32ty = LirTy::float(FloatTy::F32);
         let i32ty = LirTy::int(32, false);
         let mut prog = fn_with(Vec::new(), Vec::new(), LirTerm::Ret(Vec::new(), Vec::new()));
         {

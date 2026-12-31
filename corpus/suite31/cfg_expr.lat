@@ -1,28 +1,14 @@
 // §3.2: precedence `!` > `&&` > `||`, parentheses, left associativity, and the
 // comma sugar of the general attribute form.
 #[cfg(!(os = "windows") && (arch = "x86_64" || arch = "aarch64"))]
-pub fn platform_ok() -> u64
-  requires true
-  ensures true
-  eff() cost(time <= 4, work <= 4, mem = 0)
-{
-  1
+pub fn platform_ok() -> u64 eff() cost(time <= 4, work <= 4, mem = 0) {
+    1
 }
-
 #[cfg(!test, !freestanding)]
-pub fn still_ok() -> u64
-  requires true
-  ensures true
-  eff() cost(time <= 4, work <= 4, mem = 0)
-{
-  2
+pub fn still_ok() -> u64 eff() cost(time <= 4, work <= 4, mem = 0) {
+    2
 }
-
 #[cfg(os = "windows")]
-pub fn not_here() -> u64
-  requires true
-  ensures true
-  eff() cost(time <= 4, work <= 4, mem = 0)
-{
-  3
+pub fn not_here() -> u64 eff() cost(time <= 4, work <= 4, mem = 0) {
+    3
 }
