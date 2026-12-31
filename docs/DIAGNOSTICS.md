@@ -68,7 +68,7 @@ the message for the subcode. The subcodes themselves are enumerated in
 | `E7014` | `TYPE_FORM` | a signature or field type is neither atomic nor an applied `type` name: over `[quality] type_budget` tokens (`/TYPE_BLOAT`), or the same composite type written twice in one module (`/TYPE_REPEAT`; a head applied only to the item's own type parameters is not a repetition) (POLICY, strict). | write the `type` declaration the message proposes and use its name; `lat fmt --types` does that mechanically where the name needs no parameters. |
 | `E8001` | `BUNDLE` | a `.latb` bundle fails its signature, version or PCC check. | rebuild the bundle from the source, and verify with the key it was signed with. |
 | `E8002` | `RUNTIME_CAP` | `--caps` does not cover the effects the program declares. | pass the missing capability, or remove the effect from the program. |
-| `E8003` | `LATR_TOO_OLD` | a `.latr` trace predates v3, so replay cannot claim determinism. | re-record the trace with this build. |
+| `E8003` | `LATR_TOO_OLD` | a `.latr` trace predates v4, so replay cannot claim determinism. | re-record the trace with this build. |
 | `E8004` | `LOCK` | the lockfile is stale, does not match the tree, or names a missing source. | `lat mod tidy` to regenerate it, then commit the lockfile with the change. |
 | `E8005` | `VENDOR` | the vendor tree is missing or disagrees with the lockfile. | `lat mod vendor` to re-materialise it from the lock. |
 | `E8006` | `FETCH` | a fetch failed: no git, no network, an unresolved ref, or an offline miss. | run online once to fill the cache, or point `LAT_SCRATCH`/the cache at a populated directory. |

@@ -2811,6 +2811,7 @@ pub fn erase_program(prog: &CoreProgram, opts: &EraseOptions) -> (LirProgram, Er
     functions.extend(trampolines);
     let exports = crate::exports::ExportTable::build(&functions, opts);
     let mut program = LirProgram {
+        binds: Default::default(),
         functions,
         exports,
         // The layout the erasure already computed for every aggregate, kept
@@ -3481,6 +3482,7 @@ mod tests {
             }
         }
         validate_program(&LirProgram {
+            binds: Default::default(),
             functions: vec![lir.clone()],
             exports: Default::default(),
             layouts: Default::default(),
@@ -3497,6 +3499,7 @@ mod tests {
             ty: LirTy::Float { bits: 64 },
         };
         let error = validate_program(&LirProgram {
+            binds: Default::default(),
             functions: vec![invalid],
             exports: Default::default(),
             layouts: Default::default(),
@@ -3514,6 +3517,7 @@ mod tests {
         let mut report = EraseReport::default();
         let valid = erase_fn(&add_fn(), &EraseOptions::default(), &mut report);
         validate_program(&LirProgram {
+            binds: Default::default(),
             functions: vec![valid.clone()],
             exports: Default::default(),
             layouts: Default::default(),
@@ -3524,6 +3528,7 @@ mod tests {
         let mut invalid = valid;
         invalid.regions[0].term = LirTerm::Ret(Vec::new(), Vec::new());
         let error = validate_program(&LirProgram {
+            binds: Default::default(),
             functions: vec![invalid],
             exports: Default::default(),
             layouts: Default::default(),
@@ -3550,6 +3555,7 @@ mod tests {
         };
         *lhs = 999;
         let error = validate_program(&LirProgram {
+            binds: Default::default(),
             functions: vec![valid.clone()],
             exports: Default::default(),
             layouts: Default::default(),
@@ -3567,6 +3573,7 @@ mod tests {
             args: Vec::new(),
         };
         let error = validate_program(&LirProgram {
+            binds: Default::default(),
             functions: vec![missing_edge],
             exports: Default::default(),
             layouts: Default::default(),

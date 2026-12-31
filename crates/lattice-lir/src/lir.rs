@@ -708,9 +708,33 @@ pub struct Agg {
     pub fields: Vec<(u32, LirTy)>,
 }
 
+/// One `extern "C"` bind function (SPEC §7.2, DEVIATIONS D-105): the metadata
+/// a call site needs to cross the C boundary — the symbol to call, the library
+/// that provides it, and the erased parameter/result types. The table lives on
+/// the program because neither the VM nor the LLVM backend can see the source
+/// `#[bind]` blocks; without it a bind call is an undefined symbol (D-105).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BindFn {
+    /// The Lattice-side name a call site targets.
+    pub name: String,
+    /// The C symbol (`labs`, `read`, …).
+    pub symbol: String,
+    /// The library named by `lib = …` (`"c"` links libc).
+    pub lib: String,
+    /// Erased runtime parameters, in declaration order (`#[bind]`-only
+    /// attribute parameters excluded).
+    pub params: Vec<LirTy>,
+    /// Erased runtime results.
+    pub rets: Vec<LirTy>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LirProgram {
     pub functions: Vec<LirFn>,
+    /// Bind functions keyed by their Lattice-side name. A call whose target is
+    /// a key here crosses the C boundary instead of entering a `functions`
+    /// body; the VM executor and the LLVM backend both read this table.
+    pub binds: std::collections::BTreeMap<String, BindFn>,
     pub exports: crate::exports::ExportTable,
     /// Aggregate layouts, keyed by the name a `LirTy::Struct` carries.
     /// A `LirTy::Struct` names its size and alignment but not its fields, so

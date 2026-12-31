@@ -673,6 +673,21 @@ pub fn encode(program: &LirProgram) -> Result<Vec<u8>, Diagnostic> {
             w.ty(ty)?;
         }
     }
+    // The bind table (D-105), likewise sorted by name.
+    w.u32(program.binds.len() as u32);
+    for bf in program.binds.values() {
+        w.str(&bf.name);
+        w.str(&bf.symbol);
+        w.str(&bf.lib);
+        w.u32(bf.params.len() as u32);
+        for ty in &bf.params {
+            w.ty(ty)?;
+        }
+        w.u32(bf.rets.len() as u32);
+        for ty in &bf.rets {
+            w.ty(ty)?;
+        }
+    }
     // The table first, then the body that refers to it.
     let mut head = W::default();
     head.u32(w.table.len() as u32);
@@ -1288,6 +1303,42 @@ pub fn decode(bytes: &[u8]) -> Result<LirProgram, Diagnostic> {
             return Err(bad("duplicate aggregate in a LIR payload").with_subcode("PAYLOAD_TAG"));
         }
     }
+    let nbinds = r.u32()? as usize;
+    if nbinds > r.b.len() {
+        return Err(truncated());
+    }
+    let mut binds = BTreeMap::new();
+    for _ in 0..nbinds {
+        let name = r.str()?;
+        let symbol = r.str()?;
+        let lib = r.str()?;
+        let mut params = Vec::new();
+        let nparams = r.u32()? as usize;
+        if nparams > r.b.len() {
+            return Err(truncated());
+        }
+        for _ in 0..nparams {
+            params.push(r.ty()?);
+        }
+        let mut rets = Vec::new();
+        let nrets = r.u32()? as usize;
+        if nrets > r.b.len() {
+            return Err(truncated());
+        }
+        for _ in 0..nrets {
+            rets.push(r.ty()?);
+        }
+        let bf = crate::lir::BindFn {
+            name: name.clone(),
+            symbol,
+            lib,
+            params,
+            rets,
+        };
+        if binds.insert(name, bf).is_some() {
+            return Err(bad("duplicate bind in a LIR payload").with_subcode("PAYLOAD_TAG"));
+        }
+    }
     if !r.done() {
         return Err(bad(format!(
             "LIR payload has {} trailing byte(s)",
@@ -1297,6 +1348,7 @@ pub fn decode(bytes: &[u8]) -> Result<LirProgram, Diagnostic> {
     }
     Ok(LirProgram {
         functions,
+        binds,
         exports: Default::default(),
         layouts: Default::default(),
         aggregates,

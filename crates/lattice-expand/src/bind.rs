@@ -610,9 +610,52 @@ fn generate_unit(block: &BindBlock, table: &TypeTable) -> String {
             s.push_str(&format!("#include \"{h}\"\n"));
         }
     }
+    // The fixed-width spellings `c_type_of` emits must exist even when the
+    // declared header does not pull them in itself (D-105: `unistd.h` alone
+    // does not guarantee `uint64_t`).
+    s.push_str("#include <stdint.h>\n#include <stdbool.h>\n");
     for (name, info) in &table.foreign {
         if info.c_type != "void*" {
             s.push_str(&format!("typedef void* {name}_lat_handle;\n"));
+        }
+    }
+    // A `#[repr("C")]` struct the program binds through (an out-parameter
+    // struct like `timespec`) has no C spelling until the unit defines one:
+    // forward declarations first (so fields may name sibling structs), then
+    // the definitions with the declared fields in declaration order.
+    {
+        let mut defined: BTreeSet<String> = BTreeSet::new();
+        let mut repr_c: Vec<(&String, &crate::types::StructInfo)> = Vec::new();
+        for (name, st) in &table.structs {
+            if st.repr_c {
+                repr_c.push((name, st));
+            }
+        }
+        for (name, st) in &table.qualified_structs {
+            if st.repr_c {
+                repr_c.push((name, st));
+            }
+        }
+        for (name, _) in &repr_c {
+            let bare = name.rsplit("::").next().unwrap_or(name);
+            if defined.insert(bare.to_string()) {
+                s.push_str(&format!("struct {bare};\n"));
+            }
+        }
+        let mut done: BTreeSet<String> = BTreeSet::new();
+        for (name, st) in &repr_c {
+            let bare = name.rsplit("::").next().unwrap_or(name);
+            if !done.insert(bare.to_string()) {
+                continue;
+            }
+            s.push_str(&format!("struct {bare} {{\n"));
+            for (fname, fty) in &st.fields {
+                s.push_str(&format!("    {} {};\n", c_type_of(fty, table), fname));
+            }
+            // The bare spelling `Timespec` is what `c_type_of` emits, so the
+            // unit typedefs it once (a header's own `timespec` differs in
+            // case and cannot collide).
+            s.push_str(&format!("}};\ntypedef struct {bare} {bare};\n"));
         }
     }
     for f in &block.funs {
@@ -657,6 +700,24 @@ fn generate_unit(block: &BindBlock, table: &TypeTable) -> String {
 
 /// Map a LATTICE type to the C spelling used in the generated unit.
 fn c_type_of(ty: &Type, table: &TypeTable) -> String {
+    // A borrow crosses as a pointer (D-105): `&mut Timespec` is a
+    // `Timespec*` out-parameter, `&i32` a `const int*`. `CStr` is already a
+    // pointer spelling, and an inner spelling that ends in `*` (an `Arr`
+    // degrading to `void*`) stays as it is.
+    if let TypeKind::Borrow { mutable, inner, .. } = &ty.kind {
+        if head_name(inner) == "CStr" {
+            return "const char*".into();
+        }
+        let base = c_type_of(inner, table);
+        if base.ends_with('*') {
+            return base;
+        }
+        return if *mutable {
+            format!("{base}*")
+        } else {
+            format!("const {base}*")
+        };
+    }
     let head = head_name(ty);
     if let Some(w) = c_alias_width(&head) {
         return match (head.as_str(), w) {

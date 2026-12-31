@@ -195,6 +195,7 @@ fn the_vm_refuses_a_capability_call_it_was_not_granted() {
         calls: vec!["sql".into()],
     };
     let program = LirProgram {
+        binds: Default::default(),
         functions: vec![f],
         exports: Default::default(),
         layouts: Default::default(),
@@ -240,6 +241,7 @@ fn primitives_go_through_the_runtime() {
         calls: Vec::new(),
     };
     let program = LirProgram {
+        binds: Default::default(),
         functions: vec![f],
         exports: Default::default(),
         layouts: Default::default(),

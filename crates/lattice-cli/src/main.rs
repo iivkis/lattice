@@ -316,7 +316,10 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, CliError> {
     // `view`/`doc`/`format`/`stats` print what is written and make no claim
     // about C compatibility, so they neither shell out to clang nor fail on its
     // absence (D-08).
-    opts.preflight = matches!(args.command.as_str(), "check" | "build" | "run" | "test");
+    opts.preflight = matches!(
+        args.command.as_str(),
+        "check" | "build" | "run" | "test" | "replay"
+    );
     // §11.4/§15.2: a `.latb` argument is a container, and `run` accepts one. Its
     // payload is the checked source, so the analysis runs on the payload rather
     // than on the envelope; the trust step then needs a manifest and the analysed
@@ -803,6 +806,11 @@ fn build_with(
         Ok(value) => value,
         Err(d) => return Ok(report_one(&a.path, &a.src, &d, false)),
     };
+    // The libraries the bind table names (§7.2, D-105), de-duplicated in
+    // name order: the driver links them for executable/shared targets.
+    let mut bind_libs: Vec<String> = lir.binds.values().map(|b| b.lib.clone()).collect();
+    bind_libs.sort();
+    bind_libs.dedup();
     let emit = EmitOptions {
         triple: args.value("triple").map(|t| t.to_string()),
         // §11.3: the FP contract is a property of the package (D-84), so the
@@ -810,6 +818,7 @@ fn build_with(
         strict_fp: fp == FpContract::Strict,
         emit_main: target == BuildTarget::Exe,
         native_results: native_result_metadata(a),
+        bind_libs,
     };
     let toolchain = Toolchain::detect();
     match build(&lir, &emit, target, &toolchain, out) {
@@ -1068,6 +1077,18 @@ fn cmd_run(args: &Args) -> Result<i32, CliError> {
     let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(caps);
     if let Some(recorder) = &trace {
         machine = machine.with_trace(recorder.clone());
+    }
+    // A program with binds runs against the host process's libraries (D-105):
+    // open them up front, so a missing library is a refusal, not a mid-run trap.
+    if !lir.binds.is_empty() {
+        match lattice_bindhost::DlopenBindHost::open(&lir.binds) {
+            Ok(host) => machine = machine.with_bind_host(Box::new(host)),
+            Err(e) => {
+                let d = Diagnostic::new(ErrorCode::Backend, lattice_ast::Span::dummy(), e)
+                    .with_subcode("BIND");
+                return Ok(report_one(&a.path, &a.src, &d, args.flag("json")));
+            }
+        }
     }
     // `LAT_STATS` is an implementation-local measurement switch, so it cannot
     // add a `run` flag (a flag a command does not read would be a usage error);
@@ -1336,7 +1357,13 @@ fn erase_checked_for_execution(
     if let Some(error) = report.layout_errors.first() {
         return Err(erasure_layout_error(error));
     }
-    erase_checked_with_core(a, &core)
+    let (mut lir, report) = erase_checked_with_core(a, &core)?;
+    // The bind table travels with the program (D-105): neither executor nor
+    // backend can see the source `#[bind]` blocks.
+    a.attach_binds(&mut lir).map_err(|e| {
+        Diagnostic::new(ErrorCode::Backend, lattice_ast::Span::dummy(), e).with_subcode("BIND")
+    })?;
+    Ok((lir, report))
 }
 
 fn value_text(v: &lattice_vm::value::Value) -> String {
@@ -2072,6 +2099,9 @@ impl NativeSide {
             strict_fp: true,
             emit_main: false,
             native_results: native_result_metadata(a),
+            // A static archive links nothing; its binds resolve in the
+            // consumer's link, which names the libraries itself.
+            bind_libs: Vec::new(),
         };
         let ir = match lattice_llvm::emit_module(lir, &emit) {
             Ok(ir) => ir,
@@ -3223,9 +3253,19 @@ fn cmd_replay(args: &Args) -> Result<i32, CliError> {
     let function = entry_function(&lir, &entry)?;
     let vals = entry_arguments(function, &entry, &args.values("arg"))?;
     let trace = std::sync::Arc::new(lattice_runtime::recorder::Recorder::new(recorded.seed));
+    // Bind crossings replay from their recorded payloads, never from the
+    // host (D-105): the player answers in recorded order and traps on any
+    // divergence, so a replayed run needs no C library at all.
+    let bind_payloads: Vec<String> = recorded
+        .records
+        .iter()
+        .filter(|r| r.kind == lattice_runtime::RecordKind::Bind)
+        .filter_map(|r| r.payload.clone())
+        .collect();
     let mut machine = lattice_vm::machine::Machine::new(&lir)
         .with_caps(rs.caps.clone())
-        .with_trace(trace.clone());
+        .with_trace(trace.clone())
+        .with_bind_player(bind_payloads);
     if let Err(d) = machine.run(&entry, vals) {
         return Ok(report_one(&a.path, &a.src, &d, false));
     }

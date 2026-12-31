@@ -124,6 +124,7 @@ fn program(op: &str) -> LirProgram {
         calls: Vec::new(),
     };
     LirProgram {
+        binds: Default::default(),
         functions: vec![f],
         ..LirProgram::default()
     }
@@ -343,6 +344,7 @@ fn program_cmp(pred: &str) -> LirProgram {
         calls: Vec::new(),
     };
     LirProgram {
+        binds: Default::default(),
         functions: vec![f],
         ..LirProgram::default()
     }

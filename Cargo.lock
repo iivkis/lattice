@@ -7,6 +7,14 @@ name = "lattice-ast"
 version = "3.0.6"
 
 [[package]]
+name = "lattice-bindhost"
+version = "3.0.6"
+dependencies = [
+ "lattice-lir",
+ "lattice-vm",
+]
+
+[[package]]
 name = "lattice-chor"
 version = "3.0.6"
 dependencies = [
@@ -18,6 +26,7 @@ name = "lattice-cli"
 version = "3.0.6"
 dependencies = [
  "lattice-ast",
+ "lattice-bindhost",
  "lattice-core",
  "lattice-expand",
  "lattice-lir",

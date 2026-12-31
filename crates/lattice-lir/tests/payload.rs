@@ -9,7 +9,7 @@
 use lattice_ast::core::{LitVal, RegionId};
 use lattice_ast::diag::ErrorCode;
 use lattice_ast::Hash;
-use lattice_lir::lir::{LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy};
+use lattice_lir::lir::{BindFn, LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy};
 use lattice_lir::payload;
 
 fn u64_ty() -> LirTy {
@@ -43,6 +43,7 @@ fn program() -> LirProgram {
     };
     function.compute_hash();
     LirProgram {
+        binds: Default::default(),
         functions: vec![function],
         exports: Default::default(),
         layouts: Default::default(),
@@ -74,6 +75,35 @@ fn a_program_survives_the_round_trip_byte_for_byte() {
     assert_eq!(before.canonical(), after.canonical(), "the body survives");
     // Provenance is not transported: a bundle's is the container's claim.
     assert_eq!(after.core_hash, lattice_ast::Hash::zero());
+}
+
+#[test]
+fn the_bind_table_survives_the_round_trip() {
+    let mut program = program();
+    program.binds.insert(
+        "labs".into(),
+        BindFn {
+            name: "labs".into(),
+            symbol: "labs".into(),
+            lib: "c".into(),
+            params: vec![LirTy::Int {
+                bits: 64,
+                signed: true,
+            }],
+            rets: vec![LirTy::Int {
+                bits: 64,
+                signed: true,
+            }],
+        },
+    );
+    let bytes = payload::encode(&program).expect("encode");
+    let decoded = payload::decode(&bytes).expect("decode");
+    assert_eq!(decoded.binds, program.binds, "the bind table survives");
+    assert_eq!(
+        payload::encode(&decoded).expect("re-encode"),
+        bytes,
+        "one program, one spelling"
+    );
 }
 
 #[test]

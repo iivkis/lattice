@@ -71,6 +71,53 @@ impl Analyzed {
             },
         )
     }
+
+    /// Attach the program's bind table to an erased program (SPEC §7.2,
+    /// DEVIATIONS D-105): the metadata a bind call needs to cross the C
+    /// boundary — symbol, library, erased signature — which the source
+    /// `#[bind]` blocks carry but erasure never sees. A parameter or result
+    /// with no erased form refuses the attach rather than dropping the bind
+    /// silently (a dropped bind would resurface as an undefined symbol).
+    pub fn attach_binds(&self, program: &mut lattice_lir::lir::LirProgram) -> Result<(), String> {
+        let Some(expansion) = &self.expansion else {
+            return Ok(());
+        };
+        let layout = layout_env(expansion);
+        let mut binds = std::collections::BTreeMap::new();
+        for block in expansion.binds.blocks.values() {
+            for f in &block.funs {
+                let mut params = Vec::new();
+                for p in f.params.iter().filter(|p| !p.attr_only) {
+                    let ty = stored_lir_ty(&p.ty, &layout).ok_or_else(|| {
+                        format!(
+                            "bind `{}` parameter `{}` ({:?}) has no erased form",
+                            f.name, p.name, p.ty
+                        )
+                    })?;
+                    params.push(ty);
+                }
+                let mut rets = Vec::new();
+                for (_, ty) in &f.rets {
+                    let ty = stored_lir_ty(ty, &layout).ok_or_else(|| {
+                        format!("bind `{}` has a result with no erased form", f.name)
+                    })?;
+                    rets.push(ty);
+                }
+                binds.insert(
+                    f.name.clone(),
+                    lattice_lir::lir::BindFn {
+                        name: f.name.clone(),
+                        symbol: f.symbol.clone(),
+                        lib: block.lib.clone(),
+                        params,
+                        rets,
+                    },
+                );
+            }
+        }
+        program.binds = binds;
+        Ok(())
+    }
 }
 
 /// Build the type layout used by both export validation and erasure. Keeping

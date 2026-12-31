@@ -25,7 +25,7 @@ pub use replay::{Replay, TraceError};
 pub use verify::check_replay;
 
 /// The trace format version this build writes.
-pub const LATR_VERSION: u32 = 3;
+pub const LATR_VERSION: u32 = 4;
 
 /// The magic at the head of a `.latr` file.
 pub const LATR_MAGIC: &[u8; 4] = b"LATR";

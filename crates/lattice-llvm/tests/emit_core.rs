@@ -129,6 +129,7 @@ fn unsupported_lir_is_an_error_not_a_fallback() {
     use lattice_lir::lir::{LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy};
 
     let make = |op: &str, ty: LirTy, ret: LirTy| LirProgram {
+        binds: Default::default(),
         functions: vec![LirFn {
             name: "bad".into(),
             core_hash: Hash::zero(),

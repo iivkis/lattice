@@ -336,7 +336,7 @@ fn present_flags_reach_their_command() {
     assert_eq!(core.status.code(), Some(0), "view --core: {core:?}");
     assert!(String::from_utf8_lossy(&core.stdout).contains("fn y0 add"));
 
-    let trace = file("entry.latr", "LATR\t3\t7\t0\n");
+    let trace = file("entry.latr", "LATR\t4\t7\t0\n");
     let replay = lat(&["replay", p, trace.to_str().unwrap(), "--entry", "t_add"]);
     assert_eq!(replay.status.code(), Some(0), "replay --entry: {replay:?}");
 

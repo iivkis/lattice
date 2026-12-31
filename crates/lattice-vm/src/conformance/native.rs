@@ -352,6 +352,7 @@ impl Native {
     ) -> Result<Vec<NativeValue>, String> {
         let clang = toolchain.clang.as_ref().ok_or("no clang on PATH")?;
         let program = LirProgram {
+            binds: Default::default(),
             functions: self
                 .ops
                 .iter()

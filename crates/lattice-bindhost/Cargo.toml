@@ -1,0 +1,15 @@
+[package]
+name = "lattice-bindhost"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+lattice-lir = { workspace = true }
+lattice-vm = { workspace = true }
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true

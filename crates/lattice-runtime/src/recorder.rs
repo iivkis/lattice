@@ -81,7 +81,7 @@ impl Recorder {
         self.state.lock().expect("recorder lock").closed
     }
 
-    /// Encode the whole trace as a `.latr` v3 file.
+    /// Encode the whole trace as a `.latr` v4 file.
     pub fn encode(&self) -> Vec<u8> {
         let st = self.state.lock().expect("recorder lock");
         let mut out = String::with_capacity(64 + st.records.len() * 48);
@@ -153,12 +153,12 @@ mod tests {
     }
 
     #[test]
-    fn encoding_writes_a_v3_header() {
+    fn encoding_writes_a_v4_header() {
         let r = Recorder::new(5);
         r.event(RecordKind::Timer, "aa");
         let bytes = r.encode();
         let text = String::from_utf8(bytes).expect("utf8");
-        assert!(text.starts_with("LATR\t3\t5\t1\n"));
+        assert!(text.starts_with("LATR\t4\t5\t1\n"));
         assert!(text.contains("timer"));
     }
 }

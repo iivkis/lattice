@@ -388,10 +388,16 @@ fn mentions_keyword(code: &str, needle: &str) -> bool {
 /// (`docs/DEVIATIONS.md` D-97). A crate is not trusted because it is listed:
 /// it also has to deny `unsafe_op_in_unsafe_fn`, so every one of its `unsafe`
 /// blocks carries the operation it is allowed to perform unchecked.
-const UNSAFE_BY_DESIGN: [(&str, &str); 1] = [(
-    "lattice-jit",
-    "D-97: it maps and calls generated machine code",
-)];
+const UNSAFE_BY_DESIGN: [(&str, &str); 2] = [
+    (
+        "lattice-jit",
+        "D-97: it maps and calls generated machine code",
+    ),
+    (
+        "lattice-bindhost",
+        "D-105: it dlopens host libraries and calls bind symbols through trampolines",
+    ),
+];
 
 /// Whether `krate` is allowed to contain `unsafe`, and why.
 fn unsafe_by_design(krate: &str) -> Option<&'static str> {

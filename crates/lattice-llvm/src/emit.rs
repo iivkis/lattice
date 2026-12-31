@@ -9,7 +9,7 @@ use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
 use lattice_lir::exports::CStruct;
 use lattice_lir::lir::{
-    closure_env_layout, fn_sig_id, multi_return_layout, reduction_plan, LirFn, LirInstr,
+    closure_env_layout, fn_sig_id, multi_return_layout, reduction_plan, BindFn, LirFn, LirInstr,
     LirProgram, LirTerm, LirTy,
 };
 use std::collections::BTreeMap;
@@ -41,6 +41,11 @@ pub struct EmitOptions {
     /// Library clients that construct LIR directly may leave this empty; the
     /// CLI fills it from Core so the shim does not guess an error payload type.
     pub native_results: BTreeMap<String, NativeResult>,
+    /// Libraries named by the program's bind table (§7.2, D-105), linked with
+    /// `-l<lib>` for executable/shared targets. The CLI fills this from the
+    /// program's binds; a freestanding/static artifact declares the symbols
+    /// but links nothing, leaving the resolution to its consumer.
+    pub bind_libs: Vec<String>,
 }
 
 impl Default for EmitOptions {
@@ -50,6 +55,7 @@ impl Default for EmitOptions {
             strict_fp: true,
             emit_main: false,
             native_results: BTreeMap::new(),
+            bind_libs: Vec::new(),
         }
     }
 }
@@ -98,6 +104,9 @@ struct Emitter {
     next_temp: u32,
     /// Internal LIR name -> external C/LLVM symbol for `#[export]` functions.
     export_symbols: std::collections::BTreeMap<String, String>,
+    /// The program's bind table (§7.2): a call naming a key here crosses to
+    /// the C symbol instead of a LIR function body (D-105).
+    binds: std::collections::BTreeMap<String, BindFn>,
     /// Hash-based Core calls can name an exported function as well.
     export_hashes: std::collections::BTreeMap<String, String>,
     /// C layouts used by exported aggregate parameters and results.
@@ -522,6 +531,7 @@ pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> Result<String, D
             })
             .collect(),
         export_structs: program.exports.structs.clone(),
+        binds: program.binds.clone(),
         symbols: std::collections::BTreeMap::new(),
         internal_returns,
         strings: std::collections::BTreeMap::new(),
@@ -2750,8 +2760,39 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 e.fail_derive(&operation);
                 return;
             }
+            // A bind call crosses to the C symbol (§7.2, D-105): declare it
+            // once from the bind table and call it by its own name, not the
+            // mangled internal one. Slice-shaped arguments and multi-result
+            // binds have no C spelling on this leg yet and are refused here
+            // rather than emitted as a plausible-looking wrong call.
+            let bind = e.binds.get(target).cloned();
+            if let Some(bf) = &bind {
+                let bad_shape = bf.rets.len() > 1
+                    || bf
+                        .params
+                        .iter()
+                        .chain(bf.rets.iter())
+                        .any(|t| matches!(t, LirTy::Slice { .. }));
+                if bad_shape {
+                    e.fail(format!(
+                        "bind `{}` has a slice/multi-result signature the native backend cannot spell yet",
+                        bf.name
+                    ));
+                    return;
+                }
+                let ret = bf
+                    .rets
+                    .first()
+                    .map(ir_ty)
+                    .unwrap_or_else(|| "void".to_string());
+                let params: Vec<String> = bf.params.iter().map(ir_ty).collect();
+                let refs: Vec<&str> = params.iter().map(|s| s.as_str()).collect();
+                e.declare(&bf.symbol, &ret, &refs);
+            }
             let export_name = e.export_call_name(target);
-            let sym = if let Some(name) = &export_name {
+            let sym = if let Some(bf) = &bind {
+                bf.symbol.clone()
+            } else if let Some(name) = &export_name {
                 e.symbol(name)
             } else if let Some(hex) = target.strip_prefix('#') {
                 format!("lat_fn_{}", &hex[..hex.len().min(16)])
@@ -3555,6 +3596,7 @@ mod tests {
 
     fn program(instrs: Vec<LirInstr>, results: Vec<Option<u32>>, term: LirTerm) -> LirProgram {
         LirProgram {
+            binds: Default::default(),
             functions: vec![LirFn {
                 name: "main".into(),
                 core_hash: Hash::zero(),
