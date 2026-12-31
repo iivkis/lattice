@@ -242,3 +242,46 @@ pub mod rand {
         }
     }
 }
+
+/// The system standard streams: descriptors 0/1/2 over the same POSIX
+/// `read`/`write` the `fs` module binds. The bind functions here carry
+/// distinct lattice names (`stdio_read`/`stdio_write`) bound to the C
+/// symbols `read`/`write` by `#[symbol]`: the bind table is keyed by
+/// lattice name, so a second declaration of a bare `read` in a program
+/// that splices both `sys::fs` and this module would collide — the
+/// rename is what lets a program use files and stdio in one crossing
+/// surface. Descriptors are the caller's numbers (the facade's handles
+/// carry 0/1/2); this module owns no lifecycle for them and never
+/// closes them.
+pub mod stdio {
+    #[bind(lib = "c", header = "unistd.h", cap = "stdio")]
+    extern "C" {
+        #[symbol(symbol = "read")]
+        fn stdio_read(fd: i32, buf: &mut [u8], count: u64) -> i64;
+
+        #[symbol(symbol = "write")]
+        fn stdio_write(fd: i32, buf: &[u8], count: u64) -> i64;
+    }
+
+    /// Read up to `buf.len()` bytes from `fd` into `buf`: the byte count
+    /// (`0` at end of file), or `-1` on error.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn read_from(cap: &Cap[stdio], fd: i32, buf: &mut [u8]) -> i64
+        requires true
+        ensures true
+        eff(stdio) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        stdio_read(fd, buf, buf.len())
+    }
+
+    /// Write `buf` to `fd`: the byte count written (possibly short), or
+    /// `-1` on error.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn write_to(cap: &Cap[stdio], fd: i32, buf: &[u8]) -> i64
+        requires true
+        ensures true
+        eff(stdio) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        stdio_write(fd, buf, buf.len())
+    }
+}

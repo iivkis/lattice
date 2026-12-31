@@ -67,6 +67,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("std::time", include_str!("../../../stdlib/std/time.lat")),
     ("std::fs", include_str!("../../../stdlib/std/fs.lat")),
     ("std::rand", include_str!("../../../stdlib/std/rand.lat")),
+    ("std::io", include_str!("../../../stdlib/std/io.lat")),
 ];
 
 fn source(module: &str) -> Option<&'static str> {
@@ -679,7 +680,33 @@ fn splice_pending(
             // The impls belong where the declaration lives, which is the item's
             // own module — not the module the key was spelled from.
             let scope = &segments[..segments.len().saturating_sub(1)];
+            // An impl landed beside its declaration is landed *whole*, exactly
+            // as one landed through `find_impl_method`: its methods' bodies
+            // call siblings and their signatures name the module's aliases, so
+            // both chases apply here too. Without them, a program that reaches
+            // the type through a constructor (`io::stdout()`, naming `Stdout`
+            // only as a return type) got the impl but neither the private
+            // helper its methods call nor the `Result…` aliases its signatures
+            // spell — the signatures then checked against the library table
+            // alone, where the alias never expands, and every match on the
+            // result was a type mismatch against the unexpanded name.
+            let file_scope = at[..at.len().saturating_sub(1)].to_vec();
             for im in impls_for(file, &name) {
+                for callee in called_paths(&im) {
+                    if let Some(found) = find_scoped(file, &file_scope, &callee) {
+                        pending.push(found);
+                    }
+                }
+                for named in named_type_paths(&im) {
+                    if let Some((found, decl)) = find_scoped(file, &file_scope, &named) {
+                        if matches!(
+                            decl.kind,
+                            ItemKind::TypeAlias(_) | ItemKind::Struct(_) | ItemKind::Enum(_)
+                        ) {
+                            pending.push((found, decl));
+                        }
+                    }
+                }
                 land_anonymous(items, scope, im);
             }
             for trait_decl in impl_traits(file, &name) {

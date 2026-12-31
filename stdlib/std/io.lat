@@ -1,0 +1,200 @@
+//! `std::io` — the standard-stream facade (SPEC §12.2 *I/O helpers and
+//! buffering*): the unbuffered handles `Stdin`/`Stdout`/`Stderr` over the
+//! sealed descriptor surface of `std::sys::stdio`.
+//!
+//! The facade split of §12.2: this module declares no bind of its own.
+//! Every byte goes through `std::sys::stdio`, so when the `Cap[k]`
+//! elaboration lands (D-119) the sys side is substituted underneath this
+//! surface and nothing here moves — exactly the seam the traits will
+//! bind.
+//!
+//! Measured deviations from the SPEC text, both forced by what the sys
+//! layer can cross today and both value-preserving:
+//!
+//! * The handles are plain `Copy` values, not `own` tokens — the SPEC
+//!   constructors spell `io::stdin() -> own Stdin`. A standard stream
+//!   cannot be closed (the process owns descriptors 0/1/2 for its whole
+//!   life; `println!` writes to stdout behind a program's back), so an
+//!   `own` token would demand a consumption ritual with no syscall
+//!   behind it — and the derived-`Free` route does not splice from a
+//!   library module (`E1004`, the same wall `std::fs::close` records).
+//!   The capability gate is unaffected: every read and write still
+//!   takes the entry's `&Cap[stdio]` explicitly.
+//! * `Stdin`/`Stdout`/`Stderr` do not yet implement the `Read`/`Write`
+//!   traits. The trait methods take no `&Cap[stdio]` (SPEC §12.2
+//!   spelling), and until the `Cap[k]` elaboration lands (D-119 step 1)
+//!   the cap is threaded explicitly through the inherent methods below —
+//!   the `std::time::Instant::elapsed(&self, cap)` precedent, as in
+//!   `std::fs`. The trait impls, the generic helpers over them
+//!   (`read_to_end`/`write_all`/`copy` as free functions), and
+//!   `BufReader`/`BufWriter` land with that step; the inherent
+//!   `write_all` below is the loop they will share.
+//!
+//! `StdioErr` here is this module's own (mirroring `std::fs::IoErr`'s
+//! shape): `UnexpectedEof` is produced by the exact-read helpers when
+//! they land with the traits, and until then every refusal is `Failed`
+//! — the errno kind is not crossed (see `std::fs`). The name differs
+//! from SPEC's `IoErr` spelling for a measured reason: the standard
+//! type index keys types by bare name, first registration wins, and
+//! `std::fs::IoErr` registered first — a second `IoErr` enum here made
+//! every signature in this module resolve to the fs enum. Unifying the
+//! two into one `IoErr` waits for the index to key by qualified path.
+
+/// Why a stream operation failed.
+pub enum StdioErr {
+    /// The syscall refused (any cause — see the header on errno kinds).
+    Failed,
+    /// The operation needed more bytes than the stream had left. Produced
+    /// by the facade's own counting, never by a syscall.
+    UnexpectedEof,
+}
+
+/// The result of a byte-counting stream operation — spelled once, as
+/// the module's repeated composite type (§12.4 `TYPE_REPEAT`).
+pub type ResultU64StdioErr = Result[u64, StdioErr];
+
+/// The result of a stream operation with nothing to count — spelled
+/// once, as the module's repeated composite type (§12.4 `TYPE_REPEAT`).
+pub type ResultStdioErr = Result[(), StdioErr];
+
+/// The process's standard input (descriptor 0): unbuffered, shared with
+/// whoever else reads the process's stdin. Line buffering is
+/// `BufReader`'s business and lands with the trait step; this handle is
+/// the raw stream underneath it.
+///
+/// No `#[example]` on the type: every way to use a handle splices the
+/// sys bind blocks, and a program that calls one is refused under
+/// default-options analysis (E5003 — see `std::sys`). The executing
+/// form is regression-tested in
+/// `bind_execution::stdio_facade_executes_over_sys`.
+pub struct Stdin { fd: i32 }
+
+/// The process's standard output (descriptor 1): unbuffered. `flush`
+/// on it is a no-op that answers `Ok` — there is no userspace buffer to
+/// drain, and pretending otherwise would be the lie; the buffered
+/// `BufWriter`'s flush is the one that crosses.
+pub struct Stdout { fd: i32 }
+
+/// The process's standard error (descriptor 2): unbuffered, like
+/// `Stdout`.
+pub struct Stderr { fd: i32 }
+
+/// The standard input handle. Pure: constructing it crosses nothing,
+/// and using it is what takes `&Cap[stdio]`.
+pub fn stdin() -> Stdin eff() cost(time <= 4, work <= 4, mem = 0) {
+    Stdin { fd: 0i32 }
+}
+
+/// The standard output handle. See `stdin` on purity.
+pub fn stdout() -> Stdout eff() cost(time <= 4, work <= 4, mem = 0) {
+    Stdout { fd: 1i32 }
+}
+
+/// The standard error handle. See `stdin` on purity.
+pub fn stderr() -> Stderr eff() cost(time <= 4, work <= 4, mem = 0) {
+    Stderr { fd: 2i32 }
+}
+
+
+impl Stdin {
+    /// Read up to `buf.len()` bytes into `buf`: the count read (`0` at
+    /// end of input — an answer, not an error), or why the read failed.
+    fn read(&self, buf: &mut [u8], cap: &Cap[stdio]) -> ResultU64StdioErr
+        eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+    {
+        let n = std::sys::stdio::read_from(cap, self.fd, buf);
+        if n >= 0i64 { Ok(n as u64) } else { Err(StdioErr::Failed) }
+    }
+}
+
+impl Stdout {
+    /// Write `buf`: the count written. A short count is possible — the
+    /// stream is not obliged to take every byte in one call — so a
+    /// caller that must write all of `buf` uses `write_all` below.
+    fn write(&self, buf: &[u8], cap: &Cap[stdio]) -> ResultU64StdioErr
+        eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+    {
+        let n = std::sys::stdio::write_to(cap, self.fd, buf);
+        if n >= 0i64 { Ok(n as u64) } else { Err(StdioErr::Failed) }
+    }
+
+    /// Write all of `buf`, looping over short writes. A zero-progress
+    /// write answers `StdioErr::Failed` rather than spinning (the
+    /// `std::fs::File::write_all` rationale). The loop is spelled in
+    /// each output handle rather than factored into a module helper:
+    /// a private sibling called only from impl bodies is unreachable
+    /// from every policy root when this file is checked on its own
+    /// (E7001), so the spelling is duplicated here and in `Stderr`.
+    fn write_all(&self, buf: &[u8], cap: &Cap[stdio]) -> ResultStdioErr
+        eff(stdio) cost(time <= 128 * (buf.len() + 1), work <= 128 * (buf.len() + 1), mem <= 128 * (buf.len() + 1))
+    {
+        let n: u64 = buf.len();
+        fold (off = 0u64) meas(n - off, LINEAR) inv(off <= n) init by lia {
+            if off < n {
+                let w = std::sys::stdio::write_to(cap, self.fd, &buf[off..]);
+                if w > 0i64 {
+                    let nxt = off + (w as u64);
+                    if nxt > off && nxt <= n {
+                        next off = nxt;
+                    } else {
+                        done Err(StdioErr::Failed);
+                    }
+                } else {
+                    done Err(StdioErr::Failed);
+                }
+            } else {
+                done Ok(());
+            }
+        }
+    }
+
+    /// Flush: a no-op that answers `Ok` — this handle is unbuffered, so
+    /// there is nothing to drain (see the type's doc comment).
+    fn flush(&self, cap: &Cap[stdio]) -> ResultStdioErr
+        eff(stdio) cost(time <= 4, work <= 4, mem = 0)
+    {
+        Ok(())
+    }
+}
+
+impl Stderr {
+    /// Write `buf`: the count written. See `Stdout::write`.
+    fn write(&self, buf: &[u8], cap: &Cap[stdio]) -> ResultU64StdioErr
+        eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+    {
+        let n = std::sys::stdio::write_to(cap, self.fd, buf);
+        if n >= 0i64 { Ok(n as u64) } else { Err(StdioErr::Failed) }
+    }
+
+    /// Write all of `buf`, looping over short writes. See
+    /// `Stdout::write_all` on the spelling.
+    fn write_all(&self, buf: &[u8], cap: &Cap[stdio]) -> ResultStdioErr
+        eff(stdio) cost(time <= 128 * (buf.len() + 1), work <= 128 * (buf.len() + 1), mem <= 128 * (buf.len() + 1))
+    {
+        let n: u64 = buf.len();
+        fold (off = 0u64) meas(n - off, LINEAR) inv(off <= n) init by lia {
+            if off < n {
+                let w = std::sys::stdio::write_to(cap, self.fd, &buf[off..]);
+                if w > 0i64 {
+                    let nxt = off + (w as u64);
+                    if nxt > off && nxt <= n {
+                        next off = nxt;
+                    } else {
+                        done Err(StdioErr::Failed);
+                    }
+                } else {
+                    done Err(StdioErr::Failed);
+                }
+            } else {
+                done Ok(());
+            }
+        }
+    }
+
+    /// Flush: a no-op that answers `Ok` — this handle is unbuffered.
+    fn flush(&self, cap: &Cap[stdio]) -> ResultStdioErr
+        eff(stdio) cost(time <= 4, work <= 4, mem = 0)
+    {
+        Ok(())
+    }
+}

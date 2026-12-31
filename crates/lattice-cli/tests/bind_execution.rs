@@ -8,7 +8,7 @@
 //! `bind_preflight` does.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
@@ -67,6 +67,10 @@ fn lat(_dir: &Path, args: &[&str], clang: &str) -> Out {
         cmd.arg(a);
     }
     cmd.env("LAT_CLANG", clang);
+    // A program under test may read its stdin (`std::io::Stdin`): null it
+    // so the read answers EOF instead of inheriting the test runner's
+    // terminal (or pipe) and blocking.
+    cmd.stdin(Stdio::null());
     let out = cmd.output().expect("run lat");
     Out {
         code: out.status.code().unwrap_or(-1),
@@ -827,5 +831,126 @@ pub fn main(cap: &Cap[rand]) -> i64 eff(rand) cost(time <= 4096, work <= 4096, m
     );
     assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
     let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}
+
+/// The `std::io` facade over the sealed `std::sys::stdio` descriptors
+/// (D-119 step 0): `Stderr::write`/`write_all` cross `write`, both
+/// output handles' `flush` answer `Ok` without crossing, `Stdout::write`
+/// of an empty slice crosses and counts 0, and `Stdin::read` at EOF
+/// counts 0. The VM leg runs with a null stdin, so the read is EOF by
+/// construction; replay must reproduce the counts from the recorded
+/// payloads alone.
+#[test]
+fn stdio_facade_executes_over_sys() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("stdio-facade");
+    package(
+        &dir,
+        r#"use std::io::StdioErr;
+use std::io::stderr;
+use std::io::stdin;
+use std::io::stdout;
+
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 4096, work <= 4096, mem <= 4096) {
+    let mut err = stderr();
+    let mut msg: own ByteBuf[4] = ByteBuf::new();
+    match msg.try_push(111u8) { Ok(_) => {} Err(_) => {} }
+    match msg.try_push(107u8) { Ok(_) => {} Err(_) => {} }
+    match msg.try_push(10u8) { Ok(_) => {} Err(_) => {} }
+    let mv = msg.as_bytes();
+    let mut ok: bool = false;
+    let mut nw: u64 = 0u64;
+    match err.write(mv, cap) {
+        Ok(c) => { nw = c; }
+        Err(StdioErr::Failed) => { nw = 0u64; }
+        Err(StdioErr::UnexpectedEof) => { nw = 0u64; }
+    }
+    match err.write_all(mv, cap) {
+        Ok(_) => { ok = true; }
+        Err(StdioErr::Failed) => { ok = false; }
+        Err(StdioErr::UnexpectedEof) => { ok = false; }
+    }
+    match err.flush(cap) {
+        Ok(_) => {}
+        Err(_) => { ok = false; }
+    }
+    msg.free();
+    let mut out = stdout();
+    let mut empty: own ByteBuf[1] = ByteBuf::new();
+    let ev = empty.as_bytes();
+    let mut ne: u64 = 99u64;
+    match out.write(ev, cap) {
+        Ok(c) => { ne = c; }
+        Err(StdioErr::Failed) => { ne = 98u64; }
+        Err(StdioErr::UnexpectedEof) => { ne = 97u64; }
+    }
+    match out.flush(cap) {
+        Ok(_) => {}
+        Err(_) => { ok = false; }
+    }
+    empty.free();
+    let mut inp = stdin();
+    let mut buf: own ByteBuf[4] = ByteBuf::new();
+    match buf.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+    let bv = buf.as_mut_bytes();
+    let mut n: u64 = 99u64;
+    match inp.read(bv, cap) {
+        Ok(c) => { n = c; }
+        Err(StdioErr::Failed) => { n = 98u64; }
+        Err(StdioErr::UnexpectedEof) => { n = 97u64; }
+    }
+    buf.free();
+    if ok && nw == 3u64 && ne == 0u64 && n == 0u64 { 42i64 } else { -1i64 }
+}
+"#,
+    );
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(trace.matches("b1|").count(), 4, "trace:\n{trace}");
+    assert!(trace.contains("b1|stdio_write|"), "trace:\n{trace}");
+    assert!(trace.contains("b1|stdio_read|"), "trace:\n{trace}");
+
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+
+    let exe = dir.join("stdiofacade_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).stdin(Stdio::null()).output().unwrap();
     assert_eq!(native.status.code(), Some(42), "native exit code");
 }

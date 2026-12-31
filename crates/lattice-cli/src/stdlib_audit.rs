@@ -117,6 +117,14 @@ const EXAMPLE_BLOCKED: &[(&str, &str)] = &[
     ("std::fs::exists", "D-119/D-105"),
     ("std::sys::rand::fill_bytes", "D-119/D-105"),
     ("std::rand::fill", "D-119/D-105"),
+    ("std::sys::stdio::read_from", "D-119/D-105"),
+    ("std::sys::stdio::write_to", "D-119/D-105"),
+    // The io constructors are pure, but any example that *uses* a handle
+    // splices the sys::stdio bind blocks; a construct-only example would
+    // be vacuous. Same exemption shape as the sys surface above.
+    ("std::io::stdin", "D-119/D-105"),
+    ("std::io::stdout", "D-119/D-105"),
+    ("std::io::stderr", "D-119/D-105"),
 ];
 
 /// Every public function has an `#[example]` — the §12.4 half that makes
