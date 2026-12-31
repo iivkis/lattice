@@ -302,20 +302,24 @@ impl W {
     }
     fn instr(&mut self, ins: &LirInstr) -> Result<(), Diagnostic> {
         match ins {
-            // An indirect call carries a value the payload's linear validator
-            // cannot re-check yet: the callee is a word whose meaning is the
-            // *program's* function table, and the payload is checked without the
-            // program's other functions (§11.4). Refusing here keeps `latb`'s
-            // guarantee — every instruction it admits is re-provable — instead of
-            // widening the format with an instruction nothing can re-prove.
-            LirInstr::CallValue { .. } | LirInstr::FnAddr { .. } => {
-                return Err(bad(
-                    "an indirect call (`FnPtr` value called where it arrives) has no payload \
-                     form yet: the payload's linear validator re-proves every instruction from \
-                     the instruction alone, and a callee word needs the program's function \
-                     table (D-93)",
-                )
-                .with_subcode("PAYLOAD_UNPROVABLE"))
+            // Indirect calls (D-93). The callee is a word whose meaning is the
+            // program's function table, so the encoding carries the symbol and
+            // the signature, and `verify` checks the whole-program agreement rule
+            // (`fnptr::check_agreement`) over the decoded program — the payload is
+            // checked as a program, not instruction by instruction.
+            LirInstr::FnAddr { symbol, ty } => {
+                self.u8(30);
+                self.str(symbol);
+                self.ty(ty)?;
+            }
+            LirInstr::CallValue { callee, args, rets } => {
+                self.u8(31);
+                self.u32(*callee);
+                self.slots(args)?;
+                self.u32(rets.len() as u32);
+                for ty in rets {
+                    self.ty(ty)?;
+                }
             }
             LirInstr::Const(lit, ty) => {
                 self.u8(0);
@@ -1107,6 +1111,23 @@ impl<'a> R<'a> {
                     aggregate: self.bool()?,
                 }
             }
+            30 => LirInstr::FnAddr {
+                symbol: self.str()?,
+                ty: self.ty()?,
+            },
+            31 => {
+                let callee = self.u32()?;
+                let args = self.slots()?;
+                let n = self.u32()? as usize;
+                if n > self.b.len() {
+                    return Err(truncated());
+                }
+                let mut rets = Vec::with_capacity(n);
+                for _ in 0..n {
+                    rets.push(self.ty()?);
+                }
+                LirInstr::CallValue { callee, args, rets }
+            }
             29 => LirInstr::CopyArr {
                 src: self.u32()?,
                 ty: self.ty()?,
@@ -1821,6 +1842,9 @@ pub fn verify(bytes: &[u8], program: &LirProgram) -> Result<(), Diagnostic> {
     check_types_sized(program)?;
     check_aggregates(program)?;
     check_flow(program)?;
+    // D-93: a decoded program that calls through a word must name its callees
+    // and agree with them, exactly as native requires of a fresh one.
+    crate::fnptr::check_agreement(program)?;
     // The definition-before-use pass lives with the erasure that produces the same
     // shape, so both a fresh program and a decoded one answer to one rule.
     crate::erase::validate_program(program).map_err(|d| {

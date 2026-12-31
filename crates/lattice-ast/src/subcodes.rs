@@ -149,7 +149,6 @@ pub const ALL: &[&str] = &[
     "PAYLOAD_TAG",
     "PAYLOAD_TRUNCATED",
     "PAYLOAD_TYPE",
-    "PAYLOAD_UNPROVABLE",
     "PCC_UNAVAILABLE",
     "POISONED",
     "PREDICATE",

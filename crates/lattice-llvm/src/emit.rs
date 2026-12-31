@@ -586,50 +586,18 @@ fn first_class(t: &LirTy) -> bool {
     )
 }
 
-/// The native proof obligation of D-93 (b). A `FnPtr` type carries its result
-/// type and nothing about its parameters, so an indirect call's signature is
-/// not in the word. The native backend therefore takes it from the call sites
-/// and demands that **every** function whose address is taken agrees with
-/// **every** such call site (a word can flow anywhere, so agreement must be
-/// global, not per use). A program that does not satisfy this is refused here,
-/// before any IR is written, rather than compiled into an unchecked call.
+/// The native side of D-93 (b). The whole-program agreement rule lives in
+/// `lattice_lir::fnptr`, because the payload verifier applies it too; native
+/// adds two conditions of its own. A value that is not one first-class machine
+/// value has no indirect form yet, and a segmented (`poll`) function has no
+/// single code address to call. Both are refused before any IR is written.
 fn check_fn_values(program: &LirProgram) -> Result<(), Diagnostic> {
+    lattice_lir::fnptr::check_agreement(program)?;
+    let (targets, sigs) = lattice_lir::fnptr::collect(program);
     let refuse = |message: String| {
         Diagnostic::new(ErrorCode::Erasure, Span::dummy(), message).with_subcode("FNPTR_SIGNATURE")
     };
-    let mut targets: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    let mut arg_sigs: Vec<(Vec<LirTy>, Vec<LirTy>)> = Vec::new();
-    for f in &program.functions {
-        for r in &f.regions {
-            for ins in &r.instrs {
-                match ins {
-                    LirInstr::FnAddr { symbol, .. } => {
-                        targets.insert(symbol.as_str());
-                    }
-                    LirInstr::CallValue { args, rets, .. } => {
-                        let arg_tys: Vec<LirTy> = args.iter().map(|(_, t)| t.clone()).collect();
-                        if !arg_sigs.iter().any(|(a, r)| *a == arg_tys && r == rets) {
-                            arg_sigs.push((arg_tys, rets.clone()));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    // No indirect call: a function whose address is taken is just a word, and
-    // nothing can read it, so there is no signature to agree on.
-    if arg_sigs.is_empty() {
-        return Ok(());
-    }
-    if targets.is_empty() {
-        return Err(refuse(
-            "a call through a `FnPtr` value has no function whose address is taken in this \
-             program, so the callee of the call cannot be determined (D-93)"
-                .into(),
-        ));
-    }
-    for (args, rets) in &arg_sigs {
+    for (args, rets) in &sigs {
         if !args.iter().all(first_class) || !rets.iter().all(first_class) || rets.len() > 1 {
             return Err(refuse(
                 "a call through a `FnPtr` value passes or returns a value that is not a single \
@@ -640,26 +608,12 @@ fn check_fn_values(program: &LirProgram) -> Result<(), Diagnostic> {
     }
     for name in &targets {
         let Some(f) = program.functions.iter().find(|f| f.name == *name) else {
-            return Err(refuse(format!(
-                "the address of `{name}` is taken but no such function is compiled (D-93)"
-            )));
+            continue;
         };
         if f.is_poll {
             return Err(refuse(format!(
                 "`{name}` is a segmented function; its address cannot be called natively yet (D-93)"
             )));
-        }
-        let params: Vec<LirTy> = f.params.iter().map(|(_, t)| t.clone()).collect();
-        for (args, rets) in &arg_sigs {
-            if *args != params || *rets != f.rets {
-                return Err(refuse(format!(
-                    "`{name}` is passed as a value, but a call through a value in this program \
-                     has the signature ({}) -> ({}), which it does not have; the native call \
-                     would be undefined behaviour (D-93)",
-                    args.iter().map(ir_ty).collect::<Vec<_>>().join(", "),
-                    rets.iter().map(ir_ty).collect::<Vec<_>>().join(", "),
-                )));
-            }
         }
     }
     Ok(())
