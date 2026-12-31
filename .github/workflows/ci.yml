@@ -370,21 +370,38 @@ jobs:
           done < "$RUNNER_TEMP/slice.txt"
           exit 0
 
-      # Builds every target (bins, tests, benches) and runs the complete suite.
-      # Runs every test (no fail-fast) and turns the failing ones into
-      # annotations: the step log is not always downloadable, and the
-      # annotations are what a failed run shows first.
+      # One build, then the test *binaries* in a pool of workers. Measured
+      # reason (2026-12-31, runs 52911549807 and 52916675855): `cargo test`
+      # runs the binaries one at a time, and this step was 202–203 s of a 238 s
+      # job. The separation comes from `scripts/test-parallel.sh`, which the
+      # local gate uses too: it builds once with `--no-run`, then keeps
+      # `2 x cores` binaries running, longest-waiting first (`reactor_driver`
+      # waits 26 s on loopback sockets while using 4 s of CPU). The build is
+      # still single — cross-target codegen parallelism is shared/mutex-bound in
+      # this workspace and measured slower, not faster — what is parallel is the
+      # running.
+      #
+      # Sharding this across *jobs* (a matrix of N runners, artifacts in between)
+      # was considered and rejected on arithmetic: the build is ~125 s of the
+      # 225 s, and the artifact upload/download round trip costs more than the
+      # run split saves, while adding a second machine's setup to every run. The
+      # run half is what shards, and it shards inside one runner for free.
       - name: test
         timeout-minutes: 5
         run: |
           set +e
-          timeout 300 cargo test --workspace --all-targets --no-fail-fast > "$RUNNER_TEMP/test.log" 2>&1
-          # `timeout` so a hung test binary is killed at the budget instead of at
-          # the job wall; 124 means it was killed here, not that the code failed.
+          # `LAT_TEST_CACHE=0`: the verdict cache is a local convenience; on a
+          # throwaway runner it only adds a hash and two file writes per target.
+          LAT_TEST_CACHE=0 timeout 300 scripts/test-parallel.sh > "$RUNNER_TEMP/test.log" 2>&1
+          # `timeout` so a hung binary is killed at the budget instead of at the
+          # step wall; 124 means it was killed here, not that the code failed.
           rc=$?
-          grep -E '^(test .* FAILED$|error(\[|:)|failures:$|.*panicked at|  left:|  right:|.*REJECT|.*D-3[0-9]|.*  FAIL |.*\bE[0-9]{4}\b)' "$RUNNER_TEMP/test.log" \
-            | head -60 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done
-          grep -E '^test result' "$RUNNER_TEMP/test.log" | awk '{p+=$4; f+=$6} END {print "passed", p, "failed", f}'
+          # Failures as annotations: the step log is not always downloadable and
+          # the annotations are what a failed run shows first. The script prints
+          # each failure as `--- <target> (exit N)` followed by the tail.
+          grep -E '^(--- |test-parallel:|.* panicked at|.* FAILED$)' "$RUNNER_TEMP/test.log" \
+            | head -80 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done
+          tail -4 "$RUNNER_TEMP/test.log"
           exit $rc
 
       # The repository's own contract check: LoC budgets (§6.1/§12.6), no

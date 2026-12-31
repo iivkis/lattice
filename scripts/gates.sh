@@ -213,9 +213,10 @@ fi
 # Rule (2026-12-31): the heavy profiles are CI's job. Locally only the light
 # tiers run — `--smoke` (8 s cold, 0 s cached) or a single test file — because a
 # full run costs 186 s warm and 264 s cold on this sandbox (D-137, D-138), and a
-# prompt that waits three minutes is a prompt that gets skipped. CI runs
-# `cargo test --workspace --all-targets` itself (`.github/workflows/ci.yml`),
-# so nothing is lost by keeping the heavy profile off the laptop.
+# prompt that waits three minutes is a prompt that gets skipped. CI runs the
+# whole thing itself (`.github/workflows/ci.yml`): `scripts/test-parallel.sh`,
+# one build and then the test binaries in a pool of workers, so nothing is lost
+# by keeping the heavy profile off the laptop.
 #
 #   bash scripts/gates.sh --smoke               # the local tier
 #   GATES_FULL=1 bash scripts/gates.sh          # override, deliberately

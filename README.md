@@ -110,8 +110,8 @@ command-line mood — and so is the floating-point contract, `[quality] fp =
 
 The gate is [`.github/workflows/ci.yml`](.github/workflows/ci.yml): one job on
 GitHub's runner, `fmt --check` → `cargo clippy --workspace --all-targets` →
-`cargo test --workspace --all-targets` → `lat audit-repo` →
-`scripts/native-check.sh`. The workflow enforces `RUSTFLAGS=-D warnings`; the
+`scripts/test-parallel.sh` (one build, then the test binaries in a pool of
+workers) → `lat audit-repo` → `scripts/native-check.sh`. The workflow enforces `RUSTFLAGS=-D warnings`; the
 native script checks what the host toolchain can actually do.
 
 `fmt --check` and `clippy` also run in the development container, which has a

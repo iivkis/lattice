@@ -94,6 +94,14 @@ artifacts=$(mktemp -t lat-tests-XXXXXX.jsonl) || exit 1
 log=$(mktemp -d -t lat-testlog-XXXXXX) || exit 1
 trap 'rm -f "$artifacts"; rm -rf "$log"' EXIT
 
+# `jq` reads Cargo's `--message-format=json`; without it there is no list of
+# binaries to spread over the pool. Rather than fail, fall back to what this
+# script replaces: one binary at a time, by Cargo itself.
+if ! command -v jq >/dev/null 2>&1; then
+    echo "test-parallel: no jq — running cargo test serially instead" >&2
+    exec cargo test --workspace --offline --all-targets --no-fail-fast
+fi
+
 echo "test-parallel: building every target (cargo test --no-run)"
 if ! cargo test --workspace --offline --all-targets --no-run \
     --message-format=json >"$artifacts" 2>"$log/build.err"; then

@@ -56,7 +56,7 @@
   многопоточный stress и весь обязательный корпус §16 (D-02, D-49); bf16 на
   хосте закрыт (D-13), TSan/ASan-прогоны native-ноги измерены (D-02).
 - CI — `.github/workflows/ci.yml`: `fmt --check` → clippy (`-D warnings`) →
-  `cargo test --workspace` → `lat audit-repo` → `scripts/native-check.sh`. На
+  `scripts/test-parallel.sh` → `lat audit-repo` → `scripts/native-check.sh`. На
   каждом PR job зелёный целиком, включая fmt и clippy: с
   `scripts/rust-toolchain.sh` (npm-архивы дистрибутива) обе ступени есть и в
   этой среде, поэтому «проверено» здесь означает локальный прогон, а CI
