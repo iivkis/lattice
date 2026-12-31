@@ -7824,6 +7824,39 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The signature whose contract a call site owes, when the callee names a
+    /// function — directly, or through a value (D-93).
+    ///
+    /// A named function used as a value keeps its symbol as the value's payload
+    /// (`let f = inc;`), and the call through it is a direct call to the same Core
+    /// function. That makes the *contract* the caller's too: proving `requires`
+    /// and assuming `ensures` is the difference between a call and a rename, and
+    /// the value path must not be the one place a precondition goes unchecked.
+    fn callee_signature(&self, callee: &Expr) -> Option<FnSignature> {
+        let ExprKind::Path { path, .. } = &callee.kind else {
+            return None;
+        };
+        if let Some(sig) = self
+            .table
+            .function(&self.module, path)
+            .or_else(|| self.table.standard_in(&self.module, path))
+        {
+            return Some(sig.clone());
+        }
+        if path.segments.len() != 1 {
+            return None;
+        }
+        let binding = self.lookup(&path.text())?;
+        let Operand::Lit(LitVal::Sym(symbol)) = &binding.op else {
+            return None;
+        };
+        self.table
+            .functions
+            .values()
+            .find(|f| &f.symbol == symbol)
+            .cloned()
+    }
+
     /// Link a source pattern to the SSA result of a direct call.  Contract
     /// proofs are recorded at call lowering; this separate step runs after
     /// binding so it cannot accidentally prove them in the new scope.
@@ -7831,12 +7864,10 @@ impl<'a> Lowerer<'a> {
         let ExprKind::Call { callee, .. } = &value.kind else {
             return;
         };
-        let ExprKind::Path { path, .. } = &callee.kind else {
+        let ExprKind::Path { .. } = &callee.kind else {
             return;
         };
-        if self.table.function(&self.module, path).is_none()
-            && self.table.standard_in(&self.module, path).is_none()
-        {
+        if self.callee_signature(callee).is_none() {
             return;
         }
         let Operand::Value(result) = typed.op.clone() else {
@@ -7859,15 +7890,10 @@ impl<'a> Lowerer<'a> {
         let ExprKind::Call { callee, .. } = &value.kind else {
             return;
         };
-        let ExprKind::Path { path, .. } = &callee.kind else {
+        let ExprKind::Path { .. } = &callee.kind else {
             return;
         };
-        let Some(sig) = self
-            .table
-            .function(&self.module, path)
-            .or_else(|| self.table.standard_in(&self.module, path))
-            .cloned()
-        else {
+        let Some(sig) = self.callee_signature(callee) else {
             return;
         };
         let Operand::Value(result) = typed.op.clone() else {
@@ -19113,7 +19139,14 @@ impl<'a> Lowerer<'a> {
                         // stand in front of the arguments (D-93).
                         if let Operand::Value(v) = b.op {
                             if let Some(closure) = self.fnptr_values.get(&v).cloned() {
-                                return self.lower_fnptr_call(&closure, args, span);
+                                return self.lower_fnptr_call(&closure, callee, args, span);
+                            }
+                        }
+                        // A named function bound to a local (`let f = inc;`): the
+                        // payload is its symbol, so the call is direct.
+                        if let Operand::Lit(LitVal::Sym(sym)) = &b.op {
+                            if let Some(closure) = self.named_function_value(sym) {
+                                return self.lower_fnptr_call(&closure, callee, args, span);
                             }
                         }
                         // Any other `FnPtr` — a parameter, a struct field, a
@@ -19240,7 +19273,12 @@ impl<'a> Lowerer<'a> {
                 if head_name(&t.ty) == "FnPtr" {
                     if let Operand::Value(v) = t.op {
                         if let Some(closure) = self.fnptr_values.get(&v).cloned() {
-                            return self.lower_fnptr_call(&closure, args, span);
+                            return self.lower_fnptr_call(&closure, callee, args, span);
+                        }
+                    }
+                    if let Operand::Lit(LitVal::Sym(sym)) = &t.op {
+                        if let Some(closure) = self.named_function_value(sym) {
+                            return self.lower_fnptr_call(&closure, callee, args, span);
                         }
                     }
                     return Err(fnptr_unexecuted(
@@ -21252,13 +21290,14 @@ impl<'a> Lowerer<'a> {
             "call" if args.len() == 1 && prelowered.is_none() && resolved.is_none() => {
                 let receiver = self.lower_expr(recv)?;
                 if head_name(&receiver.ty) == "FnPtr" {
-                    let known = match receiver.op {
-                        Operand::Value(v) => self.fnptr_values.get(&v).cloned(),
+                    let known = match &receiver.op {
+                        Operand::Value(v) => self.fnptr_values.get(v).cloned(),
+                        Operand::Lit(LitVal::Sym(sym)) => self.named_function_value(sym),
                         _ => None,
                     };
                     if let Some(closure) = known {
                         let call_args = [args[0].clone()];
-                        return self.lower_fnptr_call(&closure, &call_args, span);
+                        return self.lower_fnptr_call(&closure, recv, &call_args, span);
                     }
                 }
                 return Err(fnptr_unexecuted(
@@ -25841,9 +25880,46 @@ impl<'a> Lowerer<'a> {
     /// closure literal. The captured operands stand in front of the arguments,
     /// matching the synthetic function's parameter list, and the call itself is
     /// the ordinary direct call the rest of the pipeline already runs.
+    /// A **named function used as a value** (D-93): `let f = inc; f(x)`.
+    ///
+    /// The path lowering already gives a function in value position the symbol
+    /// as its payload — `LitVal::Sym(sig.symbol)`, the same payload `par_map`
+    /// reads — so the call site needs nothing new to reach a real Core function:
+    /// the symbol names one, and the type table knows its parameters and result.
+    /// A named function is the *zero-capture* case, which is why the call below
+    /// is the same direct call a literal closure makes, with nothing standing in
+    /// front of the arguments: no environment object, no indirect form, no change
+    /// to Core, LIR or either executor.
+    ///
+    /// `None` keeps the refusal for the cases that are not a plain call target: a
+    /// generic function has no instantiation at a value position, a method with a
+    /// receiver is not called through a `FnPtr`, and an unattributed or
+    /// branch-carrying parameter has no single type to check the argument against.
+    fn named_function_value(&self, symbol: &str) -> Option<ClosureValue> {
+        let sig = self.table.functions.values().find(|f| f.symbol == symbol)?;
+        if !sig.generics.is_empty() || sig.owner.is_some() {
+            return None;
+        }
+        let mut params = Vec::with_capacity(sig.params.len());
+        for p in &sig.params {
+            match &p.kind {
+                lattice_ast::surface::ParamKind::Named { ty, .. } => params.push(ty.clone()),
+                _ => return None,
+            }
+        }
+        Some(ClosureValue {
+            symbol: sig.symbol.clone(),
+            caps: Vec::new(),
+            cap_tys: Vec::new(),
+            params,
+            ret: sig.ret.clone(),
+        })
+    }
+
     fn lower_fnptr_call(
         &mut self,
         callee: &ClosureValue,
+        callee_expr: &Expr,
         args: &[Expr],
         span: Span,
     ) -> Result<Typed, Diagnostic> {
@@ -25852,7 +25928,7 @@ impl<'a> Lowerer<'a> {
                 ErrorCode::Type,
                 span,
                 format!(
-                    "`{}` is a closure taking {} argument(s), got {}",
+                    "`{}` takes {} argument(s), got {}",
                     callee.symbol,
                     callee.params.len(),
                     args.len()
@@ -25888,11 +25964,25 @@ impl<'a> Lowerer<'a> {
             vec![],
         );
         self.annotate_call(v, params, vec![callee.ret.clone()], BTreeMap::new());
-        Ok(Typed {
+        let typed = Typed {
             op: Operand::Value(v),
             ty: callee.ret.clone(),
             label,
-        })
+        };
+        // A call through a value is a call to the same function, so it owes the
+        // same contract: `requires` proved here, `ensures` assumed afterwards
+        // (D-93). A closure literal has no surface signature, so the recorder
+        // finds none and does nothing — that is the zero-capture case, not a
+        // silent skip of a checked one.
+        let call = Expr::new(
+            ExprKind::Call {
+                callee: Box::new(callee_expr.clone()),
+                args: args.to_vec(),
+            },
+            span,
+        );
+        self.record_call_contract_facts(&Pattern::Wild(span), &call, &typed, &BTreeMap::new());
+        Ok(typed)
     }
 
     fn lower_builtin(
@@ -26201,12 +26291,14 @@ fn fnptr_unexecuted(span: Span, what: &str) -> Diagnostic {
         ErrorCode::Erasure,
         span,
         format!(
-            "calling {what} has no executor in this build (D-93). A closure literal is compiled \
-             and executed only where the lowering still knows it: it must stay in the frame that \
-             wrote it (a parameter or an aggregate field has no indirect-call form), and its \
-             captures must be storage-free values, since a captured allocation could be freed \
-             before the call. Call the closure where it is written over scalar captures, or pass \
-             a named function to `par_map` / `par_reduce`"
+            "calling {what} has no executor in this build (D-93). A callable value is compiled \
+             and executed only where the lowering still knows it: a closure literal must stay in \
+             the frame that wrote it (a parameter or an aggregate field has no indirect-call \
+             form), and its captures must be storage-free values, since a captured allocation \
+             could be freed before the call. Call it where it is written over scalar captures; a \
+             named function may also be bound in this frame and called through the local \
+             (`let f = inc; f(x)`) with the same contract check; or pass a named function to \
+             `par_map` / `par_reduce`"
         ),
     )
     .with_subcode("FNPTR_UNEXECUTED")

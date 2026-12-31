@@ -187,3 +187,120 @@ fn creating_a_closure_is_not_a_call() {
         text(&out)
     );
 }
+
+// ---------------------------------------------------------------------------
+// D-93, second update: a **named function** used as a value is callable in the
+// frame that names it.
+//
+// The path lowering already gave a function in value position its symbol as the
+// payload — the same payload `par_map` reads — so the call site has everything a
+// direct call needs: the symbol names a Core function, and the type table knows
+// its parameters. That is the zero-capture case, so no environment object and no
+// indirect form are involved; what is checked here is that the call is a *call*
+// and not a rename: the same answer in both executors, the callee's `requires`
+// proved at the caller, and the wrong arity named.
+// ---------------------------------------------------------------------------
+
+/// A named function in a local, called twice.
+const NAMED: &str =
+    "fn inc(x: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) { x + 1u64 }\n\
+                     pub fn main() -> u64 eff() { let g = inc; g(20u64) + g(21u64) }\n";
+
+/// A callee whose precondition the local path could quietly drop.
+const REQUIRES: &str = "fn safe_div(x: u64) -> u64 requires x >= 1u64 eff() cost(time <= 2, work <= 2, mem = 0) { 100u64 / x }\n\
+                        pub fn main(n: u64) -> u64 eff() { let f = safe_div; f(n) + f(n + 1u64) }\n";
+
+/// The same program with the precondition discharged at the call site.
+const REQUIRES_PROVED: &str = "fn safe_div(x: u64) -> u64 requires x >= 1u64 eff() cost(time <= 2, work <= 2, mem = 0) { 100u64 / x }\n\
+                               pub fn main(n: u64) -> u64 eff() { let f = safe_div; f(n + 1u64) + f(n + 2u64) }\n";
+
+#[test]
+fn a_named_function_through_a_value_runs_in_both_executors() {
+    let checked = run("check", "named-check", NAMED);
+    assert!(checked.status.success(), "{}", text(&checked));
+    let vm = run("run", "named-run", NAMED);
+    assert!(vm.status.success(), "{}", text(&vm));
+    assert_eq!(text(&vm).trim(), "43", "VM said: {}", text(&vm));
+
+    // The native leg: the status byte is the entry's value, so 43 arrives as 43.
+    let dir = lattice_tool::scratch::base().join(format!("lat-fnptr-{}-named", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("named.lat");
+    let exe = dir.join("named.bin");
+    std::fs::write(&src, NAMED).unwrap();
+    let built = Command::new(BIN)
+        .args([
+            "build",
+            src.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run lat build");
+    assert!(built.status.success(), "build: {}", text(&built));
+    let native = Command::new(&exe).output().expect("run native");
+    assert_eq!(
+        native.status.code(),
+        Some(43),
+        "native said: {}",
+        text(&native)
+    );
+}
+
+#[test]
+fn a_value_call_owes_the_callees_precondition() {
+    let out = run("check", "requires-drop", REQUIRES);
+    let t = text(&out);
+    assert!(!out.status.success(), "the precondition was dropped: {t}");
+    assert!(
+        t.contains("E2002/UNPROVABLE") && t.contains("requires of safe_div"),
+        "expected the callee's precondition to be proved, got: {t}"
+    );
+
+    let proved = run("check", "requires-proved", REQUIRES_PROVED);
+    assert!(
+        proved.status.success(),
+        "a discharged precondition was refused: {}",
+        text(&proved)
+    );
+}
+
+#[test]
+fn a_wrong_arity_through_a_value_names_the_callee() {
+    let out = run(
+        "check",
+        "value-arity",
+        "fn pair(x: u64, y: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) { x + y }\n\
+         pub fn main() -> u64 eff() { let g = pair; g(1u64) }\n",
+    );
+    let t = text(&out);
+    assert!(
+        !out.status.success(),
+        "a one-argument call of two was accepted: {t}"
+    );
+    assert!(
+        t.contains("E2001/TYPE_MISMATCH") && t.contains("takes 2 argument(s), got 1"),
+        "expected the arity diagnostic, got: {t}"
+    );
+}
+
+#[test]
+fn a_named_function_through_a_parameter_is_still_refused() {
+    // The remainder of D-93, kept honest: a value that left its frame needs an
+    // indirect-call form, and this build has none.
+    let out = run(
+        "check",
+        "named-param",
+        "fn inc(x: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) { x + 1u64 }\n\
+         fn apply(f: FnPtr[u64], x: u64) -> u64 eff() { let a = f(x); a + f(x + 1u64) }\n\
+         pub fn main() -> u64 eff() { apply(inc, 41u64) }\n",
+    );
+    let t = text(&out);
+    assert!(!out.status.success(), "an indirect call was accepted: {t}");
+    assert!(
+        t.contains("E5006/FNPTR_UNEXECUTED"),
+        "expected E5006/FNPTR_UNEXECUTED, got: {t}"
+    );
+}
