@@ -234,6 +234,29 @@ fn connect(port: u16) -> std::net::TcpStream {
     }
 }
 
+/// Drain the server's stderr and exit status so a failed read names the
+/// backend and the reason instead of only a line number. A bare
+/// `unwrap()` on the client side cost a CI cycle twice: the annotation
+/// said `read_to_end` returned `Err`, and not which backend, nor whether
+/// the server exited 2 or was killed.
+fn diag(child: &mut std::process::Child) -> String {
+    let mut err = String::new();
+    let exited = child.try_wait().ok().flatten();
+    if let Some(pipe) = child.stderr.as_mut() {
+        use std::io::Read;
+        let _ = pipe.read_to_string(&mut err);
+    }
+    let status = exited.or_else(|| child.wait().ok());
+    format!(
+        "server {status:?}, stderr: {}",
+        if err.trim().is_empty() {
+            "<empty>".to_string()
+        } else {
+            err.trim().to_string()
+        }
+    )
+}
+
 fn wait_code(child: &mut std::process::Child, what: &str) -> i32 {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
@@ -676,7 +699,12 @@ fn native_loopback_burst_contents_and_reply() {
         use std::io::{Read, Write};
         client.write_all(&vec![b'x'; 4096]).unwrap();
         let mut reply = [0u8; 5];
-        client.read_exact(&mut reply).unwrap();
+        if let Err(e) = client.read_exact(&mut reply) {
+            panic!(
+                "burst loopback reply: {e}; backend {backend:?}, {}",
+                diag(&mut child)
+            );
+        }
         assert_eq!(&reply, b"done!", "backend {backend:?}");
         assert_eq!(
             wait_code(&mut child, "burst loopback"),
@@ -730,7 +758,13 @@ fn native_loopback_copyout_flushes_on_epollout() {
         std::thread::sleep(std::time::Duration::from_secs(1));
         use std::io::Read;
         let mut data = Vec::new();
-        client.read_to_end(&mut data).unwrap();
+        if let Err(e) = client.read_to_end(&mut data) {
+            panic!(
+                "copyout loopback read: {e} after {} bytes; backend {backend:?}, {}",
+                data.len(),
+                diag(&mut child)
+            );
+        }
         assert_eq!(data.len(), 250 * 8192 + 3, "backend {backend:?}");
         assert!(data[..250 * 8192].iter().all(|b| *b == b'x'));
         assert_eq!(&data[250 * 8192..], b"end");
