@@ -10823,6 +10823,23 @@ impl<'a> Lowerer<'a> {
                 });
             }
         }
+        // A callable passed where a `FnPtr` is expected becomes a runtime word
+        // (D-93 option (b)): `Op::FnAddr` names the callee, and the word is what
+        // a `call_value` inside the callee's body dispatches on. A closure with
+        // captures cannot cross this boundary — the callee's captures are its
+        // leading parameters and a `call_value` has nowhere to put them — so it
+        // is refused here, where it is still an expression with a span.
+        if expected.is_some_and(|want| head_name(want) == "FnPtr") {
+            if let Some(symbol) = self.callable_symbol(&t, e.span)? {
+                let v =
+                    self.emit_typed(Op::FnAddr { symbol }, Vec::new(), Vec::new(), t.ty.clone());
+                return Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: t.ty,
+                    label: t.label,
+                });
+            }
+        }
         // Closed existential (D-118 step 4): a concrete member packs
         // into the synthetic enum where the formal parameter is `any`.
         match expected {
@@ -11330,7 +11347,26 @@ impl<'a> Lowerer<'a> {
                         .with_subcode("TYPE_MISMATCH"));
                     }
                     let ft = declared.map(|t| substitute(t, &subs));
-                    let t = self.lower_expr_expected(&f.value, ft.as_ref())?;
+                    let mut t = self.lower_expr_expected(&f.value, ft.as_ref())?;
+                    // A `FnPtr` field holds a code word, not a ghost (D-93): the
+                    // same conversion a `FnPtr` argument gets, so `(h.f)(x)` has
+                    // something to dispatch on instead of trapping at run time.
+                    if ft.as_ref().is_some_and(|want| head_name(want) == "FnPtr") {
+                        if let Some(symbol) = self.callable_symbol(&t, f.value.span)? {
+                            let ty = t.ty.clone();
+                            let v = self.emit_typed(
+                                Op::FnAddr { symbol },
+                                Vec::new(),
+                                Vec::new(),
+                                ty.clone(),
+                            );
+                            t = Typed {
+                                op: Operand::Value(v),
+                                ty,
+                                label: t.label,
+                            };
+                        }
+                    }
                     if let Some(ft) = ft.as_ref() {
                         self.check_typed(ft, &t, &f.value)?;
                     }
@@ -19150,15 +19186,18 @@ impl<'a> Lowerer<'a> {
                             }
                         }
                         // Any other `FnPtr` — a parameter, a struct field, a
-                        // value stored somewhere — has no representation in
-                        // either executor: the call used to synthesize
-                        // `fnptr:{name}`, a symbol nothing emits
-                        // (`E5005/VM: no such function fnptr:f` and
-                        // `undefined value '@lat_fnptr_f'` on the native leg),
-                        // and there is no indirect-call form to reach it
-                        // (D-93). Refusing here is the difference between a
-                        // diagnostic and a crash (D-108).
-                        return Err(fnptr_unexecuted(callee.span, &format!("`{name}`")));
+                        // value that arrived as data — is called through its
+                        // word (D-93 option (b)). The call used to synthesize
+                        // `fnptr:{name}`, a symbol nothing emits (`E5005/VM: no
+                        // such function fnptr:f`, `undefined value
+                        // '@lat_fnptr_f'` natively); now the word is a real
+                        // operand and `call_value` dispatches on it.
+                        let typed = Typed {
+                            op: b.op.clone(),
+                            ty: b.ty.clone(),
+                            label: Label::Public,
+                        };
+                        return self.lower_call_value(&typed, args, span);
                     } else if let Some((en, vn)) = self.variant_of(path) {
                         return self.lower_variant_call(&en, &vn, args, explicit, span);
                     } else if let Some((lib, cap, fun)) = self.bind_fn(&name) {
@@ -19281,10 +19320,10 @@ impl<'a> Lowerer<'a> {
                             return self.lower_fnptr_call(&closure, callee, args, span);
                         }
                     }
-                    return Err(fnptr_unexecuted(
-                        callee.span,
-                        &format!("`{}`", expr_text(callee)),
-                    ));
+                    // The value is `FnPtr`-typed and the lowering does not know
+                    // which function it names: dispatch on the word (D-93).
+                    let _ = expr_text(callee);
+                    return self.lower_call_value(&t, args, span);
                 }
                 let base = self.materialise(&t);
                 (
@@ -21299,6 +21338,10 @@ impl<'a> Lowerer<'a> {
                         let call_args = [args[0].clone()];
                         return self.lower_fnptr_call(&closure, recv, &call_args, span);
                     }
+                    // A `FnPtr` the lowering does not know: `f.call(x)` is the
+                    // same call as `f(x)`, dispatched on the word (D-93).
+                    let call_args = [args[0].clone()];
+                    return self.lower_call_value(&receiver, &call_args, span);
                 }
                 return Err(fnptr_unexecuted(
                     span,
@@ -25916,6 +25959,88 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// The callee a `FnPtr`-typed value names statically, if it names one.
+    ///
+    /// `Some` is a word that can be materialised at compile time: a named
+    /// function, or a closure literal with no captures (its compiled function has
+    /// no leading parameters, so it can be called without an environment).
+    /// `None` is a value the lowering cannot resolve — a parameter, a field —
+    /// which is exactly what `call_value` exists for. `Err` is the case that is
+    /// neither: a closure whose captures would have to survive the frame.
+    fn callable_symbol(&self, t: &Typed, span: Span) -> Result<Option<String>, Diagnostic> {
+        if head_name(&t.ty) != "FnPtr" {
+            return Ok(None);
+        }
+        match &t.op {
+            Operand::Lit(LitVal::Sym(sym)) => Ok(self.named_function_value(sym).map(|c| c.symbol)),
+            Operand::Value(v) => match self.fnptr_values.get(v) {
+                Some(c) if c.caps.is_empty() => Ok(Some(c.symbol.clone())),
+                Some(_) => Err(Diagnostic::new(
+                    ErrorCode::Erasure,
+                    span,
+                    "this closure captures values, and a `FnPtr` that crosses a frame has nowhere \
+                     to keep them: a compiled closure takes its captures as leading parameters, \
+                     and an indirect call passes only the callee's own arguments (D-93). Call it \
+                     where it is written, or pass a named function or a closure with no captures",
+                )
+                .with_subcode("FNPTR_CAPTURE_LEAVES_FRAME")),
+                None => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    /// Call a `FnPtr` value the lowering cannot resolve — a parameter, a struct
+    /// field, anything that arrived as data (D-93 option (b)).
+    ///
+    /// Operand 0 is the callee word and the arguments follow it, so the
+    /// instruction's signature carries the *argument* types (the word is not an
+    /// argument) and the result type the `FnPtr` declared.
+    fn lower_call_value(
+        &mut self,
+        callee: &Typed,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let Some(ret) = fnptr_result_type(&callee.ty) else {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!(
+                    "a call through a `FnPtr` needs a declared result type; this value's type is \
+                     `{}`",
+                    callee.ty.describe()
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        };
+        let Operand::Value(word) = callee.op else {
+            return Err(fnptr_unexecuted(span, "this value"));
+        };
+        let mut ops = vec![word];
+        let mut params: Vec<Type> = Vec::with_capacity(args.len());
+        let mut label = callee.label;
+        for a in args {
+            let t = self.lower_call_argument(a, None)?;
+            label = label.join(t.label);
+            params.push(t.ty.clone());
+            ops.push(self.materialise(&t));
+        }
+        let v = self.emit(
+            Op::CallValue {
+                nargs: args.len() as u32,
+            },
+            ops,
+            vec![],
+        );
+        self.annotate_call(v, params, vec![ret.clone()], BTreeMap::new());
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty: ret,
+            label,
+        })
+    }
+
     fn lower_fnptr_call(
         &mut self,
         callee: &ClosureValue,
@@ -26279,6 +26404,22 @@ fn builtin_container_head(head: &str) -> bool {
             | "Bytes"
             | "Str"
     )
+}
+
+/// The result type a `FnPtr` value declares. `FnPtr[R]` carries the result and
+/// says nothing about the parameters (D-93), which is why an indirect call checks
+/// its argument count at run time and the native backend refuses it outright.
+fn fnptr_result_type(ty: &Type) -> Option<Type> {
+    if head_name(ty) != "FnPtr" {
+        return None;
+    }
+    match &ty.kind {
+        TypeKind::Path { args, .. } => match args.first() {
+            Some(TypeArg::Type(t)) if head_name(t) != "?" => Some(t.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// A closure is a value the front end can only *inline*, and only where it plans

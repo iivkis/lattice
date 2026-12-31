@@ -4793,9 +4793,12 @@ impl<'p> Machine<'p> {
                         self.set_slot(*operand, value.clone());
                     }
                 }
-                Some(match out.rets.len() {
+                // The declared arity is the instruction's; the callee returns the
+                // same number, so a single declared return is a scalar and
+                // anything wider keeps the aggregate the direct path builds.
+                Some(match rets.len() {
+                    1 if out.rets.len() == 1 => out.rets.into_iter().next().unwrap_or(Value::Unit),
                     0 => Value::Unit,
-                    1 => out.rets.first().cloned().unwrap_or(Value::Unit),
                     _ => Value::Agg(out.rets),
                 })
             }

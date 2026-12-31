@@ -16,11 +16,23 @@
 //!
 //! A closure literal now becomes a real Core function whose leading parameters
 //! are its captures, so a call the lowering can resolve — a local, or `f.call(x)`
-//! on one — is an ordinary direct call that both executors run. What is left is
-//! a `FnPtr` the lowering cannot resolve: one that travelled through a parameter
-//! or a struct field, because this build has no indirect-call form. Those stay
-//! refused at `check`, which is the point: no program reaches a runtime failure,
-//! and no wrong answer is produced.
+//! on one — is an ordinary direct call that both executors run.
+//!
+//! **2026-12-31: the value is addressable (D-93, option (b)).** A `FnPtr` is one
+//! machine word — the VM writes the callee's index in the program's function
+//! table — so a callable can travel as a parameter or a struct field and be
+//! called where it arrives: `Op::CallValue` dispatches on the word. What cannot
+//! travel is a closure with **captures**: a compiled closure takes its captures as
+//! leading parameters and an indirect call passes only the callee's own
+//! arguments, so such a value is refused at `check`
+//! (`E5006/FNPTR_CAPTURE_LEAVES_FRAME`) instead of being called with a frame it
+//! cannot build.
+//!
+//! The native backend refuses the indirect form outright
+//! (`E5006/UNSUPPORTED_OP`): a `FnPtr` type carries its result type and nothing
+//! about its parameters, so the VM checks the argument count when the word
+//! becomes known, and a native call could not — it would be undefined behaviour
+//! rather than a diagnostic. The tests below pin both halves.
 //!
 //! The positive side is not decoration: `par_map` with a named function must keep
 //! working end to end, and a callable closure must return the same answer in the
@@ -58,13 +70,6 @@ const LOCAL: &str = "pub fn main() -> i64 {\n\
                      \x20 f(3u64) as i64\n\
                      }\n";
 
-/// The same value behind a struct field — the "field as call" door.
-const FIELD: &str = "pub struct Holder { f: FnPtr[u64] }\n\
-                     pub fn main() -> u64 {\n\
-                     \x20 let h = Holder { f: |x: u64| x + 1u64 };\n\
-                     \x20 (h.f)(3u64)\n\
-                     }\n";
-
 /// A `FnPtr` parameter called twice — a body that is not a vacuous wrapper, so
 /// `E7004` does not pre-empt the measurement.
 const PARAM: &str = "pub fn apply_twice(f: FnPtr[u64], x: u64) -> u64 {\n\
@@ -86,40 +91,103 @@ const METHOD: &str = "pub fn main() -> u64 {\n\
                       \x20 f.call(3u64)\n\
                       }\n";
 
-/// A `FnPtr` that travelled as data has no executor: there is no indirect-call
-/// form in this build, so `check` refuses it instead of letting one executor
-/// invent a call.
+/// A closure with **captures** cannot cross a frame (D-93): the compiled closure
+/// takes its captures as leading parameters and an indirect call has nowhere to
+/// put them. That is still a `check`-time refusal — the gap the old build had was
+/// permitting the program and failing in an executor.
 #[test]
-fn a_fnptr_that_travelled_as_data_is_refused_in_every_form() {
-    for (label, name, src) in [
-        ("a struct field", "field", FIELD),
-        ("a parameter", "param", PARAM),
-    ] {
-        let out = run("check", name, src);
-        let t = text(&out);
-        assert!(
-            !out.status.success(),
-            "`{label}`: calling a closure value was accepted: {t}"
-        );
-        assert!(
-            t.contains("E5006/FNPTR_UNEXECUTED"),
-            "`{label}`: expected E5006/FNPTR_UNEXECUTED, got: {t}"
-        );
-        assert!(
-            t.contains("D-93"),
-            "`{label}`: the refusal must name the record that owns the gap: {t}"
-        );
-    }
-}
-
-#[test]
-fn run_is_not_the_first_leg_to_say_no() {
-    // The whole point: `check` refuses the form it cannot execute, so the VM's
-    // `no such function fnptr:f` is no longer how a user learns about this.
+fn a_capturing_closure_cannot_cross_a_frame() {
+    let out = run("check", "param", PARAM);
+    let t = text(&out);
+    assert!(
+        !out.status.success(),
+        "a capturing `FnPtr` was accepted: {t}"
+    );
+    assert!(
+        t.contains("E5006/FNPTR_CAPTURE_LEAVES_FRAME"),
+        "expected E5006/FNPTR_CAPTURE_LEAVES_FRAME, got: {t}"
+    );
+    assert!(
+        t.contains("D-93"),
+        "the refusal must name the record that owns the gap: {t}"
+    );
+    // And `run` is still not the first leg to say no.
     let out = run("run", "param-run", PARAM);
     let t = text(&out);
     assert!(!t.contains("E5005/VM"), "`run` still reached the VM: {t}");
-    assert!(t.contains("FNPTR_UNEXECUTED"), "run said: {t}");
+    assert!(t.contains("FNPTR_CAPTURE_LEAVES_FRAME"), "run said: {t}");
+}
+
+/// A `FnPtr` **parameter** called in the body, with a named function passed to it:
+/// the indirect call executes in the VM (D-93 option (b)).
+///
+/// `apply_twice(sq, 3)`: `sq(3) = 9`, `sq(10) = 100`, `+ 1 = 101`. The body has
+/// two calls so `E7004/VACUOUS_WRAPPER` does not pre-empt it.
+const PARAM_NAMED: &str = "pub fn sq(x: u64) -> u64 { x * x }\n\n\
+                           pub fn apply_twice(f: FnPtr[u64], x: u64) -> u64 {\n\
+                           \x20 let a = f(x);\n\
+                           \x20 let b = f(a + 1u64);\n\
+                           \x20 b + 1u64\n\
+                           }\n\n\
+                           pub fn main() -> i64 {\n\
+                           \x20 apply_twice(sq, 3u64) as i64\n\
+                           }\n";
+
+/// The same word stored in a struct field and called through the projection.
+const FIELD_RUNNABLE: &str = "pub struct Holder { f: FnPtr[u64] }\n\n\
+                              pub fn main() -> i64 {\n\
+                              \x20 let h = Holder { f: |x: u64| x + 41u64 };\n\
+                              \x20 (h.f)(3u64) as i64\n\
+                              }\n";
+
+#[test]
+fn a_fnptr_parameter_is_called_in_the_vm() {
+    let out = run("run", "param-named", PARAM_NAMED);
+    let t = text(&out);
+    assert!(out.status.success(), "an indirect call did not run: {t}");
+    assert!(
+        t.trim().ends_with("101"),
+        "expected 101 (sq(3)=9, sq(10)=100, +1): {t}"
+    );
+}
+
+#[test]
+fn a_fnptr_field_is_called_in_the_vm() {
+    let out = run("run", "field-runnable", FIELD_RUNNABLE);
+    let t = text(&out);
+    assert!(
+        out.status.success(),
+        "a call through a field did not run: {t}"
+    );
+    assert!(t.trim().ends_with("44"), "expected 44 (3 + 41): {t}");
+}
+
+/// The native backend refuses the indirect form rather than emitting a call it
+/// cannot check: the word's signature is not in the `FnPtr` type (D-93).
+#[test]
+fn native_refuses_the_indirect_call_by_name() {
+    let dir = lattice_tool::scratch::base().join(format!("lat-fnptr-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("native-refusal.lat");
+    std::fs::write(&p, PARAM_NAMED).unwrap();
+    let out = Command::new(BIN)
+        .args([
+            "build",
+            "--target",
+            "llvm",
+            "-o",
+            dir.join("native-refusal").to_str().unwrap(),
+            p.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run lat build");
+    let t = text(&out);
+    assert!(!out.status.success(), "native built an unchecked call: {t}");
+    assert!(
+        t.contains("E5006/UNSUPPORTED_OP"),
+        "expected E5006/UNSUPPORTED_OP, got: {t}"
+    );
+    assert!(t.contains("D-93"), "the refusal must name the record: {t}");
 }
 
 /// A closure literal called where it is written executes, and both executors
@@ -287,20 +355,22 @@ fn a_wrong_arity_through_a_value_names_the_callee() {
 }
 
 #[test]
-fn a_named_function_through_a_parameter_is_still_refused() {
-    // The remainder of D-93, kept honest: a value that left its frame needs an
-    // indirect-call form, and this build has none.
-    let out = run(
-        "check",
-        "named-param",
-        "fn inc(x: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) { x + 1u64 }\n\
-         fn apply(f: FnPtr[u64], x: u64) -> u64 eff() { let a = f(x); a + f(x + 1u64) }\n\
-         pub fn main() -> u64 eff() { apply(inc, 41u64) }\n",
-    );
-    let t = text(&out);
-    assert!(!out.status.success(), "an indirect call was accepted: {t}");
+fn a_named_function_through_a_parameter_is_called_now() {
+    // This used to be the remainder of D-93, pinned as a refusal. It is the
+    // positive case now: `apply(inc, 41)` is `inc(41) + inc(42) = 42 + 43 = 85`,
+    // `apply(inc, 1)` is `2 + 3 = 5`, and `main` makes two calls so
+    // `E7004/VACUOUS_WRAPPER` does not pre-empt the measurement.
+    let src = "fn inc(x: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) { x + 1u64 }\n\
+               fn apply(f: FnPtr[u64], x: u64) -> u64 eff() { let a = f(x); a + f(x + 1u64) }\n\
+               pub fn main() -> u64 eff() { apply(inc, 41u64) + apply(inc, 1u64) }\n";
+    let checked = run("check", "named-param", src);
     assert!(
-        t.contains("E5006/FNPTR_UNEXECUTED"),
-        "expected E5006/FNPTR_UNEXECUTED, got: {t}"
+        checked.status.success(),
+        "an indirect call is no longer accepted: {}",
+        text(&checked)
     );
+    let out = run("run", "named-param-run", src);
+    let t = text(&out);
+    assert!(out.status.success(), "it did not run: {t}");
+    assert!(t.trim().ends_with("90"), "expected 90 (85 + 5): {t}");
 }

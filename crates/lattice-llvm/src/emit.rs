@@ -3764,7 +3764,6 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                  diagnostic. Run it in the VM (`lat run`), or call the value where it is written \
                  (D-93)",
             );
-            return;
         }
         LirInstr::Const(lit, ty) => {
             let v = d("const");
