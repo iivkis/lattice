@@ -38,7 +38,8 @@ pub fn pow10(n: u32) -> u64 requires n <= 19 eff() cost(time <= 2 * (n + 1), wor
 // state is not integral beyond the loop counter, so the decrease obligation
 // cannot be stated for it yet (see stdlib/README.md).
 
-/// `0 + 1 + … + n`, as the running example of a counting loop's invariant.
+/// `0 + 1 + … + (n − 1)`, as the running example of a counting loop's invariant.
+/// The loop runs while `i < n`, so `n` itself is not added (`sum_to(10) = 45`).
 pub fn sum_to(n: u32) -> u64 eff() cost(time <= 4 * (n + 1), work <= 4 * (n + 1), mem = 0) {
     // `acc <= (2^32-1)*i` is preserved because the guard gives `i < n`.
     // It also bounds each checked addition by the `u64` endpoint.

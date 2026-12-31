@@ -272,10 +272,12 @@ pub fn main(cap: &Cap[stdio]) -> i64
 
 #[test]
 fn every_example_in_the_library_runs() {
-    // Each `#[example]` is a program with a documented answer: `main` returns 0
-    // when the claim holds. Running them is what makes §12.4's "example" mean
-    // something stronger than "it type checks" — the library is executable and
-    // its examples are true.
+    // Each example is a file under `examples/` whose header states the answer
+    // `main` returns (`//! expect: exit N`). `lat run` prints that answer, so the
+    // assertion is on the printed value, not on the exit status: a run always
+    // exits 0, so an exit-status check alone let a false example pass (D-131).
+    let examples_root = workspace().join("examples");
+    let examples_dir: &std::path::Path = &examples_root;
     let index =
         lattice_tool::stdlib_index::build(&workspace().join("stdlib")).expect("stdlib index");
     let entries: Vec<_> = index
@@ -302,8 +304,12 @@ fn every_example_in_the_library_runs() {
                 for entry in chunk {
                     let src = entry.example.clone().unwrap_or_default();
                     let name = entry.path().replace("::", "_");
+                    let file = lattice_tool::examples::file_for(examples_dir, &entry.path());
+                    let text = std::fs::read_to_string(&file).expect("example file");
+                    let expected = lattice_tool::examples::expectation(&text).expect("header");
                     let (code, stdout) = vm(&format!("example_{name}"), &src);
-                    tx.send((entry.path().to_string(), code, stdout)).unwrap();
+                    tx.send((entry.path().to_string(), code, stdout, expected))
+                        .unwrap();
                 }
             });
         }
@@ -315,8 +321,13 @@ fn every_example_in_the_library_runs() {
         entries.len(),
         "every example must be reported"
     );
-    for (path, code, stdout) in &results {
+    for (path, code, stdout, expected) in &results {
         assert_eq!(*code, 0, "`{path}` example does not run: {stdout}");
+        assert_eq!(
+            stdout,
+            &expected.to_string(),
+            "`{path}` answers `{stdout}`, its header says `expect: exit {expected}`"
+        );
     }
     let ran = results.len();
     assert!(ran >= 15, "expected the library's examples, ran {ran}");

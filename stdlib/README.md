@@ -92,12 +92,12 @@ weakening the measure or shipping library code that does not check — both wors
 than an honest gap.
 
 Conformance (§12.4/§16) requires every public item to have a reachable
-signature, an `#[example]` program and validated `cost`/`eff`. All three are now
+signature, an example program (a file under `examples/`) and validated `cost`/`eff`. All three are now
 measured by `lat audit-repo` (2026-12-27):
 
 * **signatures** — every public item is reachable by `GET_SIGNATURE` (`lat doc`,
   and `lat check` on the files themselves);
-* **examples** — 92 of 98 public functions carry an `#[example]` program, and all
+* **examples** — 92 of 98 public functions carry an example file under `examples/`, and all
   94 programs check **and run**: the library is linked into the program that names
   it, so each example is executed in the VM and must return its documented answer
   (`tests/stdlib_link.rs`; audit snapshot 2026-12-30). The six functions that
@@ -118,4 +118,4 @@ One contract was fixed on the way: `core::numeric::abs_diff` stated its result a
 `ret + (if a < b { a } else { b }) == (if a < b { b } else { a })`, which is
 outside the verifier's conjunctive linear fragment, so **no call site could
 discharge it** — the function was uncallable. It now states the linear facts the
-fragment can use, and its `#[example]` pins the exact value.
+fragment can use, and its example file pins the exact value.

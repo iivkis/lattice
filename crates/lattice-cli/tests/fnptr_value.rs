@@ -28,11 +28,11 @@
 //! (`E5006/FNPTR_CAPTURE_LEAVES_FRAME`) instead of being called with a frame it
 //! cannot build.
 //!
-//! The native backend refuses the indirect form outright
-//! (`E5006/UNSUPPORTED_OP`): a `FnPtr` type carries its result type and nothing
-//! about its parameters, so the VM checks the argument count when the word
-//! becomes known, and a native call could not — it would be undefined behaviour
-//! rather than a diagnostic. The tests below pin both halves.
+//! The native backend runs the indirect form too (D-93, option (b), native
+//! leg): a call through a `FnPtr` is an LLVM indirect call, emitted only when
+//! every function whose address is taken agrees with every call site. A program
+//! that does not agree is refused with `E5006/FNPTR_SIGNATURE` before any IR is
+//! written. The tests below pin both halves.
 //!
 //! The positive side is not decoration: `par_map` with a named function must keep
 //! working end to end, and a callable closure must return the same answer in the
@@ -162,32 +162,66 @@ fn a_fnptr_field_is_called_in_the_vm() {
     assert!(t.trim().ends_with("44"), "expected 44 (3 + 41): {t}");
 }
 
-/// The native backend refuses the indirect form rather than emitting a call it
-/// cannot check: the word's signature is not in the `FnPtr` type (D-93).
-#[test]
-fn native_refuses_the_indirect_call_by_name() {
-    let dir = lattice_tool::scratch::base().join(format!("lat-fnptr-{}", std::process::id()));
+/// Build `src` natively and run it: the exit code, or the build's own text.
+fn native_exit(name: &str, src: &str) -> Result<i32, String> {
+    let dir =
+        lattice_tool::scratch::base().join(format!("lat-fnptr-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let p = dir.join("native-refusal.lat");
-    std::fs::write(&p, PARAM_NAMED).unwrap();
-    let out = Command::new(BIN)
+    let src_path = dir.join(format!("{name}.lat"));
+    let exe = dir.join(format!("{name}.bin"));
+    std::fs::write(&src_path, src).unwrap();
+    let built = Command::new(BIN)
         .args([
             "build",
+            src_path.to_str().unwrap(),
             "--target",
             "llvm",
             "-o",
-            dir.join("native-refusal").to_str().unwrap(),
-            p.to_str().unwrap(),
+            exe.to_str().unwrap(),
         ])
         .output()
         .expect("run lat build");
-    let t = text(&out);
-    assert!(!out.status.success(), "native built an unchecked call: {t}");
+    if !built.status.success() {
+        return Err(text(&built));
+    }
+    let ran = Command::new(&exe).output().expect("run native");
+    Ok(ran.status.code().unwrap_or(-1))
+}
+
+/// The indirect call runs natively and agrees with the VM (D-93, native leg):
+/// `apply_twice(sq, 3)` is 101 in both executors, and the struct-field form is 44.
+#[test]
+fn the_indirect_call_runs_natively_and_agrees_with_the_vm() {
+    let vm = run("run", "native-param-vm", PARAM_NAMED);
+    assert!(vm.status.success(), "{}", text(&vm));
+    assert!(text(&vm).trim().ends_with("101"), "VM: {}", text(&vm));
+    assert_eq!(native_exit("native-param", PARAM_NAMED), Ok(101));
+    assert_eq!(native_exit("native-field", FIELD_RUNNABLE), Ok(44));
+}
+
+/// Two call sites with different signatures make the word's callee unknowable
+/// to a native call: `apply(one, …)` and `apply(pair, …)` pass a one- and a
+/// two-parameter function through the same `FnPtr[u64]` parameter. Native refuses
+/// the program by name rather than emitting an unchecked call.
+#[test]
+fn native_refuses_a_callee_no_call_site_agrees_with() {
+    let src = "pub fn pair(x: u64, y: u64) -> u64 { x + y }\n\
+               pub fn one(x: u64) -> u64 { x + 1u64 }\n\
+               pub fn apply(f: FnPtr[u64], x: u64) -> u64 {\n\
+               \x20 let a = f(x);\n\
+               \x20 let b = f(a);\n\
+               \x20 a + b\n\
+               }\n\
+               pub fn main() -> i64 { apply(one, 3u64) as i64 + apply(pair, 1u64) as i64 }\n";
+    let err = native_exit("native-mismatch", src).expect_err("native built an unchecked call");
     assert!(
-        t.contains("E5006/UNSUPPORTED_OP"),
-        "expected E5006/UNSUPPORTED_OP, got: {t}"
+        err.contains("E5006/FNPTR_SIGNATURE"),
+        "expected the signature refusal: {err}"
     );
-    assert!(t.contains("D-93"), "the refusal must name the record: {t}");
+    assert!(
+        err.contains("pair") && err.contains("D-93"),
+        "the refusal must name the callee and the record: {err}"
+    );
 }
 
 /// A closure literal called where it is written executes, and both executors

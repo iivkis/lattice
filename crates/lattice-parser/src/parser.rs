@@ -434,7 +434,21 @@ impl Parser {
                         break;
                     }
                 };
-                if !ATTRIBUTES.contains(&name.name.as_str())
+                if name.name == "example" {
+                    // D-131 Ф3: the example attribute is gone from the language.
+                    // Refused with the destination, not as an unknown word, so the
+                    // author knows where the program goes.
+                    self.diags.push(
+                        Diagnostic::new(
+                            ErrorCode::Parse,
+                            name.span,
+                            "`#[example(...)]` is not a language attribute (D-131): write the \
+                             program as `examples/<item path>.lat` with a `//! example:` header"
+                                .to_string(),
+                        )
+                        .with_subcode("UNKNOWN_ATTRIBUTE"),
+                    );
+                } else if !ATTRIBUTES.contains(&name.name.as_str())
                     && !DERIVE_FAMILY.contains(&name.name.as_str())
                 {
                     self.diags.push(
@@ -586,7 +600,7 @@ impl Parser {
         }
         let needs_str = matches!(
             name.name.as_str(),
-            "repr" | "export" | "header_sentinel" | "null_ptr" | "example"
+            "repr" | "export" | "header_sentinel" | "null_ptr"
         );
         if needs_str {
             let ok = args.iter().any(|a| {

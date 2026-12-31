@@ -37,7 +37,7 @@ pub fn last_digit(n: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) {
 /// disjunction, and one written with `if` a caller cannot instantiate at all: a
 /// call site has to discharge the callee's `ensures`, and a goal outside the
 /// fragment is `E2002/UNPROVABLE` there. It shipped that way, which made the
-/// function uncallable — its `#[example]` could not check. The example now pins
+/// function uncallable — its example file could not check. The example now pins
 /// the exact value on concrete inputs.
 pub fn abs_diff(a: u64, b: u64) -> u64 ensures ret <= a + b ensures ret + a >= b ensures ret + b >= a eff() cost(time <= 3, work <= 3, mem = 0) {
     if a < b {

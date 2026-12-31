@@ -573,7 +573,100 @@ fn emit_trap_helpers(e: &mut Emitter) {
 }
 
 /// Emit a whole program.
+/// Whether a value of this type is one LLVM passes as a single first-class
+/// value, so an indirect call can name its parameter list directly.
+fn first_class(t: &LirTy) -> bool {
+    matches!(
+        t,
+        LirTy::Bool
+            | LirTy::Int { .. }
+            | LirTy::Float { .. }
+            | LirTy::Ptr { .. }
+            | LirTy::Slice { .. }
+    )
+}
+
+/// The native proof obligation of D-93 (b). A `FnPtr` type carries its result
+/// type and nothing about its parameters, so an indirect call's signature is
+/// not in the word. The native backend therefore takes it from the call sites
+/// and demands that **every** function whose address is taken agrees with
+/// **every** such call site (a word can flow anywhere, so agreement must be
+/// global, not per use). A program that does not satisfy this is refused here,
+/// before any IR is written, rather than compiled into an unchecked call.
+fn check_fn_values(program: &LirProgram) -> Result<(), Diagnostic> {
+    let refuse = |message: String| {
+        Diagnostic::new(ErrorCode::Erasure, Span::dummy(), message).with_subcode("FNPTR_SIGNATURE")
+    };
+    let mut targets: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut arg_sigs: Vec<(Vec<LirTy>, Vec<LirTy>)> = Vec::new();
+    for f in &program.functions {
+        for r in &f.regions {
+            for ins in &r.instrs {
+                match ins {
+                    LirInstr::FnAddr { symbol, .. } => {
+                        targets.insert(symbol.as_str());
+                    }
+                    LirInstr::CallValue { args, rets, .. } => {
+                        let arg_tys: Vec<LirTy> = args.iter().map(|(_, t)| t.clone()).collect();
+                        if !arg_sigs.iter().any(|(a, r)| *a == arg_tys && r == rets) {
+                            arg_sigs.push((arg_tys, rets.clone()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    // No indirect call: a function whose address is taken is just a word, and
+    // nothing can read it, so there is no signature to agree on.
+    if arg_sigs.is_empty() {
+        return Ok(());
+    }
+    if targets.is_empty() {
+        return Err(refuse(
+            "a call through a `FnPtr` value has no function whose address is taken in this \
+             program, so the callee of the call cannot be determined (D-93)"
+                .into(),
+        ));
+    }
+    for (args, rets) in &arg_sigs {
+        if !args.iter().all(first_class) || !rets.iter().all(first_class) || rets.len() > 1 {
+            return Err(refuse(
+                "a call through a `FnPtr` value passes or returns a value that is not a single \
+                 machine value (aggregates and units have no native indirect form yet, D-93)"
+                    .into(),
+            ));
+        }
+    }
+    for name in &targets {
+        let Some(f) = program.functions.iter().find(|f| f.name == *name) else {
+            return Err(refuse(format!(
+                "the address of `{name}` is taken but no such function is compiled (D-93)"
+            )));
+        };
+        if f.is_poll {
+            return Err(refuse(format!(
+                "`{name}` is a segmented function; its address cannot be called natively yet (D-93)"
+            )));
+        }
+        let params: Vec<LirTy> = f.params.iter().map(|(_, t)| t.clone()).collect();
+        for (args, rets) in &arg_sigs {
+            if *args != params || *rets != f.rets {
+                return Err(refuse(format!(
+                    "`{name}` is passed as a value, but a call through a value in this program \
+                     has the signature ({}) -> ({}), which it does not have; the native call \
+                     would be undefined behaviour (D-93)",
+                    args.iter().map(ir_ty).collect::<Vec<_>>().join(", "),
+                    rets.iter().map(ir_ty).collect::<Vec<_>>().join(", "),
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> Result<String, Diagnostic> {
+    check_fn_values(program)?;
     let internal_returns = program
         .functions
         .iter()
@@ -3751,19 +3844,40 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
         None => format!("%{n}_tmp{temporary}"),
     };
     match ins {
-        // An indirect call is executed by the VM, which checks the callee's
-        // arity at the moment of the call. Native has no such check — a call
-        // through a word whose signature is not in the type would be undefined
-        // behaviour, not a diagnostic — so the backend refuses the program
-        // instead of compiling a call it cannot make safe (D-93).
-        LirInstr::CallValue { .. } | LirInstr::FnAddr { .. } => {
-            e.fail(
-                "an indirect call (`FnPtr` value called where it arrives) has no native executor \
-                 yet: the callee word's signature is not part of the `FnPtr` type, so a native \
-                 call could not be checked and would be undefined behaviour rather than a \
-                 diagnostic. Run it in the VM (`lat run`), or call the value where it is written \
-                 (D-93)",
-            );
+        // D-93 option (b), native leg. A `FnPtr` word is the function's address
+        // (`ptrtoint`), and a call through it is an LLVM indirect call whose
+        // type is the call site's own argument and result types. That type is
+        // only sound because `check_fn_values` proved, for the whole program,
+        // that every function whose address is taken has exactly this
+        // signature; a mismatching program is refused before emission.
+        LirInstr::FnAddr { symbol, ty } => {
+            let v = d("fn_addr");
+            let sym = e.symbol(symbol);
+            let _ = writeln!(e.out, "  {v} = ptrtoint ptr @{sym} to {}", ir_ty(ty));
+            if let Some(dst) = dst {
+                e.types.insert(dst, ty.clone());
+            }
+        }
+        LirInstr::CallValue { callee, args, rets } => {
+            let fp = format!("%fp{tag}");
+            let _ = writeln!(e.out, "  {fp} = inttoptr i64 %v{callee} to ptr");
+            let a: Vec<String> = args
+                .iter()
+                .map(|(x, ty)| format!("{} %v{x}", ir_ty(ty)))
+                .collect();
+            match rets.as_slice() {
+                [] => {
+                    let _ = writeln!(e.out, "  call void {fp}({})", a.join(", "));
+                }
+                [ret] => {
+                    let v = d("call_value");
+                    if let Some(dst) = dst {
+                        e.types.insert(dst, ret.clone());
+                    }
+                    let _ = writeln!(e.out, "  {v} = call {} {fp}({})", ir_ty(ret), a.join(", "));
+                }
+                _ => e.fail("an indirect call with several results has no native form yet"),
+            }
         }
         LirInstr::Const(lit, ty) => {
             let v = d("const");

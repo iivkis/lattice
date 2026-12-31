@@ -7,8 +7,11 @@ use std::ser::binary::{
 #[derive(Serialize, Deserialize, Free)]
 pub struct Point { x: u64, y: u64 }
 pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 64, work <= 64, mem <= 256) {
-    let raw: Arr[u8, 2] = [0u8, 0u8];
-    let input = &raw[0u64..2u64];
+    // One byte is a truncated `Point`: `x` decodes, `y` has no byte left
+    // (`UnexpectedEnd`), so the answer is `Err`. Two zero bytes would be a valid
+    // varint encoding of `Point { x: 0, y: 0 }`, not an error.
+    let raw: Arr[u8, 1] = [0u8];
+    let input = &raw[0u64..1u64];
     let r: Result[own Point, BinaryError] = from_bytes(input);
     match r {
         Ok(p) => {

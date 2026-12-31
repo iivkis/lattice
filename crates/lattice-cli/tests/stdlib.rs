@@ -32,7 +32,7 @@ fn stdout(o: &Output) -> String {
 ///   `recv`/`send` suspend, which is legal solely inside a segmented
 ///   entry, and a library file contains no spawn sites to segment them
 ///   — by design (§8: only entries and spawn targets segment). The
-///   bodies are checked where they are legal: the `#[example]` programs
+///   bodies are checked where they are legal: the example programs
 ///   spawn them (audit + `stdlib_link`), and `reactor_driver` runs them
 ///   on the fake reactor and both native backends.
 const STANDALONE_CHECK_EXEMPT: &[&str] = &["net.lat"];

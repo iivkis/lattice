@@ -1344,7 +1344,6 @@ pub const ATTRIBUTES: &[&str] = &[
     "null_ptr",
     "c_len",
     "out",
-    "example",
     "builtin",
     // `#[provider(k)]` on a trait: the trait is the provider trait of capability
     // kind `k` (`docs/design/TESTABILITY.md` §2a). The name is declared rather than

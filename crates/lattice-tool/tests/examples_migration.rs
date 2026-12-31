@@ -1,29 +1,50 @@
-//! D-131 Ф1 migration guard: stdlib examples are files under `examples/`, not
-//! raw strings inside `#[example(...)]` attributes.
+//! D-131 end state: the library's examples are files under `examples/`, and the
+//! language has no inline `#[example]` attribute left to write them in.
 //!
-//! Set `LAT_EXTRACT_EXAMPLES=1` once to run the byte-safe extractor over the
-//! stdlib; the normal test asserts the migrated state is complete and that
-//! re-running the extractor is a no-op.
+//! The extractor that moved them is gone — it had done its one job, and keeping
+//! it would keep a second way to write an example alive. What remains is the
+//! guard: no inline attribute in the library sources, every example file names
+//! the item it mirrors, and the index reads them all.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-fn workspace() -> &'static Path {
+fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .parent()
         .unwrap()
+        .to_path_buf()
+}
+
+fn lat_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            lat_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "lat") {
+            out.push(path);
+        }
+    }
 }
 
 #[test]
-fn stdlib_examples_are_files_with_checked_headers() {
-    let stdlib = workspace().join("stdlib");
-    let examples = workspace().join("examples");
-    if std::env::var_os("LAT_EXTRACT_EXAMPLES").is_some() {
-        let moved =
-            lattice_tool::examples::extract(&stdlib, &examples).expect("extract stdlib examples");
-        assert!(moved > 0, "no inline examples left to extract");
+fn the_library_has_no_inline_examples_and_every_example_file_is_bound() {
+    let root = workspace();
+    let stdlib = root.join("stdlib");
+    let examples = root.join("examples");
+
+    let mut sources = Vec::new();
+    lat_files(&stdlib, &mut sources);
+    for file in &sources {
+        let text = std::fs::read_to_string(file).unwrap();
+        assert!(
+            !text.contains("#[example("),
+            "{} still carries an inline `#[example]`; the program belongs in examples/",
+            file.display()
+        );
     }
+
     let index = lattice_tool::stdlib_index::build(&stdlib).expect("stdlib index");
     let mut checked = 0usize;
     for entry in index.entries.iter().filter(|e| e.example.is_some()) {
@@ -34,10 +55,5 @@ fn stdlib_examples_are_files_with_checked_headers() {
     assert!(
         checked >= 90,
         "expected the library's example files, got {checked}"
-    );
-    assert_eq!(
-        lattice_tool::examples::extract(&stdlib, &examples).expect("idempotent extract"),
-        0,
-        "an inline #[example] remained in stdlib"
     );
 }
