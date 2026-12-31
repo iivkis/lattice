@@ -211,8 +211,8 @@ if [ "${1:-}" = "--smoke" ]; then
 fi
 
 # Rule (2026-12-31): the heavy profiles are CI's job. Locally only the light
-# tiers run — `--smoke` (8 s cold, 0 s cached) or a single test file — because a
-# full run costs 186 s warm and 264 s cold on this sandbox (D-137, D-138), and a
+# tiers run — `--smoke` (9 s cold, 0 s cached) or a single test file — because a
+# full run measured 186 s warm and 264 s cold here before D-138/D-137, and a
 # prompt that waits three minutes is a prompt that gets skipped. CI runs the
 # whole thing itself (`.github/workflows/ci.yml`): `scripts/test-parallel.sh`,
 # one build and then the test binaries in a pool of workers, so nothing is lost
@@ -221,8 +221,8 @@ fi
 #   bash scripts/gates.sh --smoke               # the local tier
 #   GATES_FULL=1 bash scripts/gates.sh          # override, deliberately
 if [ "${CI:-}" = "" ] && [ "${GATES_FULL:-0}" != 1 ]; then
-    echo "gates: the $( [ "$quick" = 1 ] && echo '`--quick`' || echo 'full' ) profile is CI's job — it measured 186 s warm, 264 s cold here." >&2
-    echo "       locally: bash scripts/gates.sh --smoke   (8 s cold, 0 s if nothing changed)" >&2
+    echo "gates: the $( [ "$quick" = 1 ] && echo '`--quick`' || echo 'full' ) profile is CI's job — it measured 186 s warm, 264 s cold here before D-138/D-137." >&2
+    echo "       locally: bash scripts/gates.sh --smoke   (9 s cold, 0 s if nothing changed)" >&2
     echo "       one file: cargo test --offline -p lattice-cli --test places   (1.2 s)" >&2
     echo "       override: GATES_FULL=1 bash scripts/gates.sh" >&2
     exit 2
@@ -363,10 +363,11 @@ fi
 if [ "$quick" -eq 0 ]; then
     # `cargo test` runs test **binaries** one at a time and only parallelises the
     # tests inside one binary, so this step used to sum the long poles instead of
-    # overlapping them: `reactor_driver` is 26 s of wall time and 4 s of CPU
-    # (10 000 loopback connections), `cli` uses 1.5 cores. `test-parallel.sh`
-    # builds every target once and then runs the binaries on a pool — 115 s
-    # serial vs 79 s with four at a time on the 2-core sandbox (2026-12-31).
+    # overlapping them: `reactor_driver` waits on loopback sockets (2 000
+    # partial-header connections after D-138, was 10 000), while `cli` and
+    # `stdlib_link` spawn many short `lat` processes. `test-parallel.sh` builds
+    # every target once and then runs the binaries on a pool — 118 targets in
+    # 71.3 s on CI after D-138 (52931524715), 74.6 s before it.
     run_slow "workspace tests" bash scripts/test-parallel.sh
 fi
 

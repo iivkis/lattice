@@ -178,9 +178,11 @@ LAT_CLANG=gcc lat check program.lat      # или export LAT_CLANG=cc
 `scripts/gates.sh` отказывается запускать шаг с лимитом больше
 `GATE_CEILING=300`, у job'а CI стоит `timeout-minutes: 5` с `timeout 300` внутри
 шага тестов, а снаружи правило такое же — ждать CI дольше пяти минут
-бессмысленно. Замер 2026-12-31: job **238 с** при последовательном `cargo test`
-(шаг тестов 202–203 с) и шаг тестов **169–180 с** после перехода на
-`scripts/test-parallel.sh` (пул `2 × cores`, прогон 74–78 с).
+бессмысленно. История замеров 2026-12-31: job **238 с** при последовательном
+`cargo test` (шаг тестов 202–203 с), затем **169–180 с** после перехода на
+`scripts/test-parallel.sh` (пул `2 × cores`, прогон 74–78 с), и после закрытия
+D-138/D-137 — job **234 с**, шаг `test-parallel` **71.3 с** при холодном
+sccache (прогон 52931524715; `lat audit-repo` 14.65 → 8.14 с на двух ядрах).
 Замеренный худший случай — холодный `cargo test --workspace --all-targets`:
 при `opt-level = 0` это было 87 с `rustc` плюс 64 с исполнения, то есть
 **151 с** на железе автора; при `opt-level = 1` в песочнице 2026-12-30 —
@@ -236,24 +238,26 @@ has type `X`, but `Y` is declared» там, где тип только что п
 - `lat run prog.lat` и `lat build prog.lat --target llvm -o prog.bin` — одна
   программа в двух исполнителях; `LAT_JIT=0` убирает третий;
 **Правило локального прогона (2026-12-31): тяжёлое — только на CI.** Локально
-разрешены только лёгкие проверки до 5–10 с: `scripts/gates.sh --smoke` (8 с
+разрешены только лёгкие проверки до 5–10 с: `scripts/gates.sh --smoke` (9 с
 холодным, 0 с если дерево не менялось) и один тестовый файл
-(`cargo test -p … --test …`, 0.2–1.2 с). Полный профиль `scripts/gates.sh`
-(186 с тёплым, 264 с холодным) и `--quick` (30 с) запускает CI — он и запускает
+(`cargo test -p … --test …`, 0.2–4.5 с). Полный профиль `scripts/gates.sh`
+(186 с тёплым, 264 с холодным до D-138/D-137) и `--quick` (30 с) запускает CI —
+он и запускает
 `scripts/test-parallel.sh` сам (`.github/workflows/ci.yml`): одна сборка, затем
 бинарники тестов в пуле потоков, поэтому локально ничего не теряется. Скрипт это правило проверяет: без `CI` и без
 `GATES_FULL=1` тяжёлый профиль отказывается стартовать и печатает, чем его
 заменить.
 
-- `bash scripts/gates.sh --smoke` — **уровень для пинка** (**8 с** холодным,
+- `bash scripts/gates.sh --smoke` — **уровень для пинка** (**9 с** холодным,
   **0 с** если дерево не менялось — кэш по хешу `crates/**`; замер 2026-12-31 в
   песочнице): unit-тесты всех крейтов, бухгалтерия гейта
   (`docs`, `deviations`, `subcodes`), по одному инварианту на область (`places`,
   `buffers`, `par`, `fnptr_value`, `cost_bound`), fmt и один сьют `lat test`.
-  Он говорит, что *не* покрывает: `cli` 21.9 с, `reactor_driver` 15.7 с, `sim_fs`
-  14.5 с, `cli_inventory` 11.9 с, `stdlib_link` 10.3 с, остальные 112
-  бинарников 44 с, clippy 11 с, `audit-repo` 12 с, conformance и
-  `lat test --suite all` 45 с (`scripts/smoke.sh --list` печатает этот список).
+  Он говорит, что *не* покрывает: пять длинных столбов (`cli`,
+  `reactor_driver`, `sim_fs`, `cli_inventory`, `stdlib_link` — после D-138
+  вместе ~27 с вместо 75 с), остальные 112 бинарников, clippy, `audit-repo`,
+  conformance и `lat test --suite all` (`scripts/smoke.sh --list` печатает
+  этот список).
   Кэш отключается `SMOKE_CACHE=0`; провал никогда не кэшируется;
 - `bash scripts/gates.sh --quick` — дешёвое подмножество (~30 с): build, fmt,
   clippy, unit-тесты VM, `audit-repo`, `native-check.sh`, `cross-check.sh`,

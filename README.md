@@ -115,10 +115,15 @@ workflow enforces `RUSTFLAGS=-D warnings`; the native script checks what the hos
 toolchain can actually do.
 
 The test step is **one build, then the test binaries in a pool** — `2 × cores`
-of them at once, the ones that mostly wait first (`reactor_driver` spends 26 s
-waiting on loopback sockets for 4 s of CPU). Measured 2026-12-31: `cargo test`
-runs the binaries one at a time, and that step was **202–203 s** of a **238 s**
-job; with the pool it is **169–180 s**, of which the run itself is **74–78 s**.
+of them at once, the ones that mostly wait first (`reactor_driver` waits on
+loopback sockets: 2 000 partial-header connections after D-138, was 10 000).
+Measured 2026-12-31: `cargo test` runs the binaries one at a time, and that step
+was **202–203 s** of a **238 s** job; with the pool it became **169–180 s**, of
+which the run itself was **74–78 s**. After D-138 cut the five long poles
+(consolidated fixtures, one cached audit instead of three, parallel stdlib
+examples and a loopback wait between backend restarts), the same cold-sccache
+step runs **118 targets in 71.3 s** (run 52931524715) and `lat audit-repo` on
+two cores dropped **14.65 s → 8.14 s** with identical verdicts.
 
 `target/` cannot be cached here (a fresh checkout stamps every source with a new
 mtime and cargo compares mtimes, so a restored `target/` is dirty by
