@@ -1,13 +1,9 @@
 // E3003: an assignment replaces a live own binding (the old value is dropped
 // without being consumed).
-pub fn overwrite(reg: own Region) -> u64
-  requires true
-  ensures true
-  eff() cost(time <= 8, work <= 8, mem = 0)
-{
-  let mut r = reg;
-  let other = alloc(64);
-  r = other;
-  let n = 1;
-  n
+pub fn overwrite(reg: own Region) -> u64 requires true ensures true eff() cost(time <= 8, work <= 8, mem = 0) {
+    let mut r = reg;
+    let other = alloc(64);
+    r = other;
+    let n = 1;
+    n
 }

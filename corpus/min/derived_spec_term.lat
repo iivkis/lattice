@@ -1,6 +1,2 @@
 // `old(..)` is a specification, not something a body can return.
-pub fn f(x: u64) -> ret: u64
-  requires true
-  ensures ret == old(x)
-  eff() cost(time <= 1, work <= 1, mem = 0)
-derived;
+pub fn f(x: u64) -> ret: u64 requires true ensures ret == old(x) eff() cost(time <= 1, work <= 1, mem = 0) derived;

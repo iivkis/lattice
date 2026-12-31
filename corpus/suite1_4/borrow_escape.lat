@@ -1,20 +1,11 @@
 // Borrow/reuse positive: `take(&s)` and `s.len()` borrow, and neither
 // consumes `s`. This fixture does not exercise an escape after consumption.
-pub fn take(s: &Str) -> u64
-  requires true
-  ensures true
-  eff() cost(time <= 8, work <= 8, mem = 0)
-{
-  s.len()
+pub fn take(s: &Str) -> u64 requires true ensures true eff() cost(time <= 8, work <= 8, mem = 0) {
+    s.len()
 }
-
-pub fn escape() -> u64
-  requires true
-  ensures true
-  eff() cost(time <= 8, work <= 8, mem = 0)
-{
-  let s = Str::new();
-  let r = take(&s);
-  let n = s.len();
-  r + n
+pub fn escape() -> u64 requires true ensures true eff() cost(time <= 8, work <= 8, mem = 0) {
+    let s = Str::new();
+    let r = take(&s);
+    let n = s.len();
+    r + n
 }

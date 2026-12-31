@@ -1,7 +1,2 @@
 // Two definitions are two candidate bodies; choosing one would be a guess.
-pub fn f(x: u64) -> ret: u64
-  requires true
-  ensures ret == x
-  ensures ret == x + 1u64
-  eff() cost(time <= 1, work <= 1, mem = 0)
-derived;
+pub fn f(x: u64) -> ret: u64 requires true ensures ret == x ensures ret == x + 1u64 eff() cost(time <= 1, work <= 1, mem = 0) derived;

@@ -1,12 +1,8 @@
 // `move` captures by value; the closure is `FnOnce` here because the captured
 // value is consumed inside it.
-pub fn consume(n: u64) -> u64
-  requires true
-  ensures true
-  eff() cost(time <= 8, work <= 8, mem = 0)
-{
-  let f = move |x: u64| x + n;
-  let a = f(n);
-  let b = f(n + 1);
-  a + b
+pub fn consume(n: u64) -> u64 requires true ensures true eff() cost(time <= 8, work <= 8, mem = 0) {
+    let f = move | x: u64 | x + n;
+    let a = f(n);
+    let b = f(n + 1);
+    a + b
 }

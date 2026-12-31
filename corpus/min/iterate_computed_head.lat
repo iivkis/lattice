@@ -1,20 +1,15 @@
 // A computed collection head is refused (D-119 Block 6): the desugar
 // re-reads the head each iteration, so `for x in make()` would re-evaluate
 // the call. Bind the collection with `let` first.
-pub fn make() -> own Vec[u8]
-  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
-{
-  let mut v: own Vec[u8] = Vec::new();
-  v.push(1u8);
-  v
+pub fn make() -> own Vec[u8] eff() cost(time <= 4096, work <= 4096, mem <= 4096) {
+    let mut v: own Vec[u8] = Vec::new();
+    v.push(1u8);
+    v
 }
-
-pub fn probe() -> u64
-  eff() cost(time <= 65536, work <= 65536, mem <= 65536)
-{
-  let mut s: u64 = 0;
-  for x in make() {
-    s = s + x as u64;
-  }
-  s
+pub fn probe() -> u64 eff() cost(time <= 65536, work <= 65536, mem <= 65536) {
+    let mut s: u64 = 0;
+    for x in make() {
+        s = s + x as u64;
+    }
+    s
 }

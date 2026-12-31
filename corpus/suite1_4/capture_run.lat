@@ -5,26 +5,16 @@
 // `twice` captures by reference (the closure is `Fn`), `consume` captures by
 // value (`move`). Each returns the same 21 for an input of 5:
 // `f(5) + f(6)`.
-pub fn twice(n: u64) -> u64
-  requires true
-  ensures true
-  eff() cost(time <= 8, work <= 8, mem = 0)
-{
-  let f = |x: u64| x + n;
-  f(n) + f(n + 1)
+pub fn twice(n: u64) -> u64 requires true ensures true eff() cost(time <= 8, work <= 8, mem = 0) {
+    let f = | x: u64 | x + n;
+    f(n) + f(n + 1)
 }
-
-pub fn consume(n: u64) -> u64
-  requires true
-  ensures true
-  eff() cost(time <= 8, work <= 8, mem = 0)
-{
-  let f = move |x: u64| x + n;
-  let a = f(n);
-  let b = f(n + 1);
-  a + b
+pub fn consume(n: u64) -> u64 requires true ensures true eff() cost(time <= 8, work <= 8, mem = 0) {
+    let f = move | x: u64 | x + n;
+    let a = f(n);
+    let b = f(n + 1);
+    a + b
 }
-
 pub fn main(n: u64) -> i64 {
-  (twice(n) + consume(n)) as i64
+    (twice(n) + consume(n)) as i64
 }
