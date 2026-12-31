@@ -2,6 +2,9 @@
 # The workspace tests, with the test *binaries* run in parallel.
 #
 #   scripts/test-parallel.sh                 # everything, jobs = cores
+#
+# Heavy by construction (97 s cold, 6 s when every verdict is cached): CI runs it
+# (`ci.yml`), locally `scripts/gates.sh --smoke` is the sanctioned tier (D-137).
 #   LAT_TEST_JOBS=4 scripts/test-parallel.sh # more binaries at once
 #   LAT_TEST_THREADS=1 scripts/test-parallel.sh
 #   scripts/test-parallel.sh --list          # print the plan, run nothing
@@ -43,9 +46,11 @@ export PATH="$HOME/.local/bin:$PATH"
 jobs=${LAT_TEST_JOBS:-}
 threads=${LAT_TEST_THREADS:-}
 list_only=0
+clear_cache=0
 for arg in "$@"; do
     case "$arg" in
         --list) list_only=1 ;;
+        --clear-cache) clear_cache=1 ;;
         --jobs=*) jobs=${arg#--jobs=} ;;
         --threads=*) threads=${arg#--threads=} ;;
         *) echo "test-parallel: unknown argument \`$arg\`" >&2; exit 2 ;;
@@ -61,6 +66,26 @@ cores=$(nproc 2>/dev/null || echo 2)
 jobs=${jobs:-$((cores * 2))}
 threads=${threads:-1}
 per_target_timeout=${LAT_TEST_TIMEOUT:-240}
+
+# The verdict cache (D-137). A target's result depends on the bytes of its
+# executable and on how it is invoked — nothing else: the compiler, the fixtures
+# and the tests are all *inside* that binary, so its hash is the whole input. A
+# target whose exact binary already passed is skipped; a failure is never
+# cached, so a red test always runs again.
+#
+# What this buys, and what it does not: a rerun with no edits costs ~1 s instead
+# of ~97 s (the frequent "did that flake?" run, and the whole gate when nothing
+# changed). It buys **nothing** after an edit to a compiler crate: every binary
+# is relinked, every hash changes, everything runs. The lever for that case is
+# the build profile (`debug = "line-tables-only"`, 74 s -> 17 s) and less work,
+# not a cache.
+#
+#   LAT_TEST_CACHE=0 scripts/test-parallel.sh     # no cache at all
+#   scripts/test-parallel.sh --clear-cache        # forget every verdict
+cache_on=${LAT_TEST_CACHE:-1}
+cache_dir=${LAT_TEST_CACHE_DIR:-$root/target/test-cache}
+[ "$clear_cache" = 1 ] && rm -rf "$cache_dir"
+mkdir -p "$cache_dir" 2>/dev/null || cache_on=0
 
 # One build, one list. `--message-format=json` is how Cargo names the binaries it
 # just built; the text output would have to be scraped and differs between
@@ -112,13 +137,25 @@ fi
 # `wait -n` keeps exactly `jobs` of them alive.
 run_one() {
     local name=$1 exe=$2 dir=$3
-    local start end
+    local start end key=""
     start=$(date +%s.%N)
+    if [ "$cache_on" = 1 ]; then
+        key=$( { sha256sum <"$exe"; printf '%s %s %s\n' "$threads" "$dir" "${LAT_TEST_CACHE_TAG:-}"; } \
+                | sha256sum | cut -d' ' -f1 )
+        if [ -f "$cache_dir/$key" ]; then
+            printf '0\n' >"$log/$name.code"
+            awk -v n="$name" 'BEGIN { printf "%7.2fs  %-28s %s\n", 0, n, "cached" }'
+            return
+        fi
+    fi
     ( cd "$dir" && timeout "$per_target_timeout" "$exe" --test-threads "$threads" ) \
         >"$log/$name.out" 2>&1
     local code=$?
     end=$(date +%s.%N)
     printf '%s\n' "$code" >"$log/$name.code"
+    if [ -n "$key" ] && [ "$code" = 0 ]; then
+        : >"$cache_dir/$key"
+    fi
     awk -v s="$start" -v e="$end" -v n="$name" -v c="$code" \
         'BEGIN { printf "%7.2fs  %-28s %s\n", e - s, n, (c == 0 ? "ok" : "FAILED " c) }'
 }

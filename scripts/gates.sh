@@ -210,6 +210,23 @@ if [ "${1:-}" = "--smoke" ]; then
     exec bash "$(dirname "$0")/smoke.sh" "${@:2}"
 fi
 
+# Rule (2026-12-31): the heavy profiles are CI's job. Locally only the light
+# tiers run — `--smoke` (8 s cold, 0 s cached) or a single test file — because a
+# full run costs 186 s warm and 264 s cold on this sandbox (D-137, D-138), and a
+# prompt that waits three minutes is a prompt that gets skipped. CI runs
+# `cargo test --workspace --all-targets` itself (`.github/workflows/ci.yml`),
+# so nothing is lost by keeping the heavy profile off the laptop.
+#
+#   bash scripts/gates.sh --smoke               # the local tier
+#   GATES_FULL=1 bash scripts/gates.sh          # override, deliberately
+if [ "${CI:-}" = "" ] && [ "${GATES_FULL:-0}" != 1 ]; then
+    echo "gates: the $( [ "$quick" = 1 ] && echo '`--quick`' || echo 'full' ) profile is CI's job — it measured 186 s warm, 264 s cold here." >&2
+    echo "       locally: bash scripts/gates.sh --smoke   (8 s cold, 0 s if nothing changed)" >&2
+    echo "       one file: cargo test --offline -p lattice-cli --test places   (1.2 s)" >&2
+    echo "       override: GATES_FULL=1 bash scripts/gates.sh" >&2
+    exit 2
+fi
+
 lat=target/debug/lat
 pass=0
 fail=0

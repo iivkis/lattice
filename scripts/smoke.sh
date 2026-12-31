@@ -71,6 +71,25 @@ if [ "$list" -eq 1 ]; then
     exit 0
 fi
 
+# The tier's own verdict cache, one level coarser than `test-parallel.sh`'s:
+# every input of every step is Rust source (`crates/**`, the manifests), so the
+# hash of that tree is the whole key. A rerun with no edits answers in ~1 s;
+# any edit to any crate invalidates it, which is exactly right — the tier's steps
+# link the crates that changed.
+cache_on=${SMOKE_CACHE:-1}
+cache_dir="$root/target/smoke-cache"
+mkdir -p "$cache_dir" 2>/dev/null || cache_on=0
+if [ "$cache_on" = 1 ]; then
+    key=$( { find crates -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -print0 2>/dev/null \
+               | sort -z | xargs -0 cat 2>/dev/null
+             cat Cargo.toml Cargo.lock 2>/dev/null; } | sha256sum | cut -d' ' -f1 )
+    if [ -f "$cache_dir/$key" ]; then
+        echo "smoke: everything already passed for this tree ($key); nothing to run"
+        echo "       SMOKE_CACHE=0 scripts/smoke.sh   # force a run"
+        exit 0
+    fi
+fi
+
 passed=0
 failed=0
 rows=()
@@ -82,6 +101,20 @@ run() {
     if "$@" >"/tmp/smoke-$name.log" 2>&1; then
         status=ok
         passed=$((passed + 1))
+    elif grep -q "self-contained linker" "/tmp/smoke-$name.log" 2>/dev/null; then
+        # The npm toolchain ships no self-contained linker and says so; AGENTS.md
+        # documents the flags. Retrying once with them turns "the environment is
+        # wrong" into a pass instead of four red rows that look like code
+        # failures (the same hint `gates.sh` prints).
+        echo "    ($name: retrying with the documented linker flags)" >&2
+        if RUSTFLAGS="${RUSTFLAGS:--C link-self-contained=no -C link-arg=-fuse-ld=bfd}" \
+            "$@" >>"/tmp/smoke-$name.log" 2>&1; then
+            status=ok
+            passed=$((passed + 1))
+        else
+            status=FAILED
+            failed=$((failed + 1))
+        fi
     else
         status=FAILED
         failed=$((failed + 1))
@@ -124,4 +157,7 @@ run "lat test" ./target/debug/lat test --suite 1
 end_all=$(date +%s)
 echo
 echo "passed=$passed failed=$failed wall=$((end_all - start_all))s"
+if [ "$failed" -eq 0 ] && [ "$cache_on" = 1 ]; then
+    : >"$cache_dir/$key"
+fi
 [ "$failed" -eq 0 ]

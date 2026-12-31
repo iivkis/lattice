@@ -52,3 +52,15 @@ lattice-tool = { path = "crates/lattice-tool" }
 # assertion behavior do not change with the level.
 [profile.dev]
 opt-level = 1
+# `line-tables-only`, not the default `2`. Measured 2026-12-31 on the 2-core
+# sandbox after touching `lattice-expand`: rebuilding and relinking the 119 test
+# targets took **74 s** with full debuginfo, **17 s** with line tables only and
+# 13 s with none. Line tables are what a failing test and a `RUST_BACKTRACE=1`
+# panic actually need (file:line per frame); local variables and inline records
+# were the other 57 s. A session that needs them asks for them:
+#
+#   CARGO_PROFILE_DEV_DEBUG=2 cargo test --offline -p lattice-cli --test places
+#
+# Switching the value costs one rebuild of the profile (~75 s), which is why the
+# number lives here and not in a per-run environment variable.
+debug = "line-tables-only"
