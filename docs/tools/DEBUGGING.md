@@ -49,6 +49,26 @@ Configuration switches print no debug output; they choose behavior:
 | `LAT_OFFLINE` | `1`: package fetching attempts no network (§1.3.8), like `--offline` | `lattice-cli` (pkg) |
 | `LAT_SCRATCH` | overrides the scratch base directory (`lattice_tool::scratch::base()`); unset = `$TMPDIR`, else `/tmp` | `lattice-tool` |
 | `LAT_SUITE_JOBS` | parallel workers for `lat test --suite all` (default: number of cores; `1` restores strict order) | `lattice-cli` |
+| `LAT_STEPS` | the VM's step ceiling for one `lat run` frame: unset = 10 000 000, a number = that many LIR steps, `0` = no ceiling (`DEVIATIONS.md` D-136) | `lattice-vm` |
+| `LAT_ARENA` | bytes the VM arena may reach: unset = 8 MiB, a number = that many bytes, `0` = the largest block the `u32` pointer space names (`DEVIATIONS.md` D-136) | `lattice-vm` |
+
+The two ceilings are **policy, not semantics**: the step counter exists so a
+non-terminating program answers `E4005/VM: step budget exhausted` instead of
+hanging the gate that ran it, and the arena cap turns "this run needs more memory"
+into `E5005/VM: arena exhausted` instead of an out-of-memory kill. Neither is part
+of `cost`: the algebra counts weighted operations, the counter counts LIR steps
+(`DEVIATIONS.md` D-136). Raising them is a measurement decision —
+
+```bash
+LAT_STEPS=0 lat run search.lat --arg 9000000        # no step ceiling
+LAT_ARENA=0 LAT_STEPS=0 lat run grow.lat --arg 3000000   # 24 MiB of lanes, no cap
+LAT_STEPS=2000000 lat run probe.lat                  # a tight ceiling on purpose
+```
+
+An unparsable value (`LAT_STEPS=1e9`, empty, negative) keeps the default: a typo
+must not be read as "unlimited". The arena's real ceiling is the `u32` block
+offset, so `LAT_ARENA=0` means 4 GiB, not infinity; the step counter's is
+`u64::MAX`, which no run reaches.
 
 A dump is a debugging aid, not evidence: §16 conformance is measured by
 `lat conformance`, and these switches cannot change its verdict.

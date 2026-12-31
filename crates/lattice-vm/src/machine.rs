@@ -1347,8 +1347,8 @@ impl<'p> Machine<'p> {
         let jit_smart = jit_on && !jit_eager;
         let mut machine = Machine {
             program,
-            arena: Arena::new(crate::ARENA_BYTES),
-            budget: 10_000_000,
+            arena: Arena::new(crate::arena_bytes()),
+            budget: crate::step_budget(),
             steps: 0,
             depth: 0,
             runtime: Box::new(NoRuntime),
