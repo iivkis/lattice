@@ -432,9 +432,11 @@ impl FastPlan {
     }
 }
 
-/// The generator's spelling of an operation. Shifts answer `None`: their three
-/// cases (in range, past the width, past 128) are not emitted yet, so a region
-/// with one is interpreted.
+/// The generator's spelling of an operation.
+///
+/// Every operation has one: the shifts were the last two, and they are emitted
+/// with the interpreter's three cases (in the lane, past it, past 128) rather than
+/// with the machine's six-bit-masked count (`docs/perf/JIT.md` §7.2, D-100).
 fn jit_kind(kind: IntOp) -> Option<lattice_jit::BinKind> {
     use lattice_jit::BinKind;
     Some(match kind {
@@ -449,7 +451,8 @@ fn jit_kind(kind: IntOp) -> Option<lattice_jit::BinKind> {
         IntOp::And => BinKind::And,
         IntOp::Or => BinKind::Or,
         IntOp::Xor => BinKind::Xor,
-        IntOp::Shl | IntOp::Shr => return None,
+        IntOp::Shl => BinKind::Shl,
+        IntOp::Shr => BinKind::Shr,
     })
 }
 

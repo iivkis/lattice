@@ -288,6 +288,17 @@ pub enum BinKind {
     Or,
     /// `x ^ y`.
     Xor,
+    /// `x << y` on a 64-bit lane.
+    ///
+    /// Three answers, the interpreter's (`bin_u64`): a count below 64 shifts, a
+    /// count from 64 to 127 is `0` — every bit is shifted past the lane, and the
+    /// interpreter computes it in `i128` and masks — and 128 or more is its
+    /// `Unsupported("shift out of range")`. The machine would instead mask the
+    /// count to six bits (so `x << 64` would answer `x`), which is why the two
+    /// upper cases are emitted rather than left to the instruction (D-100).
+    Shl,
+    /// `x >> y` on an unsigned 64-bit lane: logical, and the same three cases.
+    Shr,
 }
 
 /// A comparison, producing `0` or `1`.
@@ -1954,6 +1965,20 @@ impl Asm {
             Loc::Reg(r) => r,
             Loc::Slot => RCX,
         };
+        // The allocator hands a dying operand's register to the destination, and
+        // that operand may be the *right* one: then `second` is `acc`, and loading
+        // the left operand into `acc` (the next step) would overwrite it. `x ^ (x
+        // & 31337)` in a loop computed `t ^ t` for this reason — a wrong answer, not
+        // a trap, which is the worst kind. `rdx` is a work register and never a
+        // home, so the right operand is read out into it first; when it lives
+        // elsewhere, nothing is copied.
+        let spilled_second = match second {
+            Second::Value(id, Loc::Reg(r)) if r == acc && id != a => {
+                self.mov_r_r(RDX, r);
+                Some(id)
+            }
+            _ => None,
+        };
         match homes[a as usize] {
             Loc::Reg(r) if r == acc && dloc != Loc::Slot => {}
             Loc::Reg(r) => self.mov_r_r(acc, r),
@@ -1965,6 +1990,9 @@ impl Asm {
         // value that is already in its slot needs nothing published, and a
         // literal is in the plan.
         match second {
+            Second::Value(id, Loc::Reg(_)) if spilled_second == Some(id) => {
+                self.apply(kind, acc, RDX, index, a, Some((id, Some(RDX))))
+            }
             Second::Value(id, Loc::Reg(r)) => {
                 self.apply(kind, acc, r, index, a, Some((id, Some(r))))
             }
@@ -2101,6 +2129,51 @@ impl Asm {
             BinKind::And => self.and_r_r(acc, src),
             BinKind::Or => self.or_r_r(acc, src),
             BinKind::Xor => self.xor_r_r(acc, src),
+            BinKind::Shl | BinKind::Shr => {
+                // A count of 128 or more is the interpreter's trap, and the stub
+                // rebuilds it through `fast_int` — so the count has to be where
+                // the Rust side reads it, which is what `publish` above is for.
+                let range = self.stub(
+                    EXIT_TRAP,
+                    0,
+                    TRAP_OVERFLOW,
+                    index,
+                    Recover::publish(publish),
+                );
+                // `shl`/`shr` take the count in `cl`, and `rcx` is a work
+                // register — except when the destination spilled, where `acc`
+                // *is* `rcx`: the value then moves to `rax` for the operation and
+                // back, and the count to `rdx` first.
+                let (value, count) = if acc == RCX {
+                    self.mov_r_r(RAX, RCX);
+                    if src != RDX {
+                        self.mov_r_r(RDX, src);
+                    }
+                    (RAX, RDX)
+                } else {
+                    self.mov_r_r(RCX, src);
+                    (acc, RCX)
+                };
+                self.cmp_r_r_imm(count, count, 128);
+                self.jcc(3, range); // jae: past 128 is not a shift at all
+                self.cmp_r_r_imm(count, count, 64);
+                if count != RCX {
+                    // `mov` leaves the flags the `sbb` below reads.
+                    self.mov_r_r(RCX, count);
+                }
+                // `sbb rdx, rdx` is `-(count < 64)`: a mask that turns the
+                // machine's six-bit-masked answer into the interpreter's zero when
+                // every bit was shifted out.
+                self.sbb_r_r(RDX, RDX);
+                match kind {
+                    BinKind::Shl => self.shl_r_cl(value),
+                    _ => self.shr_r_cl(value),
+                }
+                self.and_r_r(value, RDX);
+                if acc == RCX {
+                    self.mov_r_r(RCX, value);
+                }
+            }
         }
     }
 
@@ -2863,6 +2936,29 @@ impl Asm {
         self.code.push(0xC1);
         self.code.push(0xE0 | (dst & 7));
         self.code.push(imm);
+    }
+
+    /// `shl dst, cl` (`D3 /4`): the count comes from `rcx`, which is what the
+    /// shift instruction reads.
+    fn shl_r_cl(&mut self, dst: u8) {
+        self.rex(true, 0, dst);
+        self.code.push(0xD3);
+        self.code.push(0xE0 | (dst & 7));
+    }
+
+    /// `shr dst, cl` (`D3 /5`), logical: the lanes are unsigned.
+    fn shr_r_cl(&mut self, dst: u8) {
+        self.rex(true, 0, dst);
+        self.code.push(0xD3);
+        self.code.push(0xE8 | (dst & 7));
+    }
+
+    /// `sbb dst, src` (`19 /r`): `dst - src - CF`. Used as `sbb rdx, rdx`, which
+    /// turns the carry flag into a mask (`-(CF)`).
+    fn sbb_r_r(&mut self, dst: u8, src: u8) {
+        self.rex(true, src, dst);
+        self.code.push(0x19);
+        self.code.push(0xC0 | ((src & 7) << 3) | (dst & 7));
     }
 
     fn imul_r_r(&mut self, dst: u8, src: u8) {
@@ -4239,7 +4335,7 @@ mod tests {
             u64::MAX,
             u64::MAX - 3,
         ];
-        let cases: [(BinKind, BinFn); 11] = [
+        let cases: [(BinKind, BinFn); 13] = [
             (BinKind::AddTrap, |x: u64, y: u64| x.checked_add(y)),
             (BinKind::AddWrap, |x: u64, y: u64| Some(x.wrapping_add(y))),
             (BinKind::SubTrap, |x: u64, y: u64| x.checked_sub(y)),
@@ -4254,6 +4350,14 @@ mod tests {
             // fires before `div` could raise a machine fault.
             (BinKind::Div, |x: u64, y: u64| x.checked_div(y)),
             (BinKind::Mod, |x: u64, y: u64| x.checked_rem(y)),
+            // A shift answers a `u64` well below 128, three answers, and a trap at
+            // 128 — the interpreter's, not the machine's masked count.
+            (BinKind::Shl, |x: u64, y: u64| {
+                (y < 128).then(|| if y >= 64 { 0 } else { x << y })
+            }),
+            (BinKind::Shr, |x: u64, y: u64| {
+                (y < 128).then(|| if y >= 64 { 0 } else { x >> y })
+            }),
         ];
         for (kind, f) in cases {
             let region = Region {
@@ -4292,6 +4396,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The allocator hands a dying operand's register to the destination — that is
+    /// what makes `dst = a op b` one instruction on `a`. The right operand is one of
+    /// the two that can die, and reading it *after* the left operand lands in `acc`
+    /// computes `b op b`: `x ^ (x & 31337)` in a loop answered 0, not the xor
+    /// (D-133). The hand-over is asserted so the test cannot quietly stop covering
+    /// the shape.
+    #[test]
+    fn a_dying_right_operand_is_read_before_the_left_one_lands() {
+        let region = Region {
+            id: 1,
+            params: vec![0],
+            ops: vec![
+                Op::BinK {
+                    dst: 1,
+                    a: 0,
+                    k: 31337,
+                    kind: BinKind::And,
+                },
+                Op::Bin {
+                    dst: 2,
+                    a: 0,
+                    b: 1,
+                    kind: BinKind::Xor,
+                },
+            ],
+            term: Term::Ret,
+        };
+        let alloc = allocate(&region, false);
+        assert_eq!(
+            alloc.homes[2], alloc.homes[1],
+            "`dst` must have taken the dying operand's register"
+        );
+        let program = Program::compile(&region).expect("compiles");
+        let mut s = state();
+        s.regs[0] = 2_463_534_242;
+        assert_eq!(program.run(&mut s), EXIT_RETURN);
+        assert_eq!(s.regs[2], 2_463_534_242 ^ (2_463_534_242 & 31337));
     }
 
     /// A body of two regions: the loop is spread over a counter region and a

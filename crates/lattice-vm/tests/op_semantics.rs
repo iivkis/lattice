@@ -169,7 +169,12 @@ fn answer<T: std::fmt::Debug, E: std::fmt::Debug>(answer: Result<T, E>) -> Strin
 /// somebody move the row and say what changed. Neither direction is ever reported
 /// as "the executors agree": a refused region means the comparison did not happen
 /// (D-70).
-const REFUSED: [&str; 2] = ["bit:Shl", "bit:Shr"];
+///
+/// Empty since 2026-12-31: the last two rows were the shifts, and the emitter now
+/// has both (`shl`/`shr` with the interpreter's three cases, D-100). The list stays
+/// a constant so that a template lost later fails here instead of quietly turning
+/// a comparison into the interpreter against itself.
+const REFUSED: [&str; 0] = [];
 
 #[test]
 fn every_operation_answers_what_the_interpreter_answers_in_machine_code() {
