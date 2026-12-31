@@ -399,7 +399,12 @@ jobs:
           # Failures as annotations: the step log is not always downloadable and
           # the annotations are what a failed run shows first. The script prints
           # each failure as `--- <target> (exit N)` followed by the tail.
-          grep -E '^(--- |test-parallel:|.* panicked at|.* FAILED$)' "$RUNNER_TEMP/test.log" \
+          # The *message* of a panic is on the line after `panicked at`, and that
+          # line is where the diagnostic lives (which backend, the server's exit
+          # code, its stderr) — so it is carried along instead of dropping it.
+          awk '/^(--- |test-parallel:)/ { print; next }
+               /panicked at/ { print; if ((getline line) > 0) print line; next }
+               /FAILED$/ { print }' "$RUNNER_TEMP/test.log" \
             | head -80 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done
           tail -4 "$RUNNER_TEMP/test.log"
           exit $rc
