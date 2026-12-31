@@ -346,6 +346,12 @@ struct FakeConn {
     ready: VecDeque<usize>,
     in_flight_send: bool,
     slow: bool,
+    /// The peer half-closed its side: `recv` answers end-of-stream once the
+    /// delivered slots are drained. The fake has no sockets, so this is the
+    /// only way a scripted scenario can say "the client is done sending" —
+    /// without it a keep-alive worker waits for a second request forever
+    /// (D-122).
+    eof: bool,
 }
 
 /// One scripted network event (REACTOR.md §7): the fake is fed by
@@ -363,6 +369,11 @@ enum NetEvent {
         generation: u64,
         n: usize,
     },
+    /// The peer closed its write side (`net::script_close`).
+    Eof {
+        conn: usize,
+        generation: u64,
+    },
 }
 
 /// The deterministic fake reactor: a provided-buffer pool, the
@@ -379,6 +390,11 @@ struct FakeReactor {
     accept_q: VecDeque<usize>,
     script: VecDeque<NetEvent>,
     configured: bool,
+    /// Events addressed to a `(conn, generation)` that is not live. §2 says the
+    /// kernel already spent the slot, so they are dropped rather than fatal —
+    /// but a script that asks for a connection nobody opened is a mistake, and
+    /// a deadlock is the wrong way to learn about it. Kept for the report.
+    stale: Vec<String>,
 }
 
 impl FakeReactor {
@@ -394,6 +410,7 @@ impl FakeReactor {
             accept_q: VecDeque::new(),
             script: VecDeque::new(),
             configured: false,
+            stale: Vec::new(),
         }
     }
 
@@ -2178,7 +2195,9 @@ impl<'p> Machine<'p> {
             NetPend::Accept => !r.accept_q.is_empty(),
             NetPend::Recv(c) => {
                 r.conns.get(c).is_some_and(|slot| match slot {
-                    Some(cn) => !cn.ready.is_empty(),
+                    // A half-closed peer wakes the strand for the same reason a
+                    // delivery does: the re-poll answers end-of-stream (D-122).
+                    Some(cn) => !cn.ready.is_empty() || cn.eof,
                     // Closed (or never existed): a re-poll answers closed.
                     None => true,
                 })
@@ -2204,7 +2223,9 @@ impl<'p> Machine<'p> {
                 r.configured
                     && match r.script.front() {
                         None => false,
-                        Some(NetEvent::Accept) | Some(NetEvent::SendDone { .. }) => true,
+                        Some(NetEvent::Accept)
+                        | Some(NetEvent::SendDone { .. })
+                        | Some(NetEvent::Eof { .. }) => true,
                         Some(NetEvent::Arrive {
                             conn, generation, ..
                         }) => {
@@ -2268,6 +2289,7 @@ impl<'p> Machine<'p> {
                         ready: VecDeque::new(),
                         in_flight_send: false,
                         slow: false,
+                        eof: false,
                     });
                     r.accept_q.push_back(idx);
                     (idx, generation)
@@ -2314,6 +2336,12 @@ impl<'p> Machine<'p> {
                         false
                     }
                 };
+                if !live {
+                    self.nets
+                        .borrow_mut()
+                        .stale
+                        .push(format!("arrival {conn}g{generation}"));
+                }
                 if live {
                     self.trace_event(
                         RecordKind::Channel,
@@ -2349,6 +2377,27 @@ impl<'p> Machine<'p> {
                         .trace_event(RecordKind::Channel, &format!("net:send-done:{conn}:{take}")),
                     None => self
                         .trace_event(RecordKind::Channel, &format!("net:stale-send-done:{conn}")),
+                }
+                Ok(())
+            }
+            NetEvent::Eof { conn, generation } => {
+                let marked = {
+                    let mut r = self.nets.borrow_mut();
+                    match r.live_mut(conn, generation) {
+                        Some(cn) => {
+                            cn.eof = true;
+                            true
+                        }
+                        None => false,
+                    }
+                };
+                if marked {
+                    self.trace_event(RecordKind::Channel, &format!("net:eof:{conn}"));
+                } else {
+                    self.nets
+                        .borrow_mut()
+                        .stale
+                        .push(format!("close {conn}g{generation}"));
                 }
                 Ok(())
             }
@@ -2464,6 +2513,15 @@ impl<'p> Machine<'p> {
                 });
                 Ok(Value::Unit)
             }
+            "net.script_close" => {
+                let conn = uint(vals, 0, primitive)?;
+                let generation = uint(vals, 1, primitive)? as u64;
+                self.nets
+                    .borrow_mut()
+                    .script
+                    .push_back(NetEvent::Eof { conn, generation });
+                Ok(Value::Unit)
+            }
             "net.set_slow" => {
                 let (idx, generation) = conn_of(vals, 0, primitive)?;
                 let on = match arg(vals, 1, primitive)? {
@@ -2527,8 +2585,17 @@ impl<'p> Machine<'p> {
                         Ok(some(Value::Int(slot as i128)))
                     }
                     None => {
-                        let live = self.nets.borrow().live(idx, generation).is_some();
-                        if blocking && live {
+                        let (live, eof) = {
+                            let r = self.nets.borrow();
+                            match r.live(idx, generation) {
+                                Some(cn) => (true, cn.eof),
+                                None => (false, false),
+                            }
+                        };
+                        // A peer half-close is data: the frame answers
+                        // end-of-stream instead of parking for a request no
+                        // socket will ever send (D-122).
+                        if blocking && live && !eof {
                             self.pending_net = Some(NetPend::Recv(idx));
                             Ok(pending())
                         } else {
@@ -3415,6 +3482,28 @@ impl<'p> Machine<'p> {
             }
         }
         let mut parts = vec![format!("body {}", reason(body))];
+        // A script event for a `(conn, generation)` nobody opened is dropped by
+        // §2 rather than fatal, so the script's mistake would otherwise read as
+        // a scheduler deadlock. Name it here (D-122).
+        let stale = self.nets.borrow().stale.clone();
+        if !stale.is_empty() {
+            let table: Vec<String> = self
+                .nets
+                .borrow()
+                .conns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| match c {
+                    Some(c) => format!("{i}g{}", c.generation),
+                    None => format!("{i}-"),
+                })
+                .collect();
+            parts.push(format!(
+                "script events dropped as stale: {} (connections: [{}])",
+                stale.join(", "),
+                table.join(", ")
+            ));
+        }
         if let Some(n) = self.nurseries.last() {
             for (i, t) in n.tasks.iter().enumerate() {
                 match t {

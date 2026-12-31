@@ -17512,6 +17512,10 @@ impl<'a> Lowerer<'a> {
                     self.materialise(&data),
                 ]
             }
+            "script_close" => {
+                arity(2)?;
+                vec![u64_arg(self, &args[0])?, u64_arg(self, &args[1])?]
+            }
             "script_send_done" => {
                 arity(3)?;
                 vec![
@@ -18938,6 +18942,7 @@ impl<'a> Lowerer<'a> {
             }
             if segs == ["net", "script_accept"]
                 || segs == ["net", "script_arrive"]
+                || segs == ["net", "script_close"]
                 || segs == ["net", "script_send_done"]
                 || segs == ["net", "set_slow"]
             {
@@ -23690,6 +23695,8 @@ impl<'a> Lowerer<'a> {
         if let Some(off) = &off_name {
             self.fixed.push(off.clone());
         }
+        // The body's cut rebindings must not outlive the body (D-122).
+        let env_before = self.env_ops_snapshot();
         self.loop_state_args = {
             let mut v = vec![iv];
             v.extend(state_params.iter().copied());
@@ -23719,6 +23726,7 @@ impl<'a> Lowerer<'a> {
         }
         self.pop_scope();
         let _ = body_result?;
+        self.restore_env_ops(&env_before);
         // back edge: `i + 1` and the current values of the state slots.
         //
         // The constant is materialised as its own value: erasure reads operands only
@@ -24210,6 +24218,8 @@ impl<'a> Lowerer<'a> {
                 head_facts.extend(cs);
             }
         }
+        // The body's cut rebindings must not outlive the body (D-122).
+        let env_before = self.env_ops_snapshot();
         self.cur = self.index_of(body_r);
         self.push_scope();
         // §3.3: the body reasons about the state of *this* step, not about the
@@ -24277,6 +24287,7 @@ impl<'a> Lowerer<'a> {
         let carried_after = self.snapshot_state(&carried);
         self.pop_scope();
         let _ = body_res?;
+        self.restore_env_ops(&env_before);
         let step: BTreeMap<String, Expr> = slot_names
             .iter()
             .map(|(name, _)| {
@@ -24566,6 +24577,8 @@ impl<'a> Lowerer<'a> {
         let prev_exit = self.loop_exit;
         self.loop_head = Some(head);
         self.loop_exit = Some(exit);
+        // The body's cut rebindings must not outlive the body (D-122).
+        let env_before = self.env_ops_snapshot();
         let body_res = self.with_loop_invariant(inv, |this| this.lower_block(body));
         let state_after = self.snapshot_state(&slot_tys);
         let carried_after = self.snapshot_state(&carried);
@@ -24593,6 +24606,7 @@ impl<'a> Lowerer<'a> {
         self.pop_scope();
         self.hyps.truncate(saved_hyps);
         let _ = body_res?;
+        self.restore_env_ops(&env_before);
         let done_ty = done_ty.or_else(|| self.fold_specs.last().and_then(|s| s.done_ty.clone()));
         let done_paths = self.fold_done_paths.remove(&exit).unwrap_or_default();
         self.fold_specs.pop();
@@ -24946,6 +24960,42 @@ impl<'a> Lowerer<'a> {
             }
         }
         out
+    }
+
+    /// What every visible binding holds, per scope, before a loop body is
+    /// lowered.
+    fn env_ops_snapshot(&self) -> Vec<Vec<(String, Operand)>> {
+        self.env
+            .iter()
+            .map(|scope| {
+                scope
+                    .iter()
+                    .map(|(name, bind)| (name.clone(), bind.op.clone()))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Undo the region-local rebindings a loop body left in the *enclosing*
+    /// scopes (D-122).
+    ///
+    /// A blocking operation inside the body cuts the segment and rewrites every
+    /// visible binding to the cut's parameter (D-104 phase 2). Those parameters
+    /// belong to the resume region: they name nothing once the body ends, and the
+    /// code after the loop used to reference one directly — `serve_http` reading
+    /// its `conn` after the loop trapped with `connection handle is not a machine
+    /// int` the moment the worker also closed it. The loop's own state comes back
+    /// as the exit region's parameters (`rebind_carried`, and the head parameter a
+    /// state slot was declared with); every other binding means the same thing on
+    /// both sides of the body, so it reads its pre-body operand again.
+    fn restore_env_ops(&mut self, before: &[Vec<(String, Operand)>]) {
+        for (ix, scope) in before.iter().enumerate() {
+            for (name, op) in scope {
+                if let Some(bind) = self.env.get_mut(ix).and_then(|s| s.get_mut(name)) {
+                    bind.op = op.clone();
+                }
+            }
+        }
     }
 
     /// The invariant-preservation part of a loop's step, checked *at the

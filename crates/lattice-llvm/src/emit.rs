@@ -3446,7 +3446,7 @@ fn emit_net_call(
             let f = e.need_intrinsic("lat_net_acc_drop", "void", &["i64", "i64"]);
             let _ = writeln!(e.out, "  call void @{f}(i64 %v{h}, i64 %v{n})");
         }
-        "script_accept" | "script_arrive" | "script_send_done" | "set_slow" => {
+        "script_accept" | "script_arrive" | "script_close" | "script_send_done" | "set_slow" => {
             e.fail(format!(
                 "`net::{op}` scripts the R1 VM fake reactor; the native leg (R2) uses real sockets — remove the call or run under `lat run`"
             ));

@@ -161,5 +161,10 @@ content-length: 0
             }
         }
     }
+    // The docstring above promised "then close it": the worker releases the
+    // connection it was given, so the index is free for the next accept and a
+    // second connection on the same slot is a new generation rather than a
+    // leak of a live one (D-122).
+    conn.close();
     total
 }

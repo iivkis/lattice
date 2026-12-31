@@ -886,9 +886,10 @@ fn run_env(args: &[&str], name: &str, src: &str, env: &[(&str, &str)]) -> Output
 fn vm_fake_stdlib_serve_http_answers_400() {
     // Malformed request line (no spaces, terminator present) → the
     // worker answers the canned 400 head (47 bytes) and closes.
-    // (The two-connection variant — 400 then 200 in sequence — is
-    // blocked on the VM by DEVIATIONS D-122: `serve_http` as a
-    // non-first task deadlocks in the fake reactor; the native leg
+    // (The two-connection variants are
+    // `vm_fake_stdlib_serve_http_two_conns_in_sequence` — 400 then 200
+    // on a reused slot, DEVIATIONS D-122 — and
+    // `vm_fake_stdlib_serve_http_two_conns_keep_alive`; the native leg
     // runs both connections in parallel, see
     // `native_stdlib_serve_http_two_conns_in_parallel`.)
     let src = r#"use std::net::serve_http;
@@ -942,6 +943,103 @@ pub fn main() -> i64
 }
 "#;
     expect_run_ok("stdlib-http-431", src, "7");
+}
+
+#[test]
+fn vm_fake_stdlib_serve_http_two_conns_in_sequence() {
+    // DEVIATIONS D-122 closure: two sequential connections through the
+    // same `std::net::serve_http` worker — a malformed first request
+    // (canned 400, 47 bytes) and a well-formed second one (200, 38
+    // bytes) — on one VM fake reactor. The second connection reuses the
+    // slot the worker closed, so its arrival carries generation 2: the
+    // `(0,2)` side of the criterion. `net::script_close` is the peer's
+    // half-close; without it a worker parked on `recv` has nothing that
+    // could wake it, which is what used to turn the second connection
+    // into `deadlock … task 1 blocked on net recv conn 1`.
+    let src = r#"use std::net::serve_http;
+
+pub fn main() -> i64
+  eff() cost(time <= 10000000, work <= 10000000, mem <= 16384)
+{
+  net::setup(4u64, 64u64, 4096u64, 4096u64, 4u64);
+  let listener = net::listen(8080u16);
+  let mut total = 0u64;
+  net::script_accept();
+  net::script_arrive(0u64, 1u64, "GARBAGE\r\n\r\n");
+  net::script_close(0u64, 1u64);
+  let first = task::scope(|scope, held| {
+    match listener.accept() {
+      Some(c1) => {
+        let h1 = scope.spawn(serve_http(c1, 4u64));
+        scope.join(h1)
+      }
+      None => 0u64,
+    }
+  });
+  total += first;
+  net::script_accept();
+  net::script_arrive(0u64, 2u64, "GET /b HTTP/1.1\r\nHost: x\r\n\r\n");
+  net::script_close(0u64, 2u64);
+  let second = task::scope(|scope, held| {
+    match listener.accept() {
+      Some(c2) => {
+        let h2 = scope.spawn(serve_http(c2, 4u64));
+        scope.join(h2)
+      }
+      None => 0u64,
+    }
+  });
+  total += second;
+  if total == 85u64 { 7 } else { 1 }
+}
+"#;
+    expect_run_ok("stdlib-http-two-sequential", src, "7");
+}
+
+#[test]
+fn vm_fake_stdlib_serve_http_two_conns_keep_alive() {
+    // The other half of the D-122 criterion: two connections live at the
+    // same time, so the second arrival lands on a *fresh* slot and keeps
+    // generation 1 — `(0,1)` and `(1,1)`. Both workers run keep-alive
+    // (`max_requests = 4`), each is asked for one request and then told
+    // the peer went away; 47 + 38 = 85 bytes. A worker that never woke
+    // on a half-close parked forever, and the second `serve_http` was
+    // dead even as the only task.
+    let src = r#"use std::net::serve_http;
+
+pub fn main() -> i64
+  eff() cost(time <= 10000000, work <= 10000000, mem <= 16384)
+{
+  net::setup(4u64, 64u64, 4096u64, 4096u64, 4u64);
+  let listener = net::listen(8080u16);
+  net::script_accept();
+  net::script_arrive(0u64, 1u64, "GARBAGE\r\n\r\n");
+  net::script_close(0u64, 1u64);
+  net::script_accept();
+  net::script_arrive(1u64, 1u64, "GET /b HTTP/1.1\r\nHost: x\r\n\r\n");
+  net::script_close(1u64, 1u64);
+  let out = task::scope(|scope, held| {
+    let mut total = 0u64;
+    match listener.accept() {
+      Some(c1) => {
+        let h1 = scope.spawn(serve_http(c1, 4u64));
+        match listener.accept() {
+          Some(c2) => {
+            let h2 = scope.spawn(serve_http(c2, 4u64));
+            total += scope.join(h1);
+            total += scope.join(h2);
+          }
+          None => { total = 999u64; }
+        }
+      }
+      None => { total = 998u64; }
+    }
+    total
+  });
+  if out == 85u64 { 7 } else { 1 }
+}
+"#;
+    expect_run_ok("stdlib-http-two-parallel", src, "7");
 }
 
 #[test]
