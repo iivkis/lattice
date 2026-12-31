@@ -219,14 +219,32 @@ pub fn collect_blocks(
     _table: &TypeTable,
     out: &mut Vec<Diagnostic>,
 ) -> Vec<BindBlock> {
-    let mut blocks = Vec::new();
-    for item in items {
-        if let lattice_ast::surface::ItemKind::Extern(b) = &item.kind {
-            if let Some(blk) = block_of(b, &item.attrs, _table, out) {
-                blocks.push(blk);
+    fn walk(
+        items: &[lattice_ast::surface::Item],
+        pkg: &TypeTable,
+        out: &mut Vec<Diagnostic>,
+        blocks: &mut Vec<BindBlock>,
+    ) {
+        for item in items {
+            match &item.kind {
+                lattice_ast::surface::ItemKind::Extern(b) => {
+                    if let Some(blk) = block_of(b, &item.attrs, pkg, out) {
+                        blocks.push(blk);
+                    }
+                }
+                // A bind in a submodule is still a bind (D-105): the table
+                // executors read must not stop at the module boundary.
+                lattice_ast::surface::ItemKind::Mod(m) => {
+                    if let Some(inner) = &m.items {
+                        walk(inner, pkg, out, blocks);
+                    }
+                }
+                _ => {}
             }
         }
     }
+    let mut blocks = Vec::new();
+    walk(items, _table, out, &mut blocks);
     blocks
 }
 

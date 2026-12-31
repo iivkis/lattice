@@ -693,6 +693,10 @@ enum CallPlan {
     User(u32),
 }
 
+/// One bind crossing's result: the returned values and the `&mut`
+/// writebacks `(argument index, new value)` for materialised aggregates.
+type BindOutcome = (Vec<Value>, Vec<(usize, Value)>);
+
 /// The plan for one call site, decided in the order the runtime used to decide.
 fn call_plan(
     target: &str,
@@ -1075,10 +1079,14 @@ impl<'p> Machine<'p> {
         for (index, f) in program.functions.iter().enumerate() {
             by_name.entry(f.name.as_str()).or_insert(index);
         }
-        let bind_fns: Vec<&'p lattice_lir::lir::BindFn> = program.binds.values().collect();
+        // Indexed by the map key, not `BindFn.name`: a bind in a submodule
+        // is carried under qualified alias keys (`clock::clock_gettime`)
+        // pointing at the same entry (D-105).
+        let mut bind_fns: Vec<&'p lattice_lir::lir::BindFn> = Vec::new();
         let mut bind_index: BTreeMap<String, usize> = BTreeMap::new();
-        for (index, bf) in bind_fns.iter().enumerate() {
-            bind_index.insert(bf.name.clone(), index);
+        for (key, bf) in &program.binds {
+            bind_index.insert(key.clone(), bind_fns.len());
+            bind_fns.push(bf);
         }
         // Call plans are built with the name table in hand, one per call site.
         let mut plans: Vec<CallPlan> = Vec::new();
@@ -1387,7 +1395,7 @@ impl<'p> Machine<'p> {
         index: usize,
         vals: &[Value],
         tys: &[LirTy],
-    ) -> Result<Vec<Value>, Trap> {
+    ) -> Result<BindOutcome, Trap> {
         use crate::bind::{BindArg, BindRet};
         let bf = *self.bind_fns.get(index).ok_or_else(|| {
             Trap::Unsupported(format!("bind index {index} is outside the bind table"))
@@ -1404,8 +1412,22 @@ impl<'p> Machine<'p> {
         // Their contents are snapshotted for the recording before the call
         // and re-read after it (the `outs` a replay writes back).
         let mut arena_args: Vec<(usize, u32, usize)> = Vec::new();
+        // Aggregate arguments the VM carries by value (a `&mut` struct passed
+        // through a wrapper) are materialised into a temporary arena block
+        // for the crossing and read back afterwards (D-105); `(argument,
+        // offset, size, struct name)` per temporary.
+        let mut temps: Vec<(usize, u32, usize, String)> = Vec::new();
         let mut encoded: Vec<String> = Vec::with_capacity(vals.len());
         for (i, (v, ty)) in vals.iter().zip(tys.iter()).enumerate() {
+            if let Value::Agg(fields) = v {
+                if let Some((off, size, sname)) = self.materialize_agg(fields, ty, &bf.name)? {
+                    temps.push((i, off, size, sname));
+                    arena_args.push((i, off, size));
+                    let contents = self.arena.read(off, 0, size)?.to_vec();
+                    encoded.push(crate::bind::encode_arg(v, ty, &contents));
+                    continue;
+                }
+            }
             let span = self.value_span(v, ty)?;
             let contents = match span {
                 Some((off, len)) => {
@@ -1445,8 +1467,12 @@ impl<'p> Machine<'p> {
             rec.rets
         } else {
             let mut bind_args: Vec<BindArg> = Vec::with_capacity(vals.len());
-            for (v, ty) in vals.iter().zip(tys.iter()) {
-                bind_args.push(self.bind_arg(v, ty, &bf.name)?);
+            for (i, (v, ty)) in vals.iter().zip(tys.iter()).enumerate() {
+                let temp = temps
+                    .iter()
+                    .find(|(idx, _, _, _)| *idx == i)
+                    .map(|(_, off, _, _)| *off);
+                bind_args.push(self.bind_arg(v, ty, &bf.name, temp)?);
             }
             let Some(host) = self.bind_host.as_mut() else {
                 return Err(Trap::Unsupported(format!(
@@ -1489,8 +1515,15 @@ impl<'p> Machine<'p> {
             }
             rets
         };
+        // Read materialised aggregates back before anything can free or
+        // reuse their temporary blocks, on both the live and replay paths
+        // (on replay the recorded out-bytes have just been applied to them).
+        let updates = self.bind_readback(&temps, vals)?;
+        for (_, off, _, _) in &temps {
+            let _ = self.arena.free(*off);
+        }
         if bf.rets.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), updates));
         }
         if rets_raw.len() != bf.rets.len() {
             return Err(Trap::Unsupported(format!(
@@ -1504,7 +1537,7 @@ impl<'p> Machine<'p> {
         for (ret, ty) in rets_raw.iter().zip(bf.rets.iter()) {
             values.push(bind_ret_value(ret, ty, &bf.name)?);
         }
-        Ok(values)
+        Ok((values, updates))
     }
 
     /// The arena span behind a pointer-shaped argument, when it has one:
@@ -1529,7 +1562,80 @@ impl<'p> Machine<'p> {
     /// the call. A mutable C buffer argument must be arena-backed (a `Ptr`
     /// or a slice view); a `Bytes` value handed over this way cannot be
     /// written back, and silently accepting one would lose the writes.
-    fn bind_arg(&self, v: &Value, ty: &LirTy, name: &str) -> Result<crate::bind::BindArg, Trap> {
+    /// Materialise an aggregate argument into a fresh arena block and return
+    /// `(offset, size, struct name)`, or `Ok(None)` when `ty` is not a
+    /// struct-shaped pointer/value (D-105). Field images come from the
+    /// program's aggregate table, in declaration order — the same order the
+    /// `Agg` value carries.
+    fn materialize_agg(
+        &mut self,
+        fields: &[Value],
+        ty: &LirTy,
+        name: &str,
+    ) -> Result<Option<(u32, usize, String)>, Trap> {
+        let (sname, size) = match ty {
+            LirTy::Struct { name, size, .. } => (name.clone(), *size as usize),
+            LirTy::Ptr { to, .. } => match &**to {
+                LirTy::Struct { name, size, .. } => (name.clone(), *size as usize),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let Some(agg) = self.program.aggregates.get(&sname) else {
+            return Err(Trap::Unsupported(format!(
+                "bind `{name}`: argument aggregate `{sname}` has no layout in the program"
+            )));
+        };
+        let off = self.arena.alloc(size)?;
+        for (i, value) in fields.iter().enumerate() {
+            let Some((offset, fty)) = agg.fields.get(i).map(|(o, t)| (*o, t)) else {
+                break;
+            };
+            let fsize = fty.size().unwrap_or(1) as usize;
+            let bytes = write_scalar(value, fty, fsize)?;
+            self.arena.write(off, offset as usize, &bytes)?;
+        }
+        Ok(Some((off, size, sname)))
+    }
+
+    /// Read materialised temporaries back into aggregate values, as
+    /// `(argument index, new value)` writebacks for the call site.
+    fn bind_readback(
+        &self,
+        temps: &[(usize, u32, usize, String)],
+        vals: &[Value],
+    ) -> Result<Vec<(usize, Value)>, Trap> {
+        let mut updates = Vec::new();
+        for (idx, off, _size, sname) in temps {
+            let Some(agg) = self.program.aggregates.get(sname) else {
+                continue;
+            };
+            let Value::Agg(old) = &vals[*idx] else {
+                continue;
+            };
+            let mut fields = Vec::with_capacity(old.len());
+            for (i, orig) in old.iter().enumerate() {
+                match agg.fields.get(i).map(|(o, t)| (*o, t)) {
+                    Some((offset, fty)) => {
+                        let fsize = fty.size().unwrap_or(1) as usize;
+                        let bytes = self.arena.read(*off, offset as usize, fsize)?;
+                        fields.push(read_scalar(bytes, fty).unwrap_or_else(|_| orig.clone()));
+                    }
+                    None => fields.push(orig.clone()),
+                }
+            }
+            updates.push((*idx, Value::Agg(fields)));
+        }
+        Ok(updates)
+    }
+
+    fn bind_arg(
+        &self,
+        v: &Value,
+        ty: &LirTy,
+        name: &str,
+        temp: Option<u32>,
+    ) -> Result<crate::bind::BindArg, Trap> {
         use crate::bind::BindArg;
         let unsupported = || {
             Trap::Unsupported(format!(
@@ -1557,6 +1663,10 @@ impl<'p> Machine<'p> {
             LirTy::Ptr { .. } | LirTy::Arr { .. } | LirTy::Struct { .. } => match v {
                 Value::Ptr(off) => Ok(BindArg::Ptr(self.arena.host_ptr(*off)?)),
                 Value::Slice { ptr, .. } => Ok(BindArg::Ptr(self.arena.host_ptr(*ptr)?)),
+                Value::Agg(_) => match temp {
+                    Some(off) => Ok(BindArg::Ptr(self.arena.host_ptr(off)?)),
+                    None => Err(unsupported()),
+                },
                 Value::Str(s) => {
                     let mut b = s.as_bytes().to_vec();
                     b.push(0);
@@ -2592,7 +2702,16 @@ impl<'p> Machine<'p> {
                         // replay) and trace recording live in `call_bind`;
                         // the result shaping mirrors the user-call arm.
                         let tys: Vec<LirTy> = args.iter().map(|(_, ty)| ty.clone()).collect();
-                        let rets = self.call_bind(index as usize, vals, &tys)?;
+                        let (rets, bind_updates) = self.call_bind(index as usize, vals, &tys)?;
+                        // A `&mut` aggregate argument the VM carried by value
+                        // was materialised for the crossing (D-105); its
+                        // post-call image writes back here, as a callee's
+                        // `&mut` updates do.
+                        for (idx, value) in &bind_updates {
+                            if let Some((operand, _)) = args.get(*idx) {
+                                self.set_slot(*operand, value.clone());
+                            }
+                        }
                         let return_count = rets.len();
                         let value = match return_count {
                             0 => Value::Unit,

@@ -213,6 +213,78 @@ fn clock_gettime_writes_its_out_struct_and_replays() {
     assert_eq!(native.status.code(), Some(42), "native exit code");
 }
 
+/// Binds in submodules are called by qualified name and their `&mut` struct
+/// arguments may arrive as by-value aggregates (through a wrapper): both
+/// shapes must cross, record and replay (D-105 follow-up).
+const SUBMODULES: &str = "\
+#[repr(\"C\")]
+pub struct Timespec { tv_sec: i64, tv_nsec: i64 }
+
+pub mod ffi {
+    #[bind(lib = \"c\", header = \"stdlib.h\", cap = \"ffi\")]
+    extern \"C\" {
+        fn labs(x: i64) -> i64;
+    }
+    pub fn abs(x: i64, cap: &Cap[ffi]) -> i64 eff(ffi) cost(time <= 8, work <= 8, mem = 0) {
+        labs(x)
+    }
+}
+
+pub mod clock {
+    use super::Timespec;
+    #[bind(lib = \"c\", header = \"time.h\", cap = \"clock\")]
+    extern \"C\" {
+        fn clock_gettime(clk: i32, tp: &mut Timespec) -> i32;
+    }
+    pub fn now_sec(tp: &mut Timespec, cap: &Cap[clock]) -> i64 eff(clock) cost(time <= 16, work <= 16, mem <= 16) {
+        let rc = clock_gettime(0i32, tp);
+        if rc == 0i32 { tp.tv_sec } else { -1i64 }
+    }
+}
+
+pub fn main(ffi_cap: &Cap[ffi], clock_cap: &Cap[clock]) -> i64
+  eff(ffi, clock) cost(time <= 64, work <= 64, mem <= 64)
+{
+    let mut ts = Timespec { tv_sec: 0i64, tv_nsec: 0i64 };
+    let sec = clock::now_sec(&mut ts, clock_cap);
+    let a = ffi::abs(-5i64, ffi_cap);
+    if sec >= 0i64 { a * 10i64 + 2i64 } else { -1i64 }
+}
+";
+
+#[test]
+fn submodule_binds_execute_record_and_replay() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("submods");
+    package(&dir, SUBMODULES);
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run: {}{}", run.stdout, run.stderr);
+    assert_eq!(run.stdout.trim(), "52");
+
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay: {}{}", replay.stdout, replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+}
+
 #[test]
 fn a_missing_bind_library_is_refused_before_the_run() {
     let Some(clang) = frontend() else { return };

@@ -115,6 +115,36 @@ impl Analyzed {
                 );
             }
         }
+        // A bind declared in a submodule is called by its qualified name
+        // (`clock::clock_gettime`), while the table above is keyed by the
+        // bare one. Alias every qualified call target whose head names a
+        // bind and which no program function owns, so both executors find
+        // the crossing by the name the call site actually carries.
+        {
+            use lattice_lir::lir::LirInstr;
+            let fn_names: std::collections::BTreeSet<&str> =
+                program.functions.iter().map(|f| f.name.as_str()).collect();
+            let mut aliases: Vec<(String, lattice_lir::lir::BindFn)> = Vec::new();
+            for f in &program.functions {
+                for region in &f.regions {
+                    for ins in &region.instrs {
+                        if let LirInstr::Call { target, .. } = ins {
+                            if fn_names.contains(target.as_str()) || binds.contains_key(target) {
+                                continue;
+                            }
+                            if let Some(bare) = target.rsplit("::").next() {
+                                if let Some(bf) = binds.get(bare) {
+                                    aliases.push((target.clone(), bf.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (target, bf) in aliases {
+                binds.insert(target, bf);
+            }
+        }
         program.binds = binds;
         Ok(())
     }

@@ -622,8 +622,20 @@ pub fn callee_effects(items: &[Item]) -> std::collections::BTreeMap<String, Vec<
 
 /// Effects declared by an `extern "C"` block (`cap = "…"` or `eff(…)`).
 pub fn bind_effects(items: &[Item]) -> std::collections::BTreeMap<String, Vec<String>> {
-    let mut map = std::collections::BTreeMap::new();
-    for item in items {
+    fn walk(items: &[Item], map: &mut std::collections::BTreeMap<String, Vec<String>>) {
+        for item in items {
+            match &item.kind {
+                ItemKind::Mod(m) => {
+                    if let Some(inner) = &m.items {
+                        walk(inner, map);
+                    }
+                }
+                ItemKind::Extern(_) => collect(item, map),
+                _ => {}
+            }
+        }
+    }
+    fn collect(item: &Item, map: &mut std::collections::BTreeMap<String, Vec<String>>) {
         if let ItemKind::Extern(b) = &item.kind {
             // `#[bind]` may sit on the item or on the block; read both attr
             // sources, the same chain `bind::block_of` validates (D-105).
@@ -639,6 +651,8 @@ pub fn bind_effects(items: &[Item]) -> std::collections::BTreeMap<String, Vec<St
             }
         }
     }
+    let mut map = std::collections::BTreeMap::new();
+    walk(items, &mut map);
     map
 }
 
