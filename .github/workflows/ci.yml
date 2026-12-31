@@ -72,27 +72,43 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      # The build *is* cached, but not through `target/` — the header explains
-      # why that cannot work here: checkout gives every source a fresh mtime and
-      # cargo's freshness check compares mtimes, so a restored `target/` is dirty
-      # by construction. `sccache` keys on the preprocessed source instead, so
-      # every crate a commit does not touch is a cache hit. Measured baseline
-      # (2026-12-31, runs 52911549807, 52916675855): `test` 202–203 s of a 238 s
-      # job, and that step is the whole reason the cache is here. If the image
-      # has no `sccache`, the probe says so as a notice and the two cache steps
-      # are skipped — no silently-half-enabled cache.
+      # The build *is* cached — but not through `target/`, which cannot work
+      # here (the header explains: checkout stamps every source with a fresh
+      # mtime, cargo compares mtimes, so a restored `target/` is dirty by
+      # construction). `sccache` keys on the preprocessed source, so every crate
+      # a commit does not touch is a hit. Measured baseline before it was added
+      # (2026-12-31, runs 52911549807 and 52916675855): the `test` step was
+      # 202–203 s of a 238 s job, i.e. the cache has one target.
+      #
+      # The runner image has no `sccache` (measured: the first version of this
+      # probe printed "no sccache on this image"), so the action fetches a
+      # prebuilt binary. It carries `continue-on-error`, and the probe then
+      # *compiles a one-line program through `sccache`* before anything is
+      # enabled: a cache that can turn the gate red is worse than no cache, and
+      # "the binary exists" is not the same claim as "the wrapper works".
+      - name: sccache
+        id: install
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@v0.0.9
+
       - name: build cache
         id: sccache
         run: |
-          if command -v sccache >/dev/null 2>&1; then
+          printf 'fn main() {}\n' > "$RUNNER_TEMP/probe.rs"
+          if command -v sccache >/dev/null 2>&1 \
+             && sccache rustc --edition 2021 "$RUNNER_TEMP/probe.rs" -o "$RUNNER_TEMP/probe" >/dev/null 2>&1; then
             echo "enabled=yes" >> "$GITHUB_OUTPUT"
             echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+            # The cache is a directory restored by `actions/cache`, not GitHub's
+            # cache service through sccache's own backend: one mechanism to
+            # reason about, and the hit rate is reported either way.
+            echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
             echo "SCCACHE_DIR=${{ github.workspace }}/.sccache" >> "$GITHUB_ENV"
             echo "SCCACHE_CACHE_SIZE=2G" >> "$GITHUB_ENV"
-            echo "::notice::sccache present: $(sccache --version 2>&1 | head -1) — compiler cache on"
+            echo "::notice::sccache $(sccache --version 2>&1 | head -1) — compiler cache on, disk-backed"
           else
             echo "enabled=no" >> "$GITHUB_OUTPUT"
-            echo "::notice::no sccache on this image — the build is not cached (a target/ cache cannot work here, see the header)"
+            echo "::notice::sccache unavailable or not working — the build is not cached (a target/ cache cannot work here, see the header)"
           fi
 
       - name: restore compiler cache
