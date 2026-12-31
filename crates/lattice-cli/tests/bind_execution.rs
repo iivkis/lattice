@@ -1211,3 +1211,114 @@ pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 4096, work <= 4096,
     let native = Command::new(&exe).stdin(Stdio::null()).output().unwrap();
     assert_eq!(native.status.code(), Some(42), "native exit code");
 }
+
+/// D-119 step 2, kind `stdio`: the same `std::io` facade over a root's
+/// `provides(stdio = std::sim::stdio::Sink)` — the trait calls on the
+/// elaborated `&Sink` borrow resolve to the sink's impl (writes count,
+/// reads end), the sys handler and its `stdio_read`/`stdio_write` binds
+/// are not linked into this expansion (zero `b1|` trace records), and
+/// nothing reaches the process's real streams.
+#[test]
+fn stdio_facade_executes_over_sim_provider() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("stdio-facade-sim");
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"stdiofacadesim\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.lat"),
+        r#"use std::io::stdin;
+use std::io::stdout;
+use std::io::stderr;
+use std::sim::stdio::sink;
+
+pub fn main() -> i64
+  provides(stdio = std::sim::stdio::Sink)
+  eff(stdio) cost(time <= 1024, work <= 1024, mem <= 256)
+{
+    let s = sink();
+    let out = stdout();
+    let errh = stderr();
+    let inp = stdin();
+    let mut b: own ByteBuf[8] = ByteBuf::new();
+    let mut i: u64 = 0u64;
+    while i < 8u64 {
+        match b.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+        i = i + 1u64;
+    }
+    let w1 = match out.write(b.as_bytes(), &s) {
+        Result::Ok(n) => n,
+        Result::Err(_) => 999u64,
+    };
+    let w2 = match out.write_all(b.as_bytes(), &s) {
+        Result::Ok(_) => 1u64,
+        Result::Err(_) => 0u64,
+    };
+    let w3 = match errh.write(b.as_bytes(), &s) {
+        Result::Ok(n) => n,
+        Result::Err(_) => 999u64,
+    };
+    let f1 = match out.flush(&s) {
+        Result::Ok(_) => 1u64,
+        Result::Err(_) => 0u64,
+    };
+    let v = b.as_mut_bytes();
+    let r1 = match inp.read(v, &s) {
+        Result::Ok(n) => n,
+        Result::Err(_) => 999u64,
+    };
+    b.free();
+    if w1 == 8u64 && w2 == 1u64 && w3 == 8u64 && f1 == 1u64 && r1 == 0u64 { 42i64 } else { -1i64 }
+}
+"#,
+    )
+    .unwrap();
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(trace.matches("b1|").count(), 0, "trace:\n{trace}");
+
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+
+    let exe = dir.join("stdiofacadesim_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}

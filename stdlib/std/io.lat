@@ -3,10 +3,11 @@
 //! sealed descriptor surface of `std::sys::stdio`.
 //!
 //! The facade split of §12.2: this module declares no bind of its own.
-//! Every byte goes through `std::sys::stdio`, so when the sys-handler
-//! trait impl lands (D-119) the sys side is substituted underneath this
-//! surface and nothing here moves — exactly the seam the traits will
-//! bind.
+//! Every byte goes through the `stdio` provider trait's methods on the
+//! `&Cap[stdio]` borrow, so this surface is written once for both
+//! instantiations (D-119 step 2): the sealed sys handler
+//! (`std::sys::stdio`) answers in the default one, a provider
+//! (`std::sim::stdio::Sink` today) under `provides(stdio = …)`.
 //!
 //! Measured deviations from the SPEC text, both forced by what the sys
 //! layer can cross today and both value-preserving:
@@ -24,12 +25,12 @@
 //!   traits. The trait methods take no `&Cap[stdio]` (SPEC §12.2
 //!   spelling), so the cap is threaded explicitly through the inherent
 //!   methods below — the `std::time::Instant::elapsed(&self, cap)`
-//!   precedent, as in `std::fs`. `Cap[k]` elaboration itself has landed
-//!   (D-119 step 1, expansion granularity); what remains is the
-//!   sys-handler trait impl on the token. The trait impls, the generic
-//!   helpers over them (`read_to_end`/`write_all`/`copy` as free
-//!   functions), and `BufReader`/`BufWriter` land with that step; the
-//!   inherent `write_all` below is the loop they will share.
+//!   precedent, as in `std::fs`. The provider-trait impl on the token
+//!   has landed (D-119 step 2); what remains is the generic layer: the
+//!   `Read`/`Write` impls for these handles, the helpers over them
+//!   (`read_to_end`/`write_all`/`copy` as free functions), and
+//!   `BufReader`/`BufWriter`. The inherent `write_all` below is the
+//!   loop they will share.
 //!
 //! `StdioErr` here is this module's own (mirroring `std::fs::IoErr`'s
 //! shape): `UnexpectedEof` is produced by the exact-read helpers when
@@ -103,7 +104,7 @@ impl Stdin {
     fn read(&self, buf: &mut [u8], cap: &Cap[stdio]) -> ResultU64StdioErr
         eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
     {
-        let n = std::sys::stdio::read_from(cap, self.fd, buf);
+        let n = cap.read_from(self.fd, buf);
         if n >= 0i64 { Ok(n as u64) } else { Err(StdioErr::Failed) }
     }
 }
@@ -115,7 +116,7 @@ impl Stdout {
     fn write(&self, buf: &[u8], cap: &Cap[stdio]) -> ResultU64StdioErr
         eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
     {
-        let n = std::sys::stdio::write_to(cap, self.fd, buf);
+        let n = cap.write_to(self.fd, buf);
         if n >= 0i64 { Ok(n as u64) } else { Err(StdioErr::Failed) }
     }
 
@@ -132,7 +133,7 @@ impl Stdout {
         let n: u64 = buf.len();
         fold (off = 0u64) meas(n - off, LINEAR) inv(off <= n) init by lia {
             if off < n {
-                let w = std::sys::stdio::write_to(cap, self.fd, &buf[off..]);
+                let w = cap.write_to(self.fd, &buf[off..]);
                 if w > 0i64 {
                     let nxt = off + (w as u64);
                     if nxt > off && nxt <= n {
@@ -163,7 +164,7 @@ impl Stderr {
     fn write(&self, buf: &[u8], cap: &Cap[stdio]) -> ResultU64StdioErr
         eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
     {
-        let n = std::sys::stdio::write_to(cap, self.fd, buf);
+        let n = cap.write_to(self.fd, buf);
         if n >= 0i64 { Ok(n as u64) } else { Err(StdioErr::Failed) }
     }
 
@@ -175,7 +176,7 @@ impl Stderr {
         let n: u64 = buf.len();
         fold (off = 0u64) meas(n - off, LINEAR) inv(off <= n) init by lia {
             if off < n {
-                let w = std::sys::stdio::write_to(cap, self.fd, &buf[off..]);
+                let w = cap.write_to(self.fd, &buf[off..]);
                 if w > 0i64 {
                     let nxt = off + (w as u64);
                     if nxt > off && nxt <= n {

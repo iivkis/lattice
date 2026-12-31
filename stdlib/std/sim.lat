@@ -17,11 +17,12 @@
 //! reaching it needs a `&Cap[k]` the provider is never given.
 //!
 //! What lives here today is what the checker and both executors already run:
-//! providers over scalars (`clock`, `rand`) and a filesystem (`fs::Mem` — size,
-//! directory-ness, "no such file", and the bytes at an offset). A file's content
-//! is an `own Vec[u8]`, so a test declares it and a program reads it. `write`,
-//! `net` and `stdio` are not here yet; that is `DEVIATIONS.md` D-119, not a
-//! silent omission.
+//! providers over scalars (`clock`, `rand`), a filesystem (`fs::Mem` — size,
+//! directory-ness, "no such file", and the bytes at an offset) and the
+//! standard streams (`stdio::Sink` — writes count and vanish, reads end).
+//! A file's content is an `own Vec[u8]`, so a test declares it and a program
+//! reads it. `Mem::write`, `net` and a recording `stdio` are not here yet;
+//! that is `DEVIATIONS.md` D-119, not a silent omission.
 //!
 //! Three limits are worth knowing before reading `fs`: a provider value is
 //! built through a constructor (`mem`, `fixed`, `seeded`) and, under a
@@ -557,5 +558,88 @@ pub fn main() -> i64
                         }
             }
         }
+    }
+}
+
+/// Deterministic standard streams (§12.2 `std::io`): a sink a test can
+/// name instead of the process's own descriptors.
+pub mod stdio {
+    /// The standard streams as the facade sees them: descriptor reads and
+    /// writes, answered by the kind's handler. The receiver is `&self` —
+    /// the sys token is a shared borrow and the descriptor surface is
+    /// stateless (the kernel holds the stream position, this trait does
+    /// not) — so a provider here answers from what it is, not from what
+    /// it remembers. `#[provider(stdio)]`: served by
+    /// `provides(stdio = …)`.
+    ///
+    /// The methods declare `eff(stdio)` — the interface belongs to the
+    /// kind, and the sys handler (`std::sys::stdio`) implements it at
+    /// exactly that effect; a provider discharges less (`eff()`).
+    #[provider(stdio)]
+    pub trait Stdio {
+        /// Read up to `buf.len()` bytes from `fd` into `buf`: the byte
+        /// count (`0` at end of input), or `-1` on error.
+        fn read_from(&self, fd: i32, buf: &mut [u8]) -> i64
+            eff(stdio) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// Write `buf` to `fd`: the byte count written (possibly short),
+        /// or `-1` on error.
+        fn write_to(&self, fd: i32, buf: &[u8]) -> i64
+            eff(stdio) cost(time <= 32, work <= 32, mem <= 32);
+    }
+
+    /// A stream that goes nowhere: writes count every byte and keep
+    /// none, reads answer end-of-input at once. This is the stdio a test
+    /// names when the question is control flow ("did the write loop
+    /// finish, how many bytes did it claim to write") rather than the
+    /// bytes themselves — capturing output for assertion is a recording
+    /// provider, which needs mutable state behind the shared borrow and
+    /// is not here yet (D-119).
+    pub struct Sink {}
+
+    impl Stdio for Sink {
+        fn read_from(&self, fd: i32, buf: &mut [u8]) -> i64
+            eff() cost(time <= 2, work <= 2, mem = 0)
+        {
+            0i64
+        }
+
+        fn write_to(&self, fd: i32, buf: &[u8]) -> i64
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            buf.len() as i64
+        }
+    }
+
+    /// The sink, as a function so a caller need not name the type.
+    #[example(r#"use std::io::stdin;
+use std::sim::stdio::sink;
+
+pub fn main() -> i64
+  provides(stdio = std::sim::stdio::Sink)
+  eff(stdio) cost(time <= 128, work <= 128, mem <= 64)
+{
+  let s = sink();
+  let inp = stdin();
+  let mut buf: own ByteBuf[4] = ByteBuf::new();
+  let mut i: u64 = 0u64;
+  while i < 4u64 {
+    match buf.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+    i = i + 1u64;
+  }
+  let view = buf.as_mut_bytes();
+  let code = match inp.read(view, &s) {
+    Result::Ok(n) => { if n == 0u64 { 0i64 } else { 1i64 } }
+    Result::Err(_) => 2i64,
+  };
+  buf.free();
+  code
+}"#)]
+    pub fn sink() -> Sink
+        requires true
+        ensures true
+        eff() cost(time <= 1, work <= 1, mem = 0)
+    {
+        Sink {}
     }
 }

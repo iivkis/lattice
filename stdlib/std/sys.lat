@@ -19,11 +19,11 @@
 //! (`sim::clock::Clock`, `sim::rand::Draw`, `sim::fs::Fs`); their methods
 //! declare `eff(k)`, which the sys handlers implement at exactly that
 //! effect and the providers discharge below (`eff()`). The handler impl on
-//! the token has landed for `clock` and `rand` (below, over the sealed
-//! reads); `fs` and `stdio` still serve their facades through the free
-//! functions of this module (D-119 step 2 continues kind by kind). An
-//! `impl` on `Cap[k]` outside this module is refused at the name pass —
-//! the token's implementation is sealed here.
+//! the token has landed for `clock`, `rand` and `stdio` (below, over the
+//! sealed reads); `fs` still serves its facade through the free functions
+//! of this module (D-119 step 2 continues kind by kind). An `impl` on
+//! `Cap[k]` outside this module is refused at the name pass — the token's
+//! implementation is sealed here.
 
 /// The system clock: monotonic time from the host C library.
 pub mod clock {
@@ -334,5 +334,26 @@ pub mod stdio {
         eff(stdio) cost(time <= 32, work <= 32, mem <= 32)
     {
         stdio_write(fd, buf, buf.len())
+    }
+
+    /// The sys handler of the kind (D-119 step 2): the `stdio` provider
+    /// trait on the token itself. A facade's `cap.read_from(..)` /
+    /// `cap.write_to(..)` in the default instantiation resolves here, and
+    /// the bodies are the sealed descriptor reads/writes above — the
+    /// crossing and its cost are exactly the free functions'. In a
+    /// `provides(stdio = …)` instantiation this impl is not linked at
+    /// all, and no bind of the kind enters that expansion.
+    impl std::sim::stdio::Stdio for Cap[stdio] {
+        fn read_from(&self, fd: i32, buf: &mut [u8]) -> i64
+            eff(stdio) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            read_from(self, fd, buf)
+        }
+
+        fn write_to(&self, fd: i32, buf: &[u8]) -> i64
+            eff(stdio) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            write_to(self, fd, buf)
+        }
     }
 }
