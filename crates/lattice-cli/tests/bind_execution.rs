@@ -307,3 +307,82 @@ fn a_missing_bind_library_is_refused_before_the_run() {
         "diagnostic:\n{everything}"
     );
 }
+
+/// D-119 step 0 (second half): the sys side of a kind lives in `std::sys`,
+/// and an ordinary app package reaches it through the stdlib link without
+/// declaring a bind of its own — no driver role, no `extern` block. The
+/// bodies the program names are spliced in, together with the anonymous
+/// bind block they call into, and the crossing executes and records like
+/// any user bind (D-105).
+#[test]
+fn sys_clock_executes_through_the_stdlib_link() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("sys-clock");
+    // No [arch] role: this is an app, and an app may not declare binds —
+    // it may call the sealed sys handler that does.
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"sysclock\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.lat"),
+        "pub fn main(cap: &Cap[clock]) -> i64 eff(clock) cost(time <= 64, work <= 64, mem <= 64) {\n    \
+         let ns = std::sys::clock::now_nanos(cap);\n    \
+         let sec = std::sys::clock::now_sec(cap);\n    \
+         if ns > 0u64 && sec >= 0i64 { 42i64 } else { -1i64 }\n}\n",
+    )
+    .unwrap();
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+
+    // Both facade calls crossed into the same `clock_gettime` bind, and the
+    // block was linked once (two spliced bodies, one declaration).
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(
+        trace.matches("b1|clock_gettime|").count(),
+        2,
+        "trace:\n{trace}"
+    );
+
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+
+    let exe = dir.join("sysclock_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}

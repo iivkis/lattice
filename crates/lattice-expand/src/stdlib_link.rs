@@ -63,6 +63,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("std::ser", include_str!("../../../stdlib/std/ser.lat")),
     ("std::sim", include_str!("../../../stdlib/std/sim.lat")),
     ("std::sort", include_str!("../../../stdlib/std/sort.lat")),
+    ("std::sys", include_str!("../../../stdlib/std/sys.lat")),
 ];
 
 fn source(module: &str) -> Option<&'static str> {
@@ -130,9 +131,25 @@ fn find_item(items: &[Item], path: &[String]) -> Option<Item> {
             _ => None,
         })?;
     }
-    scope
+    if let Some(item) = scope
         .iter()
         .find(|item| item.name().as_deref() == Some(last.as_str()))
+    {
+        return Some(item.clone());
+    }
+    // A bind function has no item of its own to name: the `extern "C"` block
+    // that declares it is anonymous (`Item::name` is `None`), so the name
+    // lookup above cannot reach it. The block is the item — splicing it is
+    // what makes the body's call resolvable, and `collect_blocks` then
+    // registers every function it declares. This is how a `std::sys` body
+    // reaches the world: the declaration stays in the library file, the
+    // program gains exactly the block its called bodies name.
+    scope
+        .iter()
+        .find(|item| match &item.kind {
+            ItemKind::Extern(block) => block.items.iter().any(|f| f.name.name == *last),
+            _ => false,
+        })
         .cloned()
 }
 
@@ -182,6 +199,18 @@ fn insert(items: &mut Vec<Item>, path: &[String], item: Item) -> bool {
             .any(|existing| existing.name().as_deref() == Some(first.as_str()))
         {
             return true; // already linked: splicing twice is not an error
+        }
+        // An anonymous bind block is keyed by the functions it declares, not
+        // by a name: two spliced bodies in one module that call into the same
+        // block (`std::sys::clock::now_nanos` and `now_sec` both read
+        // `clock_gettime`) must land it once, or the program holds two
+        // anonymous extern blocks and expansion refuses the duplicate.
+        if matches!(item.kind, ItemKind::Extern(_))
+            && items
+                .iter()
+                .any(|existing| same_bind_block(existing, &item))
+        {
+            return true;
         }
         items.push(item);
         return true;
@@ -424,6 +453,24 @@ fn land_anonymous(items: &mut Vec<Item>, prefix: &[String], item: Item) {
         return;
     };
     land_anonymous(inner, rest, item);
+}
+
+/// Whether two items are the same bind block: the same library and the same
+/// declared functions. The library is read off the block's own `#[bind(...)]`
+/// attributes (the block may carry the attribute, its functions may, or both —
+/// `bind::block_of` chains them at analysis time; here the union of spelled
+/// names is identity enough, because the same source block spliced twice
+/// spells identically).
+fn same_bind_block(a: &Item, b: &Item) -> bool {
+    fn declared(item: &Item) -> Option<Vec<String>> {
+        let ItemKind::Extern(block) = &item.kind else {
+            return None;
+        };
+        let mut names: Vec<String> = block.items.iter().map(|f| f.name.name.clone()).collect();
+        names.sort();
+        Some(names)
+    }
+    matches!((declared(a), declared(b)), (Some(x), Some(y)) if x == y)
 }
 
 /// Whether two items are the same `impl`: the trait it implements and the type

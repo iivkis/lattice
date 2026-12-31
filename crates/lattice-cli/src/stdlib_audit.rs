@@ -92,6 +92,14 @@ const EXAMPLE_BLOCKED: &[(&str, &str)] = &[
     // survive the call (D-30) while a multi-value return has no cross-module ABI
     // (D-55): `sha256` is the byte form, `sha256_word` is what a program reads.
     ("core::hash::sha256", "D-30/D-55"),
+    // The sys surface is implemented over `#[bind]` (D-119 over the D-105
+    // dispatcher): a program that calls it splices the bind block and is
+    // refused by default-options analysis until the header preflight has
+    // validated the boundary (E5003), so its example cannot check in the
+    // audit's headless leg. The executing form is regression-tested in
+    // `bind_execution::sys_clock_executes_through_the_stdlib_link`.
+    ("std::sys::clock::now_nanos", "D-119/D-105"),
+    ("std::sys::clock::now_sec", "D-119/D-105"),
 ];
 
 /// Every public function has an `#[example]` — the §12.4 half that makes
