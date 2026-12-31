@@ -42,6 +42,7 @@ pub const ALL: &[&str] = &[
     "CONTROL_FLOW",
     "COPY_CLONE_OVERLAP",
     "CORE_MISMATCH",
+    "COST_BELOW_DERIVED",
     "COST_EXCEEDS_TRAIT",
     "COST_UNBOUNDED",
     "COST_UNDERDECLARED",

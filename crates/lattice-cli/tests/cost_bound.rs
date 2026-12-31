@@ -1206,3 +1206,96 @@ fn push_into_a_parameter_prices_from_the_contract_length() {
         "no entry length, no mem claim: {line}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Declared vs derived (2026-12-31): a bound below what the body derives is
+// `E4007/COST_BELOW_DERIVED` where the derivation is *exact* — a straight-line
+// body with exact callees, where no `Iter` multiplies an upper bound and no
+// branch takes a `max`-by-sum. Everywhere else the derivation is an
+// over-approximation, and a tighter declaration may still be true: the
+// standard library declares `time <= 8` where a loop-carrying derivation says
+// 4101, so judging those would refuse the library, not the lie.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_straight_line_bound_below_the_derivation_is_refused() {
+    let src = "pub fn f(x: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) {\n\
+               \x20 let a = x + 1u64;\n\
+               \x20 let b = a * 2u64;\n\
+               \x20 let c = b - 3u64;\n\
+               \x20 c + a\n\
+               }\n";
+    let o = check("derived-below", src);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("COST_BELOW_DERIVED"), "{t}");
+    assert!(t.contains("the body derives"), "{t}");
+}
+
+#[test]
+fn a_loop_body_tighter_than_the_loose_derivation_is_not_refused() {
+    // 64 weighted operations per trip against a derivation that multiplies a
+    // capped `Iter`: the declaration is the author's, the derivation is loose,
+    // and refusing here would be refusing arithmetic, not a lie.
+    let src = "pub fn sum(n: u64) -> u64 requires n <= 1000 eff() cost(time <= n * 64, work <= n * 64, mem = 0) {\n\
+               \x20 let mut i = 0u64;\n\
+               \x20 let mut acc = 0u64;\n\
+               \x20 while i < n with (i = 0) meas (n - i, LINEAR) inv (i <= n) {\n\
+               \x20   acc = acc + i;\n\
+               \x20   i = i + 1u64;\n\
+               \x20 }\n\
+               \x20 acc\n\
+               }\n";
+    let o = check("derived-loop-loose", src);
+    let t = text(&o);
+    assert!(o.status.success(), "{t}");
+    assert!(!t.contains("COST_BELOW_DERIVED"), "{t}");
+}
+
+#[test]
+fn an_auto_bound_at_a_boundary_is_e4008_not_a_growth_complaint() {
+    // `time <= auto` asks for a derivation. When the derivation fails (a loop
+    // with no `meas`), the answer is the boundary refusal, exactly as if the
+    // dimension had been omitted — not "the bound does not grow with `n`",
+    // which is what reading the word `auto` as a constant produced.
+    let src = "#[export(\"k\")]\n\
+               pub fn k(n: u64) -> u64 eff() cost(time <= auto, work <= auto) {\n\
+               \x20 let mut i = 0u64;\n\
+               \x20 while i < n { i = i + 1u64; }\n\
+               \x20 i\n\
+               }\n";
+    let o = check("auto-boundary", src);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("E4008/COST_UNDERIVABLE"), "{t}");
+    assert!(!t.contains("COST_UNBOUNDED"), "{t}");
+}
+
+#[test]
+fn synthesis_reads_a_loop_invariant_call_argument() {
+    // The argument is passed once and read inside the loop, so lowering threads
+    // it through the loop's block parameters; the derivation has to follow the
+    // rotation, or a callee with a symbolic bound makes the whole function ⊤.
+    let src =
+        "pub fn callee(x: u64) -> u64 eff() cost(time <= x, work <= x, mem = 0) { x + 1u64 }\n\
+               pub fn caller(n: u64, m: u64) -> u64 requires n <= 1000 && m <= 1000 eff() {\n\
+               \x20 let mut i = 0u64;\n\
+               \x20 let mut s = 0u64;\n\
+               \x20 while i < n with (i = 0) meas (n - i, LINEAR) inv (i <= n) {\n\
+               \x20   s = s + callee(m);\n\
+               \x20   i = i + 1u64;\n\
+               \x20 }\n\
+               \x20 s\n\
+               }\n";
+    let out = view("synth-loop-arg", src);
+    let line = view_line(&out, "caller");
+    assert!(line.contains("time <="), "{line}");
+    // The bound keeps a parameter term (`m + …`) and a large constant, which is
+    // what a 1000-trip loop over a callee bounded by `m <= 1000` costs; a `⊤`
+    // derivation would leave the Core line as `cost(mem <= 0)`.
+    assert!(line.contains("cost(time <="), "{line}");
+    assert!(
+        line.contains("2008005") || line.contains("1000000"),
+        "the trips must be priced: {line}"
+    );
+}

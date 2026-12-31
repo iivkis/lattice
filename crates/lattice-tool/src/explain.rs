@@ -64,16 +64,22 @@ pub const TABLE: &[Entry] = &[
     e(ErrorCode::Separation, "a region interval overlaps where it must be separate, or an `Mmio`/region bound is missing.", "make the intervals disjoint, or declare the region the access belongs to."),
     e(
         ErrorCode::Cost,
-        "two rules are implemented. `COST_UNBOUNDED`: a declared `time`/`work` bound \
-         that does not grow with a parameter the body loops over (or recurses on). \
-         `COST_UNDERDECLARED` (D-01): a constant `time`/`work` bound below the \
+        "three rules are implemented. `COST_UNBOUNDED`: a declared `time`/`work` \
+         bound that does not grow with a parameter the body loops over (or recurses \
+         on). `COST_UNDERDECLARED` (D-01): a constant `time`/`work` bound below the \
          cheapest execution of the lowered body in §4.7 weighted Core operations, \
-         calls substituted with inferred minima. Symbolic bounds and `mem` peaks \
-         are not measured; `FP_UNCERTIFIED` is not issued (§4.7, D-109).",
+         calls substituted with inferred minima. `COST_BELOW_DERIVED` (D-135): a \
+         literal bound below the bound the body derives, judged only where that \
+         derivation is exact — a straight-line body with exact callees; elsewhere \
+         the derivation is an upper estimate and a tighter declaration may still be \
+         true. Symbolic bounds and `mem` peaks are otherwise not measured; \
+         `FP_UNCERTIFIED` is not issued (§4.7, D-109).",
         "name the parameter in the bound (`cost(time <= n, …)`), or make the trip count \
          a constant; a `requires` mentioning the parameter leaves the growth \
          question to the solver (`E4002`). For `COST_UNDERDECLARED`: raise the \
-         bound to at least the stated minimum, or simplify the body.",
+         bound to at least the stated minimum, or simplify the body. For \
+         `COST_BELOW_DERIVED`: take the derived bound (`<= auto`) or make the \
+         worst path cheaper.",
     ),
     e(ErrorCode::CostUnderivable, "the cost of an operation cannot be derived at all.", "use an operation with a cost model, or declare the cost of the callee."),
     e(ErrorCode::RawEscape, "§7.1 surface is used where it is not allowed, or not implemented in this build.", "remove the raw operation; reach the bytes through an `extern \"C\"` bind or a stdlib type."),

@@ -179,6 +179,15 @@ fn check_decl(decl: &FnDecl) -> Vec<Diagnostic> {
             if !matches!(bound.dim, CostDim::Time | CostDim::Work | CostDim::Span) {
                 continue;
             }
+            // `auto` (and an omitted dimension, which is the same thing) asks
+            // for a derivation rather than naming a constant: a bound that is
+            // underivable is `E4008/COST_UNDERIVABLE` at a contract boundary,
+            // not a "does not grow" claim — reading the word itself as a small
+            // constant refused `cost(time <= auto)` on exactly the bodies where
+            // writing nothing was accepted.
+            if is_auto_bound(&bound.expr) {
+                continue;
+            }
             let mut mentioned = BTreeSet::new();
             identifiers(&bound.expr, &mut mentioned);
             if mentioned.contains(name) {
@@ -621,7 +630,7 @@ impl SynthDim {
             SynthDim::Span => "span",
         }
     }
-    fn idx(self) -> usize {
+    pub(crate) fn idx(self) -> usize {
         self as usize
     }
     fn from_cost_dim(dim: CostDim) -> Option<SynthDim> {
@@ -641,6 +650,15 @@ impl SynthDim {
 pub(crate) struct SynthesizedFn {
     pub(crate) name: String,
     pub(crate) bounds: [Option<PolyBound>; 4],
+    /// What the body alone allows, for every dimension — including the ones the
+    /// author declared, where `bounds` keeps the declaration. This is what a
+    /// declared bound is judged against (`E4007/COST_BELOW_DERIVED`).
+    pub(crate) derived: [Option<PolyBound>; 4],
+    /// Whether that derivation is the *exact* cost rather than an
+    /// over-approximation: a straight-line body (no loop SCC, no conditional
+    /// terminator, so no `Iter` and no `max`-by-sum) whose callees are exact
+    /// too. Only an exact derivation proves a declared bound false.
+    pub(crate) exact: [bool; 4],
 }
 
 impl SynthesizedFn {
@@ -1011,6 +1029,48 @@ fn mu_upper(meas: &PolyBound, clauses: &[Expr], positions: &BTreeMap<String, usi
     first
 }
 
+/// Caps every atom of `p` by its upper bound from the contract (`requires`
+/// plus loop invariants), giving a bound that no longer mentions the atom.
+///
+/// This is what makes the `Iter` rule sound when `Iter` itself was capped: the
+/// trip count and the per-trip price may share a parameter, and
+/// `(cap of trips) · (price in that parameter)` is not an upper bound of the
+/// product — the true product is `trips · price(n)`, and with `trips <= 1000`
+/// and `price = 6n` the capped form `1000 · 6n` is below `6n²` at `n = 500`.
+/// Capping the price as well gives `1000 · 6000`, which holds.
+fn cap_atoms(p: &PolyBound, clauses: &[Expr], positions: &BTreeMap<String, usize>) -> SBound {
+    if p.terms.is_empty() {
+        return if p.constant >= 0 {
+            sb_const(p.constant)
+        } else {
+            None
+        };
+    }
+    let mut out = PolyBound::constant(p.constant);
+    for (mono, coeff) in &p.terms {
+        if *coeff < 0 {
+            return None;
+        }
+        let mut term = PolyBound::constant(*coeff);
+        for atom in mono {
+            let single = PolyBound {
+                constant: 0,
+                terms: [(vec![atom.clone()], 1)].into_iter().collect(),
+            };
+            let cap = mu_upper(&single, clauses, positions)?;
+            if !cap.terms.is_empty() {
+                return None;
+            }
+            term.mul(&cap)?;
+        }
+        out.absorb(&term, 1)?;
+    }
+    if out.constant < 0 || out.terms.values().any(|c| *c < 0) {
+        return None;
+    }
+    Some(out)
+}
+
 /// Strong-component decomposition (Tarjan) over `0..n`.
 fn tarjan_scc(n: usize, succs: &[Vec<usize>]) -> Vec<Vec<usize>> {
     struct T {
@@ -1153,6 +1213,107 @@ fn subst(cb: &PolyBound, args: &[Option<PolyBound>]) -> SBound {
 /// Static size of one allocation element type, for the loose `mem` sum.
 /// Only primitive spellings are read; anything composed is ⊤ for `mem`
 /// (`sizeof` over layout is the Phase C peak algebra's business).
+/// Names the block parameters that carry a value the walk can resolve.
+///
+/// Every CFG edge constrains its target region's parameter to the argument it
+/// passes, so parameters and arguments fall into equivalence classes. A class
+/// that holds exactly one *nameable* value — a value that is not itself a block
+/// parameter (a `Ghost` for a function parameter, any instruction result) —
+/// names every parameter in it, which is what makes a loop-invariant call
+/// argument readable. A class with two nameable values is a parameter the loop
+/// assigns differently on different edges, and a class with none is a rotation
+/// with no way in: both stay unnamed, the answer this map gave before for every
+/// block parameter.
+fn block_parameter_aliases(f: &CoreFn) -> BTreeMap<ValueId, ValueId> {
+    let is_param: BTreeSet<ValueId> = f
+        .regions
+        .iter()
+        .flat_map(|r| r.params.iter().map(|(v, _)| *v))
+        .collect();
+    if is_param.is_empty() {
+        return BTreeMap::new();
+    }
+
+    fn find(parent: &mut BTreeMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
+        let mut root = v;
+        while let Some(&p) = parent.get(&root) {
+            if p == root {
+                break;
+            }
+            root = p;
+        }
+        while v != root {
+            let next = parent[&v];
+            parent.insert(v, root);
+            v = next;
+        }
+        root
+    }
+
+    let mut parent: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let mut members: BTreeSet<ValueId> = is_param.iter().copied().collect();
+    for r in &f.regions {
+        let mut edges: Vec<(&[ValueId], RegionId)> = Vec::new();
+        match &r.term {
+            Terminator::Jmp { target, args } => edges.push((args, *target)),
+            Terminator::Br {
+                then_args,
+                then_region,
+                else_args,
+                else_region,
+                ..
+            } => {
+                edges.push((then_args, *then_region));
+                edges.push((else_args, *else_region));
+            }
+            _ => {}
+        }
+        for (args, target) in edges {
+            let Some(t) = f.regions.iter().find(|t| t.id == target) else {
+                continue;
+            };
+            for (k, (p, _)) in t.params.iter().enumerate() {
+                let Some(&arg) = args.get(k) else {
+                    continue;
+                };
+                members.insert(arg);
+                let (ra, rb) = (find(&mut parent, *p), find(&mut parent, arg));
+                if ra != rb {
+                    parent.insert(ra, rb);
+                }
+            }
+        }
+    }
+
+    // The nameable value of each class, or `None` where the class holds two.
+    let mut named: BTreeMap<ValueId, Option<ValueId>> = BTreeMap::new();
+    for &m in &members {
+        let root = find(&mut parent, m);
+        if is_param.contains(&m) {
+            named.entry(root).or_insert(None);
+            continue;
+        }
+        let slot = named.entry(root).or_insert(Some(m));
+        if let Some(existing) = *slot {
+            if existing != m {
+                *slot = None;
+            }
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for &m in &members {
+        if !is_param.contains(&m) {
+            continue;
+        }
+        let root = find(&mut parent, m);
+        if let Some(Some(value)) = named.get(&root) {
+            out.insert(m, *value);
+        }
+    }
+    out
+}
+
 fn sizeof_prim(ty: &str) -> Option<u64> {
     Some(match ty {
         "bool" | "u8" | "i8" => 1,
@@ -1208,6 +1369,12 @@ struct DefMap<'a> {
     f: &'a CoreFn,
     def: BTreeMap<ValueId, (usize, usize)>,
     params: BTreeMap<ValueId, PolyBound>,
+    /// Block parameters that carry a value this map can name: lowering threads
+    /// loop-invariant values (a call argument read inside a loop) through block
+    /// parameters, so the use inside the loop is a parameter rather than the
+    /// value the caller passed. Each entry names the one value the whole
+    /// rotation agrees on; a parameter the loop actually assigns stays unnamed.
+    block_alias: BTreeMap<ValueId, ValueId>,
 }
 
 impl<'a> DefMap<'a> {
@@ -1220,6 +1387,8 @@ impl<'a> DefMap<'a> {
                 }
             }
         }
+        let block_alias = block_parameter_aliases(f);
+
         let mut params = BTreeMap::new();
         if let Some(decl) = decl {
             let positions = param_positions(&decl.params);
@@ -1250,7 +1419,12 @@ impl<'a> DefMap<'a> {
                 }
             }
         }
-        DefMap { f, def, params }
+        DefMap {
+            f,
+            def,
+            params,
+            block_alias,
+        }
     }
 
     fn expr_of(&self, v: ValueId, visiting: &mut BTreeSet<ValueId>) -> SBound {
@@ -1259,6 +1433,11 @@ impl<'a> DefMap<'a> {
         }
         if !visiting.insert(v) {
             return None;
+        }
+        if let Some(&aliased) = self.block_alias.get(&v) {
+            let seen = self.expr_of(aliased, visiting);
+            visiting.remove(&v);
+            return seen;
         }
         let result = 'compute: {
             let Some(&(ri, ii)) = self.def.get(&v) else {
@@ -1657,6 +1836,18 @@ impl<'a> SynthCtx<'a> {
         None
     }
 
+    /// `requires` plus every loop invariant of `f`, with the parameter
+    /// positions — the hypotheses `mu_upper` and `cap_atoms` read.
+    fn contract_clauses(&self, f: &CoreFn) -> Option<(Vec<Expr>, BTreeMap<String, usize>)> {
+        let surf = self.decls.get(f.name.as_str())?;
+        let decl = surf.decl;
+        let positions = param_positions(&decl.params);
+        let loops = loop_ctx(decl, &positions);
+        let mut clauses: Vec<Expr> = decl.clauses.requires.clone();
+        clauses.extend(loops.invs.iter().cloned());
+        Some((clauses, positions))
+    }
+
     /// Worst-path bound of one body in `dim` (§4.7 composition over the
     /// lowered CFG; loop SCCs priced by the `Iter` formula).
     fn body_bound(&self, f: &CoreFn, dim: SynthDim) -> SBound {
@@ -1813,7 +2004,18 @@ impl<'a> SynthCtx<'a> {
             // A completing exit inside the loop body is priced by the same
             // Iter formula (it can only shorten the path).
             let iter = self.iter_for(f, comp);
-            let per_trip = sb_add(body_rel, guard_rel.clone());
+            let mut per_trip = sb_add(body_rel, guard_rel.clone());
+            // A capped `Iter` (a constant from the contract) must not multiply a
+            // price that still mentions the parameter the cap came from: cap the
+            // price too, or give up. An `Iter` read off the measure itself (`n`)
+            // is exact and multiplies whatever the body costs.
+            let iter_is_capped = matches!(&iter, Some(p) if p.terms.is_empty());
+            if iter_is_capped && matches!(&per_trip, Some(p) if !p.terms.is_empty()) {
+                per_trip = match (per_trip.as_ref(), self.contract_clauses(f)) {
+                    (Some(p), Some((clauses, positions))) => cap_atoms(p, &clauses, &positions),
+                    _ => None,
+                };
+            }
             let scc_val = sb_add(
                 sb_add(entry_cost.clone(), sb_mul(iter, per_trip)),
                 guard_rel,
@@ -3525,7 +3727,7 @@ fn record_region_push(
     record_push(pushes, v, delta);
 }
 
-fn render_poly(p: &PolyBound, names: &[String]) -> Option<String> {
+pub(crate) fn render_poly(p: &PolyBound, names: &[String]) -> Option<String> {
     if p.constant < 0 || p.terms.values().any(|c| *c <= 0) {
         return None;
     }
@@ -3831,10 +4033,125 @@ pub(crate) fn synthesize(
     // bound is part of the signature callers substitute). Declared entries
     // are never rewritten; a written `auto` is replaced in place; missing
     // dimensions append in time/work/mem order.
+    // The body's own bound for the dimensions the author declared, which the
+    // table above never stores (a declared cell is the declaration): the
+    // declared-vs-derived check needs both numbers. Wildcarded dimensions are
+    // not walked twice — their table cell is already the derivation.
+    let declared_derived: Vec<[Option<PolyBound>; 4]> = (0..ctx.funcs.len())
+        .map(|i| {
+            let mut out: [Option<PolyBound>; 4] = [None, None, None, None];
+            for dim in SYNTH_DIMS {
+                let declared = ctx_declared(ctx_surf(&ctx, i), dim);
+                if matches!(declared, Declared::Known(_)) {
+                    out[dim.idx()] = ctx.body_bound(&ctx.funcs[i], dim);
+                }
+            }
+            out
+        })
+        .collect();
+
+    // Which derivations are exact. A body is exact when it runs the same
+    // instructions however it is called — no loop SCC (`Iter` multiplies an
+    // upper bound), no conditional terminator (`max` of two polynomials is
+    // summed, which is sound but loose) — and every callee's bound is exact
+    // too. Only exactness makes "declared below derived" a proof: everywhere
+    // else the derivation is an over-approximation and a tighter declaration
+    // may still be true (measured: the standard library declares `time <= 8`
+    // where a loop-carrying derivation says 4101).
+    let calls: Vec<Vec<usize>> = (0..ctx.funcs.len())
+        .map(|i| {
+            let mut out = Vec::new();
+            for r in &ctx.funcs[i].regions {
+                for ins in &r.instrs {
+                    let target = match &ins.op {
+                        Op::Call { target, .. } => Some(target),
+                        Op::Grad { target } => Some(target),
+                        _ => None,
+                    };
+                    if let Some(c) = target.and_then(|t| ctx.resolve_idx(t)) {
+                        out.push(c);
+                    }
+                }
+            }
+            out
+        })
+        .collect();
+    let straight: Vec<bool> = (0..ctx.funcs.len())
+        .map(|i| {
+            let f = &ctx.funcs[i];
+            // Spawn/await carry the 1024-step spawn axiom and a join, which an
+            // author's own count does not include: an async or parallel body is
+            // never "exact" for judging a declaration.
+            let conditional = f.regions.iter().any(|r| {
+                matches!(
+                    r.term,
+                    Terminator::Br { .. }
+                        | Terminator::FoldBrk(_)
+                        | Terminator::ParJoin(_)
+                        | Terminator::Suspend(..)
+                        | Terminator::Yield(..)
+                ) || r.instrs.iter().any(|i| matches!(i.op, Op::Spawn))
+            });
+            let loops = {
+                let graph = RegionGraph::build(f);
+                let sccs = tarjan_scc(graph.succs.len(), &graph.succs);
+                sccs.iter()
+                    .any(|c| c.len() > 1 || c.iter().any(|&v| graph.succs[v].contains(&v)))
+            };
+            !conditional && !loops
+        })
+        .collect();
+    let mut exact: Vec<[bool; 4]> = (0..ctx.funcs.len()).map(|_| [straight[0]; 4]).collect();
+    for i in 0..exact.len() {
+        for dim in SYNTH_DIMS {
+            exact[i][dim.idx()] = straight[i];
+        }
+    }
+    for _ in 0..8 {
+        let mut changed = false;
+        for i in 0..exact.len() {
+            if !straight[i] {
+                continue;
+            }
+            for dim in SYNTH_DIMS {
+                if !exact[i][dim.idx()] {
+                    continue;
+                }
+                let callees_ok = calls[i].iter().all(|&c| {
+                    // A callee's contribution is exact when its bound is the one
+                    // its own body derives — a declared bound wider than that is
+                    // the author's slack, and the caller inherits the slack.
+                    let derived_here = declared_derived[i][dim.idx()].clone();
+                    let _ = derived_here;
+                    match (
+                        declared_derived[c][dim.idx()].as_ref(),
+                        ctx.table
+                            .get(&old_hashes[c])
+                            .and_then(|cells| cells[dim.idx()].bound()),
+                    ) {
+                        (Some(d), Some(b)) => d == &b,
+                        (None, _) => exact[c][dim.idx()],
+                        _ => false,
+                    }
+                });
+                if !callees_ok {
+                    exact[i][dim.idx()] = false;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
     let funcs: &mut [CoreFn] = &mut *ctx.funcs;
     let mut synthesized: Vec<SynthesizedFn> = Vec::with_capacity(funcs.len());
     for (i, f) in funcs.iter_mut().enumerate() {
         let cells = &ctx.table[&old_hashes[i]];
+        let body_only: [Option<PolyBound>; 4] =
+            std::array::from_fn(|k| declared_derived[i][k].clone());
+        let body_exact: [bool; 4] = std::array::from_fn(|k| exact[i][k]);
         let names: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
         let mut bounds: [Option<PolyBound>; 4] = [None, None, None, None];
         let mut changed = false;
@@ -3889,6 +4206,8 @@ pub(crate) fn synthesize(
         synthesized.push(SynthesizedFn {
             name: f.name.clone(),
             bounds,
+            derived: body_only,
+            exact: body_exact,
         });
     }
     (diags, synthesized)

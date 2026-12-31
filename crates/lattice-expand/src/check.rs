@@ -585,6 +585,7 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
         &synth_bounds,
         &mut ex.diagnostics,
     );
+    check_declared_against_derived(&flat_items, &synth_bounds, &mut ex.diagnostics);
     ex.diagnostics
         .extend(crate::cost::check_core(&lowered.funcs, &flat));
 
@@ -2072,6 +2073,147 @@ fn impl_cost_fits_trait(
                     }
                 }
             }
+        }
+    }
+}
+
+/// A declared bound must not sit below the bound the compiler derived from the
+/// same body (`E4007/COST_BELOW_DERIVED`).
+///
+/// Synthesis is an upper bound of the body over the same §4.7 algebra the
+/// declared bound is judged by, so a claim tighter than it is a claim nothing
+/// here can check — the compiler would be trusting a number it can prove is
+/// not needed, and `cost(time <= n)` on a quadratic body would pass unread
+/// (measured before this check: `n` on a body costing `6n²`, and `time <= x`
+/// with an `x` that may be zero, both accepted). The remedy is `<= auto`, not
+/// a smaller number: the derived bound is the one the rest of the analysis
+/// (callers substituting the callee's cost, trait conformance) is built on.
+///
+/// `auto` and an omitted dimension are not declared text here — synthesis
+/// wrote them — so they are skipped.
+fn check_declared_against_derived(
+    items: &[Item],
+    synth: &[crate::cost::SynthesizedFn],
+    out: &mut Vec<Diagnostic>,
+) {
+    fn is_auto(e: &Expr) -> bool {
+        matches!(&e.kind, ExprKind::Path { path, .. }
+            if path.segments.len() == 1 && path.segments[0].name == "auto")
+    }
+    let synth_by_name: BTreeMap<&str, &crate::cost::SynthesizedFn> =
+        synth.iter().map(|s| (s.name.as_str(), s)).collect();
+    let mut judge = |decl: &FnDecl, core_name: &str| {
+        let positions = param_positions(&decl.params);
+        let mut ordered: Vec<String> = vec![String::new(); decl.params.len()];
+        for (name, pos) in &positions {
+            if *pos < ordered.len() {
+                ordered[*pos] = name.clone();
+            }
+        }
+        for (dim, bound) in bounds_by_dim(&decl.clauses.cost) {
+            let sdim = match dim {
+                CostDim::Time => crate::cost::SynthDim::Time,
+                CostDim::Work => crate::cost::SynthDim::Work,
+                CostDim::Span => crate::cost::SynthDim::Span,
+                // `mem` is a peak over live bytes, and the object a body returns
+                // is live inside it: every fixture that says `mem = 0` over
+                // `Holder { … }` means "the call allocates nothing more", which
+                // the unit `mem` does not express. The peak algebra is D-109's
+                // business, not this rule's.
+                CostDim::Mem | CostDim::Model => continue,
+            };
+            if is_auto(&bound.expr) {
+                continue;
+            }
+            let Some(synth_fn) = synth_by_name.get(core_name) else {
+                continue;
+            };
+            // A declared bound below a *loose* derivation proves nothing; only
+            // the exact case (straight-line body, exact callees) is a witness.
+            if !synth_fn.exact[sdim.idx()] {
+                continue;
+            }
+            let Some(derived) = synth_fn.derived[sdim.idx()].as_ref() else {
+                continue;
+            };
+            let Some(declared) = poly_bound(&bound.expr, &positions) else {
+                continue;
+            };
+            // Only a literal claim is compared. A symbolic bound like
+            // `time <= 10 * n` is zero at `n = 0` while a one-instruction body
+            // still costs one, and refusing that would refuse the whole
+            // standard library's idiom (`time <= n * 64` over a cheap trip) —
+            // the zero point is not an input those bounds are written against.
+            if !declared.terms.is_empty() {
+                continue;
+            }
+            let derived_text =
+                crate::cost::render_poly(derived, &ordered).unwrap_or_else(|| "auto".to_string());
+            let dim_name = cost_dim_name(dim);
+            let Some((_, _trait_wording)) = bound_witness_poly(
+                derived,
+                &declared,
+                &decl.params,
+                &decl.params,
+                &decl.clauses.requires,
+                &decl.clauses.requires,
+                dim_name,
+            ) else {
+                continue;
+            };
+            // The trait comparison's own wording ("wider than the trait's")
+            // does not apply here, so the counterexample is restated: the
+            // derivation is a constant often enough that the zero point is a
+            // concrete witness, and the difference is named when it is not.
+            let counterexample = if declared.constant < derived.constant {
+                format!(
+                    "`{dim_name}` at zero inputs: the body derives {}, the declaration allows {}",
+                    derived.constant, declared.constant
+                )
+            } else {
+                format!(
+                    "the body derives `{dim_name} <= {}`; the declaration is below it",
+                    derived_text
+                )
+            };
+            let op = match bound.op {
+                lattice_ast::surface::CostOp::Le => "<=",
+                lattice_ast::surface::CostOp::Eq => "=",
+            };
+            let text = crate::lower::expr_text(&bound.expr);
+            let mut diagnostic = Diagnostic::new(
+                ErrorCode::Cost,
+                decl.name.span,
+                format!(
+                    "`{dim_name}` of `{}` is declared below the bound the body derives — \
+                     {counterexample}: over the same §4.7 algebra the body costs \
+                     `{dim_name} <= {derived_text}`, so `{dim_name} {op} {text}` is a \
+                     claim nothing here can check (write `{dim_name} <= auto` to take \
+                     the derived bound, or make the worst path cheaper)",
+                    decl.name.name,
+                ),
+            )
+            .with_subcode("COST_BELOW_DERIVED")
+            .with_counterexample(counterexample);
+            diagnostic.goal = Some(format!(
+                "`{dim_name}` of `{}` must not be tighter than the derived bound",
+                decl.name.name
+            ));
+            out.push(diagnostic);
+        }
+    };
+    for item in items {
+        match &item.kind {
+            ItemKind::Fn(decl) => judge(decl, &decl.name.name),
+            ItemKind::Impl(imp) => {
+                let owner = lattice_expand_head(&imp.self_ty);
+                for it in &imp.items {
+                    if let lattice_ast::surface::ImplItem::Fn(decl) = it {
+                        judge(decl, &format!("{owner}::{}", decl.name.name));
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
