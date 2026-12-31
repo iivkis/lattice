@@ -4,21 +4,26 @@
 //! A kind `k` has exactly two ways to be served, and they meet at the
 //! provider trait `#[provider(k)]`: the sealed sys handler in this module,
 //! implemented over `#[bind]` primitives, and a user provider (`std::sim`
-//! today) implemented over ordinary values. The seam is declared here first
-//! and substituted later: until the `Cap[k]` elaboration lands (D-119 step
-//! 1), a sys handler is reached through facade functions that take the
-//! `&Cap[k]` borrow the entry injected, and the sys side of a kind is a
-//! function surface, not yet a value type. What is already true and must
-//! stay true: the binds that reach the world live in this module and
-//! nowhere else in `std` — a facade (`std::time`, `std::fs`, …) may call
-//! here, never declare a bind of its own (§12.2, `STD_FACADE_BIND`).
+//! today) implemented over ordinary values. The `Cap[k]` elaboration that
+//! chooses between them landed at D-119 step 1: a root's
+//! `provides(k = …)` elaborates the token type to the provider's, and in
+//! the default instantiation `Cap[k]` keeps its sealed-token meaning — so
+//! the sys handler of a kind is an `impl` of the kind's trait *on the
+//! token*, reached by a facade's trait call on the `&Cap[k]` borrow exactly
+//! as the provider's impl is reached under elaboration. What is already
+//! true and must stay true: the binds that reach the world live in this
+//! module and nowhere else in `std` — a facade (`std::time`, `std::fs`, …)
+//! may call here, never declare a bind of its own (§12.2, `STD_FACADE_BIND`).
 //!
 //! `#[provider(k)]` traits are declared once per kind, today in `std::sim`
-//! (`sim::clock::Clock`, `sim::rand::Draw`, `sim::fs::Fs`); the sys handler
-//! types that implement them land with the elaboration step, together with
-//! the `eff(k)` those trait methods will then declare. This module is the
-//! executable half that step substitutes: real binds, real costs, recorded
-//! crossings.
+//! (`sim::clock::Clock`, `sim::rand::Draw`, `sim::fs::Fs`); their methods
+//! declare `eff(k)`, which the sys handlers implement at exactly that
+//! effect and the providers discharge below (`eff()`). The handler impl on
+//! the token has landed for `clock` (below, over the sealed reads); `rand`,
+//! `fs` and `stdio` still serve their facades through the free functions
+//! of this module (D-119 step 2 continues kind by kind). An `impl` on
+//! `Cap[k]` outside this module is refused at the name pass — the token's
+//! implementation is sealed here.
 
 /// The system clock: monotonic time from the host C library.
 pub mod clock {
@@ -84,6 +89,28 @@ pub mod clock {
         let mut ts = Timespec { tv_sec: 0i64, tv_nsec: 0i64 };
         let rc = clock_gettime(1i32, &mut ts);
         if rc == 0i32 { ts.tv_sec } else { -1i64 }
+    }
+
+    /// The sys handler of the kind (D-119): the `clock` provider trait on
+    /// the token itself. A facade's `cap.now_nanos()` in the default
+    /// instantiation — no root named a provider, so the receiver keeps its
+    /// `Cap[clock]` type — resolves here, and the body is the sealed read
+    /// above, so the bind crossing and its cost are exactly the free
+    /// function's. In a `provides(clock = …)` instantiation this impl is
+    /// not linked at all: the elaborated receiver resolves to the
+    /// provider's impl, and no bind of the kind enters that expansion.
+    impl std::sim::clock::Clock for Cap[clock] {
+        fn now_nanos(&self) -> u64
+            eff(clock) cost(time <= 16, work <= 16, mem <= 16)
+        {
+            now_nanos(self)
+        }
+
+        fn wall(&self) -> (i64, u64)
+            eff(clock) cost(time <= 16, work <= 16, mem <= 16)
+        {
+            wall_clock(self)
+        }
     }
 }
 

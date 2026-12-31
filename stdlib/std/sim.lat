@@ -41,11 +41,24 @@ pub mod clock {
     /// `#[provider(clock)]` is what makes this the trait a root's
     /// `provides(clock = …)` may name (`docs/TESTABILITY.md` §2a): the kind and
     /// its trait are associated by declaration, not by spelling.
+    ///
+    /// The methods declare `eff(clock)` — the interface belongs to the kind,
+    /// and the sys handler (`std::sys::clock`, over the `clock_gettime`
+    /// bind) implements it at exactly that effect; a provider discharges
+    /// less (`eff()`), because a pinned number touches no world. Which impl
+    /// a call on `&Cap[clock]` reaches is the elaboration's decision, taken
+    /// once per expansion (D-119).
     #[provider(clock)]
     pub trait Clock {
         /// Nanoseconds since the epoch the provider was created with.
         fn now_nanos(&self) -> u64
-            eff() cost(time <= 1, work <= 1, mem = 0);
+            eff(clock) cost(time <= 16, work <= 16, mem = 0);
+
+        /// The wall clock as one read: whole seconds since the epoch and
+        /// the nanosecond remainder, so the two halves can never disagree
+        /// (`std::time::SystemTime` is built from the pair).
+        fn wall(&self) -> (i64, u64)
+            eff(clock) cost(time <= 16, work <= 16, mem = 0);
     }
 
     /// A clock that never moves: every read answers `at`.
@@ -59,6 +72,14 @@ pub mod clock {
             eff() cost(time <= 1, work <= 1, mem = 0)
         {
             self.at
+        }
+
+        /// The pinned instant read as a wall clock: the same `at`, split
+        /// once, so a test that pins time pins both readings together.
+        fn wall(&self) -> (i64, u64)
+            eff() cost(time <= 4, work <= 4, mem = 0)
+        {
+            ((self.at / 1_000_000_000u64) as i64, self.at % 1_000_000_000u64)
         }
     }
 

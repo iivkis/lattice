@@ -2281,8 +2281,14 @@ fn translate(
                     let lir_ty = formal_ty
                         .and_then(|t| stored_lir_ty(t, &opts.layout))
                         .or_else(|| actual_ty.and_then(|t| stored_lir_ty(t, &opts.layout)));
+                    // A `?` formal (an uninstantiated self parameter) must not
+                    // hide an erased actual: the token argument leaves LIR
+                    // because of what it is, not because of what the call
+                    // site managed to name.
+                    let erased = formal_ty.map(definitely_erased_type).unwrap_or(false)
+                        || actual_ty.map(definitely_erased_type).unwrap_or(false);
                     let Some(lir_ty) = lir_ty else {
-                        if formal_ty.map(definitely_erased_type).unwrap_or(false) {
+                        if erased {
                             continue;
                         }
                         return None;
@@ -2290,7 +2296,7 @@ fn translate(
                     if let Some(value) = ctx.value(*operand) {
                         args.push((value, lir_ty.clone()));
                         sig_params.push(lir_ty);
-                    } else if !formal_ty.map(definitely_erased_type).unwrap_or(false) {
+                    } else if !erased {
                         return None;
                     }
                 }
@@ -2346,10 +2352,16 @@ fn translate(
                 let lir_ty = formal_ty
                     .and_then(|t| stored_lir_ty(t, &opts.layout))
                     .or_else(|| actual_ty.and_then(|t| stored_lir_ty(t, &opts.layout)));
+                // A `?` formal (an uninstantiated self parameter — `Param::ty`
+                // is `None` for `self`, so method calls annotate it as `?`)
+                // must not hide an erased actual: the token argument leaves
+                // LIR because of what it is, not because of what the call
+                // site managed to name.
+                let erased = formal_ty.map(definitely_erased_type).unwrap_or(false)
+                    || actual_ty.map(definitely_erased_type).unwrap_or(false);
                 let Some(lir_ty) = lir_ty else {
-                    // A genuinely erased formal has no operand in LIR. Anything
+                    // A genuinely erased argument has no operand in LIR. Anything
                     // else is a missing Φ entry, not permission to invent a value.
-                    let erased = formal_ty.map(definitely_erased_type).unwrap_or(false);
                     if erased {
                         continue;
                     }
@@ -2357,11 +2369,8 @@ fn translate(
                 };
                 if let Some(value) = ctx.value(*operand) {
                     args.push((value, lir_ty));
-                } else {
-                    let erased = formal_ty.map(definitely_erased_type).unwrap_or(false);
-                    if !erased {
-                        return None;
-                    }
+                } else if !erased {
+                    return None;
                 }
             }
             let aggregate = returns.len() > 1;

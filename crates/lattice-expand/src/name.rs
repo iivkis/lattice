@@ -114,6 +114,9 @@ pub struct ImplEntry {
     pub is_inherent: bool,
     /// Head of the trait's first type argument (`From[E]` → `E`).
     pub trait_arg: Option<String>,
+    /// Head of the self type's first type argument (`Cap[clock]` → `clock`):
+    /// the kind, when the self type is a kind-indexed family.
+    pub self_kind: Option<String>,
 }
 
 impl ModuleTree {
@@ -271,6 +274,17 @@ fn collect_into(
                             _ => None,
                         })
                     }),
+                    self_kind: match &i.self_ty.kind {
+                        lattice_ast::surface::TypeKind::Path { args, .. } => {
+                            args.first().and_then(|a| match a {
+                                lattice_ast::surface::TypeArg::Type(t) => {
+                                    Some(crate::types::head_name(t))
+                                }
+                                _ => None,
+                            })
+                        }
+                        _ => None,
+                    },
                 };
                 tree.impls.push(entry);
                 add(
@@ -476,6 +490,34 @@ pub fn check_coherence(tree: &ModuleTree, out: &mut Vec<Diagnostic>) {
                 .unwrap_or_default()
         });
         let self_ty = imp.self_ty_name.clone().unwrap_or_default();
+        // The sys handler types are sealed to `std::sys` (`docs/TESTABILITY.md`
+        // §2 rule 2): an `impl` on `Cap[k]` *is* the system instantiation of
+        // the kind, and a program that writes one in its own module shadows
+        // the handler a facade's `&Cap[k]` resolves to — the token would
+        // answer to a second, user-written implementation of the world. The
+        // sealed module is `std::sys` once linked; checked standalone (the
+        // library audit checks each `std` file as its own program) the same
+        // items sit under the kind's own module name, which is the same
+        // declaration seen without the link prefix — both are the handler's
+        // home, and a program module spelled exactly like it is mimicry the
+        // resolution order already answers (the spliced handler registers
+        // after the program's own items).
+        let sealed_home = (imp.module.len() >= 2
+            && imp.module[0] == "std"
+            && imp.module[1] == "sys")
+            || (imp.module.len() == 1 && imp.self_kind.as_deref() == Some(imp.module[0].as_str()));
+        if self_ty == "Cap" && !sealed_home {
+            out.push(
+                Diagnostic::new(
+                    ErrorCode::Name,
+                    imp.span,
+                    "an `impl` on `Cap[k]` is the sealed sys handler of the kind \
+                     (`std::sys`); a program may not implement on the capability token",
+                )
+                .with_subcode("COHERENCE"),
+            );
+            continue;
+        }
         if let Some(tn) = &trait_name {
             let trait_def = tree
                 .items

@@ -191,9 +191,18 @@ fn declares_trait(items: &[Item], path: &[String]) -> bool {
 ///
 /// The type and its impl live in the same module — the same rule `impls_for`
 /// follows — so the search starts at the scope the path names and walks down
-/// through nested inline modules. A trait impl is not a hit: its methods are
-/// the trait's declarations, handled by `declares_trait`.
-fn find_impl_method(items: &[Item], path: &[String]) -> Option<(Vec<String>, Item)> {
+/// through nested inline modules. A trait impl is not a hit in the inherent
+/// search: its methods are the trait's declarations, handled by
+/// `declares_trait` when the key names the trait itself. With `want_trait`
+/// the search is the mirror image — a key that names a *concrete* owner
+/// (`std::sys::clock::Cap::now_nanos`, the sys handler on the token;
+/// `std::sim::clock::Fixed::now_nanos`, a provider) finds the trait impl
+/// that supplies the method, and lands it whole on the same terms.
+fn find_impl_method(
+    items: &[Item],
+    path: &[String],
+    want_trait: bool,
+) -> Option<(Vec<String>, Item)> {
     use lattice_ast::surface::ImplItem;
     let (method, owner_path) = path.split_last()?;
     let (type_name, dirs) = owner_path.split_last()?;
@@ -209,11 +218,12 @@ fn find_impl_method(items: &[Item], path: &[String]) -> Option<(Vec<String>, Ite
         at: &mut Vec<String>,
         type_name: &str,
         method: &str,
+        want_trait: bool,
     ) -> Option<(Vec<String>, Item)> {
         for item in items {
             match &item.kind {
                 ItemKind::Impl(im) => {
-                    if im.trait_ref.is_none()
+                    if im.trait_ref.is_some() == want_trait
                         && impl_self_name(item).as_deref() == Some(type_name)
                         && im.items.iter().any(|it| {
                             matches!(
@@ -230,7 +240,7 @@ fn find_impl_method(items: &[Item], path: &[String]) -> Option<(Vec<String>, Ite
                 ItemKind::Mod(m) => {
                     if let Some(inner) = &m.items {
                         at.push(m.name.name.clone());
-                        let hit = walk(inner, at, type_name, method);
+                        let hit = walk(inner, at, type_name, method, want_trait);
                         at.pop();
                         if hit.is_some() {
                             return hit;
@@ -243,7 +253,7 @@ fn find_impl_method(items: &[Item], path: &[String]) -> Option<(Vec<String>, Ite
         None
     }
     let mut at: Vec<String> = dirs.to_vec();
-    walk(scope, &mut at, type_name, method)
+    walk(scope, &mut at, type_name, method, want_trait)
 }
 
 /// Insert `item` at `path`, creating the `pub mod` blocks it needs.
@@ -344,11 +354,31 @@ pub fn splice(items: &mut Vec<Item>, keys: &BTreeSet<String>) -> Vec<String> {
             // reach. The impl is landed whole — its methods call each other
             // through values, so a method-at-a-time splice would strand the
             // siblings — and the closure over its own calls is chased the
-            // same way as for any spliced body.
-            if let Some((type_at, impl_item)) = find_impl_method(file, &path) {
+            // same way as for any spliced body. A key naming a concrete owner
+            // of a trait impl (`std::sys::clock::Cap::now_nanos` — the sys
+            // handler the expansion synthesises handler keys for) lands the
+            // same way: by owner and method, whole.
+            let inherent = find_impl_method(file, &path, false);
+            let trait_impl = if inherent.is_none() {
+                find_impl_method(file, &path, true)
+            } else {
+                None
+            };
+            let is_trait = trait_impl.is_some();
+            if let Some((type_at, impl_item)) = inherent.or(trait_impl) {
                 let prefix = module_segments(module);
                 let mut segments = prefix.clone();
-                segments.extend(type_at.iter().cloned());
+                // A trait impl lands in the module that declares it — the
+                // scope the owner's name was found at, without the owner:
+                // its bodies call that module's siblings by bare name (the
+                // sys handler's `now_nanos(self)` is the sealed read beside
+                // it), which a nesting under the owner would strand.
+                let land_scope: &[String] = if is_trait {
+                    &type_at[..type_at.len().saturating_sub(1)]
+                } else {
+                    &type_at
+                };
+                segments.extend(land_scope.iter().cloned());
                 land_anonymous(items, &segments, impl_item.clone());
                 let scope = type_at[..type_at.len().saturating_sub(1)].to_vec();
                 let mut pending: Vec<(Vec<String>, Item)> = Vec::new();
@@ -932,7 +962,8 @@ mod tests {
             );
             if find_item(&file.program.items, &path).is_none()
                 && !declares_trait(&file.program.items, &path)
-                && find_impl_method(&file.program.items, &path).is_none()
+                && find_impl_method(&file.program.items, &path, false).is_none()
+                && find_impl_method(&file.program.items, &path, true).is_none()
             {
                 missing.push(symbol.clone());
             }

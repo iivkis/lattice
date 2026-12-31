@@ -488,6 +488,112 @@ fn time_facade_executes_over_sys() {
     assert_eq!(native.status.code(), Some(42), "native exit code");
 }
 
+/// D-119 step 2, kind `clock`: the same `std::time` facade over a root's
+/// `provides(clock = std::sim::clock::Fixed)` — the trait call on the
+/// elaborated `&Fixed` borrow resolves to the provider's impl, the sys
+/// handler and its `clock_gettime` bind are not linked into this expansion
+/// at all (zero `b1|` trace records), and the answers are the pinned
+/// one's, identically on both legs and across runs. Before the handler
+/// landed, this program was refused `E3005/CAP_MISSING` inside the sys
+/// substrate the facade used to call directly.
+#[test]
+fn time_facade_executes_over_sim_provider() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("time-facade-sim");
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"timefacadesim\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.lat"),
+        r#"use std::time::{Duration, Instant, SystemTime};
+use std::sim::clock::fixed;
+
+pub fn main() -> i64
+  provides(clock = std::sim::clock::Fixed)
+  eff(clock) cost(time <= 512, work <= 512, mem <= 64)
+{
+  let c = fixed(500u64);
+  let a = Duration::from_millis(1500u64);
+  let b = Duration::from_secs_nanos(0u64, 500_000_000u32);
+  let t0 = Instant::now(&c);
+  let later = match t0.checked_add(Duration::from_secs(2u64)) {
+    Some(t) => t,
+    None => t0,
+  };
+  let s0 = SystemTime::now(&c);
+  let e = t0.elapsed(&c);
+  if e.as_secs() > 3600u64 { return -4i64; }
+  match a.checked_sub(b) {
+    Some(dd) => {
+      if dd.as_millis() != 1000u64 { return -1i64; }
+      if later.duration_since(t0).as_millis() != 2000u64 { return -3i64; }
+      match s0.duration_since(s0) {
+        Result::Ok(sp) => { if sp.is_zero() { 42i64 } else { -5i64 } }
+        Result::Err(_) => -6i64,
+      }
+    }
+    None => -2i64,
+  }
+}
+"#,
+    )
+    .unwrap();
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+
+    // No bind of the kind is linked into a provider instantiation: the
+    // trace carries no crossing at all.
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(trace.matches("b1|").count(), 0, "trace:\n{trace}");
+
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+
+    // Deterministic: a second run answers the same pinned numbers.
+    let again = lat(&dir, &["run", manifest.to_str().unwrap()], &clang);
+    assert_eq!(again.stdout.trim(), "42", "second VM run");
+
+    let exe = dir.join("timefacadesim_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}
+
 /// D-119 step 0 continued: the `std::fs` facade over `std::sys::fs`
 /// executes on both legs — create/write/sync/close, open/read/seek,
 /// `read_to_end` tails, then the `fs::write`/`fs::read`/`fs::exists`

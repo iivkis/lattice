@@ -309,3 +309,19 @@ fn the_library_declares_which_trait_serves_which_kind() {
     assert!(sim.contains("#[provider(clock)]"), "{sim}");
     assert!(sim.contains("#[provider(rand)]"), "{sim}");
 }
+
+#[test]
+fn an_impl_on_the_token_is_sealed_to_std_sys() {
+    // D-119 step 2: the sys handler is an `impl` of the kind's trait on
+    // `Cap[k]` itself, and that surface is sealed to `std::sys` — a program
+    // that writes its own impl on the token would shadow the handler every
+    // facade's `&Cap[k]` resolves to. The name pass refuses it
+    // (`E1004/COHERENCE`) wherever it is written outside the sealed module.
+    let src = "#[provider(clock)]\npub trait Clock {\n  fn now_nanos(&self) -> u64\n    eff(clock) cost(time <= 1, work <= 1, mem = 0);\n}\n\nimpl Clock for Cap[clock] {\n  fn now_nanos(&self) -> u64\n    eff(clock) cost(time <= 1, work <= 1, mem = 0)\n  {\n    42u64\n  }\n}\n\npub fn main(cap: &Cap[clock]) -> i64\n  eff(clock) cost(time <= 16, work <= 16, mem = 0)\n{\n  cap.now_nanos() as i64\n}\n";
+    let p = program("sealed", src);
+    let o = check(&p);
+    assert_ne!(o.status.code(), Some(0), "{}", text(&o));
+    let t = text(&o);
+    assert!(t.contains("COHERENCE"), "{t}");
+    assert!(t.contains("sealed sys handler"), "{t}");
+}

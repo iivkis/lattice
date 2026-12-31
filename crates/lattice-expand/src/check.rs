@@ -203,6 +203,111 @@ fn prune_unused_drop_helpers(funcs: &mut Vec<lattice_ast::core::CoreFn>) {
     });
 }
 
+/// The sys-handler keys a landed body needs (`docs/TESTABILITY.md` §2, D-119):
+/// a method called on a `&Cap[k]` parameter (or on `self` in an `impl` for
+/// `Cap[k]`) whose kind this expansion did not elaborate to a provider must
+/// resolve to the sealed handler in `std::sys::<k>` — an `impl` for `Cap[k]`
+/// over the kind's binds. No path in the calling body names that module, so
+/// no ordinary consultation records its key; this scan synthesises it
+/// (`std::sys::<k>::Cap::<method>`) for every such call the landed items do
+/// not already resolve, and the splice lands the impl whole — or reports the
+/// key missing, which is the honest answer for a kind `std::sys` does not
+/// serve. In a provider instantiation the receiver elaborates to the
+/// provider type and resolution is the provider's own impl, landed through
+/// its constructor: nothing is synthesised, and no bind of an elaborated
+/// kind is linked into the expansion that elaborated it away.
+fn handler_keys(items: &[Item], types: &TypeTable) -> std::collections::BTreeSet<String> {
+    use lattice_ast::surface::{ExprKind, ParamKind, Type, TypeArg, TypeKind};
+    fn cap_kind(ty: &Type) -> Option<String> {
+        let t = ty.strip_mode();
+        let TypeKind::Path { path, args } = &t.kind else {
+            return None;
+        };
+        if path.segments.last().map(|s| s.name.as_str()) != Some("Cap") {
+            return None;
+        }
+        args.first().and_then(|a| match a {
+            TypeArg::Type(inner) => Some(crate::types::head_name(inner)),
+            _ => None,
+        })
+    }
+    fn scan(
+        f: &FnDecl,
+        module: &[String],
+        self_ty: Option<&Type>,
+        types: &TypeTable,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        let mut receivers: BTreeMap<String, (String, Type)> = BTreeMap::new();
+        if let Some(st) = self_ty {
+            if let Some(k) = cap_kind(st) {
+                receivers.insert("self".to_string(), (k, st.clone()));
+            }
+        }
+        for p in &f.params {
+            if let ParamKind::Named { name, ty, .. } = &p.kind {
+                if let Some(k) = cap_kind(ty) {
+                    receivers.insert(name.name.clone(), (k, ty.clone()));
+                }
+            }
+        }
+        if receivers.is_empty() {
+            return;
+        }
+        crate::walk::visit_block(&f.body, &mut |e| {
+            let ExprKind::MethodCall { recv, name, .. } = &e.kind else {
+                return;
+            };
+            let ExprKind::Path { path, .. } = &recv.kind else {
+                return;
+            };
+            if path.segments.len() != 1 {
+                return;
+            }
+            let Some((kind, ty)) = receivers.get(&path.segments[0].name) else {
+                return;
+            };
+            if types.cap_elaboration.contains_key(kind) {
+                return;
+            }
+            if types.method(module, ty, &name.name).is_some() {
+                return;
+            }
+            out.insert(format!("std::sys::{kind}::Cap::{}", name.name));
+        });
+    }
+    fn walk_items(
+        items: &[Item],
+        module: &mut Vec<String>,
+        types: &TypeTable,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        for item in items {
+            match &item.kind {
+                ItemKind::Mod(m) => {
+                    module.push(m.name.name.clone());
+                    if let Some(inner) = &m.items {
+                        walk_items(inner, module, types, out);
+                    }
+                    module.pop();
+                }
+                ItemKind::Fn(f) => scan(f, module, None, types, out),
+                ItemKind::Impl(im) => {
+                    for it in &im.items {
+                        if let ImplItem::Fn(f) = it {
+                            scan(f, module, Some(&im.self_ty), types, out);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    walk_items(items, &mut Vec::new(), types, &mut out);
+    out
+}
+
 /// Expand and lower one module, linking the `core`/`std` bodies it names.
 ///
 /// A standard declaration is a signature: a call to one type checks, gets a
@@ -216,10 +321,14 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
     let mut linked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut ex = expand_once(&items, config);
     loop {
-        let wanted: std::collections::BTreeSet<String> = {
-            let resolved = ex.types.resolved_standard.borrow();
-            resolved.difference(&linked).cloned().collect()
-        };
+        let mut wanted: std::collections::BTreeSet<String> = ex
+            .types
+            .resolved_standard
+            .borrow()
+            .difference(&linked)
+            .cloned()
+            .collect();
+        wanted.extend(handler_keys(&items, &ex.types).difference(&linked).cloned());
         if wanted.is_empty() {
             return ex;
         }

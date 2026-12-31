@@ -2,10 +2,12 @@
 //! `SystemTime` over the sealed reads of `std::sys::clock`.
 //!
 //! The facade split of §12.2: this module declares no bind of its own.
-//! Every read of the world goes through `std::sys::clock`, so when the
-//! `Cap[k]` elaboration lands (D-119) the sys side is substituted underneath
-//! this surface and nothing here moves — exactly the seam a provider
-//! (`std::sim::clock`) answers from the other side.
+//! Every read goes through the `clock` provider trait's methods on the
+//! `&Cap[clock]` borrow, so this surface is written once for both
+//! instantiations (D-119): in the default one the receiver elaborates to
+//! itself and the sealed sys handler (`std::sys::clock`) answers; under a
+//! root's `provides(clock = …)` it elaborates to the provider type and the
+//! provider's impl answers — the same `cap.now_nanos()` either way.
 //!
 //! Two measured deviations from the SPEC text, both forced by the current
 //! build and both value-preserving on SPEC-admitted inputs:
@@ -233,9 +235,11 @@ pub struct Instant { nanos: u64 }
 
 impl Instant {
     /// Read the monotonic clock now. This is the one place the facade
-    /// touches the world; the read itself is `std::sys::clock::now_nanos`.
+    /// touches the world; the read is the `clock` trait's `now_nanos` on
+    /// the borrow — the sys handler in the default instantiation, the
+    /// root's provider under `provides(clock = …)` (D-119).
     fn now(cap: &Cap[clock]) -> Instant eff(clock) cost(time <= 32, work <= 32, mem <= 16) {
-        Instant { nanos: std::sys::clock::now_nanos(cap) }
+        Instant { nanos: cap.now_nanos() }
     }
 
     /// How much monotonic time has passed since this reading. Saturates at
@@ -243,7 +247,7 @@ impl Instant {
     fn elapsed(&self, cap: &Cap[clock]) -> Duration
         eff(clock) cost(time <= 32, work <= 32, mem <= 16)
     {
-        let now = std::sys::clock::now_nanos(cap);
+        let now = cap.now_nanos();
         if now >= self.nanos {
             Duration::from_total_nanos(now - self.nanos)
         } else {
@@ -290,12 +294,13 @@ pub enum SystemTimeError { EarlierIsLater }
 pub struct SystemTime { secs: i64, nanos: u32 }
 
 impl SystemTime {
-    /// Read the wall clock now, as one sys read so the two halves agree.
+    /// Read the wall clock now, as one trait read so the two halves agree.
     fn now(cap: &Cap[clock]) -> SystemTime eff(clock) cost(time <= 32, work <= 32, mem <= 16) {
-        let (secs, nanos) = std::sys::clock::wall_clock(cap);
-        // `wall_clock` answers a remainder below one second by construction
-        // (`tv_nsec`); the guard keeps the narrowing cast provable and the
-        // invariant intact even if a sys read ever answered otherwise.
+        let (secs, nanos) = cap.wall();
+        // The `wall` read answers a remainder below one second by
+        // construction (in the sys handler, `tv_nsec`); the guard keeps the
+        // narrowing cast provable and the invariant intact even if a
+        // provider's `wall` ever answered otherwise.
         let nanos = if nanos < 4_294_967_296u64 { nanos as u32 } else { 999_999_999u32 };
         SystemTime { secs: secs, nanos: nanos }
     }
