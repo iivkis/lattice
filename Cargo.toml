@@ -10,7 +10,6 @@ members = [
     "crates/lattice-diff",
     "crates/lattice-lir",
     "crates/lattice-runtime",
-    "crates/lattice-exec",
     "crates/lattice-jit",
     "crates/lattice-vm",
     "crates/lattice-llvm",
@@ -35,7 +34,6 @@ lattice-solver = { path = "crates/lattice-solver" }
 lattice-expand = { path = "crates/lattice-expand" }
 lattice-lir = { path = "crates/lattice-lir" }
 lattice-runtime = { path = "crates/lattice-runtime" }
-lattice-exec = { path = "crates/lattice-exec" }
 lattice-jit = { path = "crates/lattice-jit" }
 lattice-vm = { path = "crates/lattice-vm" }
 lattice-llvm = { path = "crates/lattice-llvm" }

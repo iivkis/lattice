@@ -194,7 +194,7 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
 | `lattice-ast`, `lattice-parser` | spans and the four-digit diagnostic taxonomy (§15), tokens (§2), Surface AST (§3), Core SSMF (§5), `#H` hashing (§2.4) |
 | `lattice-core`, `lattice-solver` | the TCB: linearity/IFC, NbE, cost algebra, certificate checking; eight certifying tactics |
 | `lattice-expand` | `#[cfg]`, macros, visibility, traits, capture analysis, `§4` checks, lowering to Core, policy gates (§8) |
-| `lattice-lir`, `lattice-runtime`, `lattice-exec`, `lattice-vm` | erasure (§11.1), `.latr` v3 traces, standalone executor library (not wired into the run legs, D-104), the PCC `.latb` container and its interpreter |
+| `lattice-lir`, `lattice-runtime`, `lattice-vm` | erasure (§11.1), `.latr` v3 traces, the PCC `.latb` container and its interpreter |
 | `lattice-llvm`, `lattice-chor`, `lattice-diff` | LIR → LLVM IR (§11.2), EPP and the §9 laws, VJP and Revolve (§10) |
 | `lattice-tool`, `lattice-cli` | the §13 tooling contract and the `lat` binary (§15.2) |
 

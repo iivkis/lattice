@@ -45,13 +45,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lattice-exec"
-version = "3.0.6"
-dependencies = [
- "lattice-ast",
-]
-
-[[package]]
 name = "lattice-expand"
 version = "3.0.6"
 dependencies = [
@@ -95,7 +88,6 @@ name = "lattice-runtime"
 version = "3.0.6"
 dependencies = [
  "lattice-ast",
- "lattice-exec",
 ]
 
 [[package]]
