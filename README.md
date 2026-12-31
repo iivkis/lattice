@@ -110,9 +110,25 @@ command-line mood — and so is the floating-point contract, `[quality] fp =
 
 The gate is [`.github/workflows/ci.yml`](.github/workflows/ci.yml): one job on
 GitHub's runner, `fmt --check` → `cargo clippy --workspace --all-targets` →
-`scripts/test-parallel.sh` (one build, then the test binaries in a pool of
-workers) → `lat audit-repo` → `scripts/native-check.sh`. The workflow enforces `RUSTFLAGS=-D warnings`; the
-native script checks what the host toolchain can actually do.
+`scripts/test-parallel.sh` → `lat audit-repo` → `scripts/native-check.sh`. The
+workflow enforces `RUSTFLAGS=-D warnings`; the native script checks what the host
+toolchain can actually do.
+
+The test step is **one build, then the test binaries in a pool** — `2 × cores`
+of them at once, the ones that mostly wait first (`reactor_driver` spends 26 s
+waiting on loopback sockets for 4 s of CPU). Measured 2026-12-31: `cargo test`
+runs the binaries one at a time, and that step was **202–203 s** of a **238 s**
+job; with the pool it is **169–180 s**, of which the run itself is **74–78 s**.
+
+`target/` cannot be cached here (a fresh checkout stamps every source with a new
+mtime and cargo compares mtimes, so a restored `target/` is dirty by
+construction), but a *content-hash* compiler cache can, so the build goes through
+`sccache` with its directory restored by `actions/cache`. The runner image has no
+`sccache`, so the action fetches it, and a probe compiles a one-line program
+through it before anything is enabled — a cache that can turn the gate red is
+worse than no cache. A single push runs the gate **once**: `push` is limited to
+`main`, because `push` plus `pull_request` used to start two runs on the same
+commit, and the pair once disagreed about the same tree.
 
 `fmt --check` and `clippy` also run in the development container, which has a
 `rustc`/`cargo` wheel and no rustup:

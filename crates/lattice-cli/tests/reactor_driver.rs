@@ -76,12 +76,35 @@ fn spawn_server_backend(exe: &PathBuf, backend: Option<&str>) -> std::process::C
 /// Whether this kernel lets the runtime create an io_uring ring:
 /// forced-uring setup aborts when it cannot, so a probe server
 /// still parked in accept after a beat proves the backend usable.
-fn uring_usable(exe: &PathBuf) -> bool {
+fn uring_usable(exe: &PathBuf, port: u16) -> bool {
     let mut child = spawn_server_backend(exe, Some("uring"));
     std::thread::sleep(std::time::Duration::from_millis(250));
     let alive = child.try_wait().ok().flatten().is_none();
     let _ = child.kill();
     let _ = child.wait();
+    // The probe *is* this test's binary, so it bound this test's own port. A
+    // `kill` + `wait` reaps the child, but the kernel closes its listening
+    // socket as the process dies, and binding that number in the same instant
+    // lost the race on CI:
+    //
+    //     lat: net: bind failed on port 18500 (port busy?)   -> exit 134 (SIGABRT)
+    //
+    // The server then died, the client's connection landed on whatever held the
+    // port and was reset. Wait for the port to become bindable again — the test
+    // process holds no listener, so a successful bind here is exactly the
+    // condition the program needs — and if it never does, say so instead of
+    // leaving a reset three lines away to explain it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "port {port} is still unbindable 5 s after the io_uring probe was reaped"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     alive
 }
 
@@ -95,14 +118,14 @@ fn uring_usable(exe: &PathBuf) -> bool {
 /// precision: a binary that could not open a ring while another could would then
 /// run the forced-`uring` leg and fail there, loudly, where the probe used to say
 /// `no` quietly.
-fn uring_supported(exe: &PathBuf) -> bool {
+fn uring_supported(exe: &PathBuf, port: u16) -> bool {
     static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *PROBED.get_or_init(|| uring_usable(exe))
+    *PROBED.get_or_init(|| uring_usable(exe, port))
 }
 
-fn backends(exe: &PathBuf) -> Vec<Option<&'static str>> {
+fn backends(exe: &PathBuf, port: u16) -> Vec<Option<&'static str>> {
     let mut v = vec![None, Some("epoll")];
-    if uring_supported(exe) {
+    if uring_supported(exe, port) {
         v.push(Some("uring"));
     }
     v
@@ -634,7 +657,7 @@ fn native_loopback_rearm_cycle_no_byte_loss() {
 "#;
     let port = next_port();
     let exe = build_native("rearm_cycle", src, port);
-    for backend in backends(&exe) {
+    for backend in backends(&exe, port) {
         let mut child = spawn_server_backend(&exe, backend);
         let mut client = connect(port);
         use std::io::Write;
@@ -693,7 +716,7 @@ fn native_loopback_burst_contents_and_reply() {
 "#;
     let port = next_port();
     let exe = build_native("burst_loopback", src, port);
-    for backend in backends(&exe) {
+    for backend in backends(&exe, port) {
         let mut child = spawn_server_backend(&exe, backend);
         let mut client = connect(port);
         use std::io::{Read, Write};
@@ -751,7 +774,7 @@ fn native_loopback_copyout_flushes_on_epollout() {
     );
     let port = next_port();
     let exe = build_native("copyout_loopback", &src, port);
-    for backend in backends(&exe) {
+    for backend in backends(&exe, port) {
         let mut child = spawn_server_backend(&exe, backend);
         let mut client = connect(port);
         // The slow reader: let the server fill its buffers and park.
@@ -816,7 +839,7 @@ fn native_loopback_pipelined_requests_reply_in_order() {
 "#;
     let port = next_port();
     let exe = build_native("pipelined_loopback", src, port);
-    for backend in backends(&exe) {
+    for backend in backends(&exe, port) {
         let mut child = spawn_server_backend(&exe, backend);
         let mut client = connect(port);
         use std::io::{Read, Write};
@@ -890,7 +913,7 @@ fn native_loopback_slowloris_partial_headers() {
     } else {
         None
     };
-    for (leg, backend) in backends(&exe_full).into_iter().enumerate() {
+    for (leg, backend) in backends(&exe_full, port).into_iter().enumerate() {
         let (exe, n) = match (leg, &exe_rest) {
             (0, _) | (_, None) => (&exe_full, full),
             (_, Some(rest_exe)) => (rest_exe, rest),
@@ -1277,7 +1300,7 @@ pub fn main() -> i64
 "#;
     let port = next_port();
     let exe = build_native("stdlib-http-keepalive", src, port);
-    for backend in backends(&exe) {
+    for backend in backends(&exe, port) {
         let mut child = spawn_server_backend(&exe, backend);
         let mut client = connect(port);
         use std::io::{Read, Write};
@@ -1348,7 +1371,7 @@ pub fn main() -> i64
 "#;
     let port = next_port();
     let exe = build_native("stdlib-http-parallel", src, port);
-    for backend in backends(&exe) {
+    for backend in backends(&exe, port) {
         let mut child = spawn_server_backend(&exe, backend);
         use std::io::{Read, Write};
         let mut a = connect(port);
