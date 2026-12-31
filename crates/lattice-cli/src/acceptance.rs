@@ -67,9 +67,9 @@ pub const AREAS: [&str; 33] = [
     "concurrency replay and stress",
     "choreography and reference corpus",
     "differentiation",
-    "task executor",
-    "async regions and executor",
-    "streams, timers and task shutdown",
+    "thread spawn and scope",
+    "stream steps and regions",
+    "streams, timers and thread shutdown",
     "Iron Gate audit",
     "grammar, configuration and modules",
     "migration corpus",
@@ -102,16 +102,16 @@ fn checks(number: usize) -> Vec<Check> {
         20 => vec![cli("conformance"), lib("lattice-vm"), lib("lattice-llvm")],
         21 => vec![cli("corpus_min"), cli("regions")],
         22 => vec![cli("regions"), lib("lattice-llvm")],
-        23 => vec![cli("par"), lib("lattice-exec")],
+        23 => vec![cli("par"), lib("lattice-vm")],
         24 => vec![cli("par"), cli("replay"), lib("lattice-runtime")],
         25 => vec![cli("corpus_min"), lib("lattice-chor")],
         26 => vec![Check {
             package: "lattice-diff",
             target: "gradient",
         }],
-        27 => vec![lib("lattice-exec")],
-        28 => vec![lib("lattice-exec"), cli("regions")],
-        29 => vec![lib("lattice-exec")],
+        27 => vec![cli("suspension"), cli("normative_examples")],
+        28 => vec![cli("suspension"), cli("regions")],
+        29 => vec![cli("suspension")],
         30 => vec![cli("cli"), lib("lattice-tool")],
         31 => vec![
             cli("suite31"),
@@ -321,11 +321,11 @@ mod tests {
         seen.sort_by(|a, b| (a.package, a.target).cmp(&(b.package, b.target)));
         seen.dedup();
         assert_eq!(seen.len(), targets.len(), "a target is scheduled twice");
-        // The 33 suites name 67 checks over 38 distinct targets; deduplicating
-        // them is what turned a full run from 67 `cargo test` invocations into
+        // The 33 suites name 68 checks over 38 distinct targets; deduplicating
+        // them is what turned a full run from 68 `cargo test` invocations into
         // 38.
         let named: usize = specs.iter().map(|suite| suite.checks.len()).sum();
-        assert_eq!(named, 67);
+        assert_eq!(named, 68);
         assert_eq!(targets.len(), 38);
         // Every suite's own evidence is scheduled: deduplication may not drop a
         // target a suite asked for.

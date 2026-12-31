@@ -9,8 +9,8 @@
 use crate::layout::{Layout, LayoutEnv};
 use crate::lir::{LirField, LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy, LirValue};
 use lattice_ast::core::{
-    ArithKind, CallTarget, CoreFn, CoreInstr, CoreProgram, FloatTy, LitVal, Op, PrimTy,
-    RegionId, Terminator,
+    ArithKind, CallTarget, CoreFn, CoreInstr, CoreProgram, FloatTy, LitVal, Op, PrimTy, RegionId,
+    Terminator,
 };
 use lattice_ast::surface::{Type, TypeKind};
 use lattice_ast::{Diagnostic, ErrorCode, Hash, Span, ValueId};

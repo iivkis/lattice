@@ -103,10 +103,7 @@ fn check_refuses_before_run_does() {
         !run.contains("E3007/VM"),
         "`run` still reached a runtime leg, which means `check` let it through: {run}"
     );
-    assert!(
-        run.contains("ASYNC_DECL_UNSUPPORTED"),
-        "run said: {run}"
-    );
+    assert!(run.contains("ASYNC_DECL_UNSUPPORTED"), "run said: {run}");
 }
 
 #[test]

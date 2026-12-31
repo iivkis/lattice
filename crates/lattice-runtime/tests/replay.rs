@@ -122,12 +122,8 @@ fn a_parallel_run_still_records_one_total_order() {
             scope.spawn(move || {
                 for i in 0..4u64 {
                     rec.record(
-                        TraceRecord::new(
-                            0,
-                            RecordKind::Schedule,
-                            format!("{:02x}", w * 4 + i),
-                        )
-                        .with_worker((1 + w) as u32),
+                        TraceRecord::new(0, RecordKind::Schedule, format!("{:02x}", w * 4 + i))
+                            .with_worker((1 + w) as u32),
                     );
                 }
             });

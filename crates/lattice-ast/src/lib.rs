@@ -26,8 +26,8 @@ pub use core::{
 pub use diag::{Diagnostic, Diagnostics, ErrorCode};
 pub use hash::{canonical_fn, domain_hash, hash_bytes, hash_str, sha256, wire_hash, Hash};
 pub use manifest::{
-    pkg_tree_hash, valid_module_path, valid_version, ArchRole, BuildMod, Executor, Lock,
-    LockModule, Manifest, PackageKind, QualityProfile, Toml,
+    pkg_tree_hash, valid_module_path, valid_version, ArchRole, BuildMod, Lock, LockModule,
+    Manifest, PackageKind, QualityProfile, Toml,
 };
 pub use span::{Loc, SourceFile, SourceMap, Span};
 pub use surface::*;

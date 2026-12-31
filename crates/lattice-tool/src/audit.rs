@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 pub const BUDGETS: &[(&str, usize, &str)] = &[
     ("lattice-core", 4000, "§6.1 TCB-Core"),
     ("lattice-runtime", 1200, "§6.1/§12.6"),
-    ("lattice-exec", 3000, "§12.6"),
 ];
 
 /// Flags §15.2 forbids: relaxation must never be expressible on the command line.

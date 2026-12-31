@@ -106,8 +106,7 @@ layers  = ["sql", "net"]   # capability families this crate may bind via extern
 profile = "strict"         # "strict" | "standard" — no "off" (§8, Iron Gate)
 
 [runtime]
-executor = "multi"         # "multi" (work-stealing) | "single"  (§4.6.3)
-deterministic = false      # true: single-thread schedule + seeded replay (§12.6)
+deterministic = false      # true: single-strand execution + seeded replay (§12.6)
 
 [solver]
 budget_steps = 20000       # per-obligation solver step budget (§6.3), deterministic
@@ -140,7 +139,6 @@ mod = "cache"              # "cache" (default) | "vendor" (§1.3.11); not in can
 | `arch.layers` | no | `[]` |
 | `quality.profile` | no | `"strict"` |
 | `quality.type_budget` | no | `24` (the token budget of §8 `E7014/TYPE_BLOAT`; a non-integer or `< 1` is `E1002/MANIFEST_FIELD`) |
-| `runtime.executor` | no | `"multi"` |
 | `runtime.deterministic` | no | `false` |
 | `solver.budget_steps` | no | `20000` (§6.3) |
 | `capabilities.allowed` | no | `[]` |
@@ -579,7 +577,7 @@ User syntax extension is **not** part of the verified core language. A `syntax` 
 |---|---|
 | `Copy` | scalar; `&T` (any `T`); `&[T]`, `&str`; `Ptr[T]`, `Mmio[..]` (pure base value, §7.1), `Simd[T, W]`, function pointers; aggregate all of whose fields are `Copy`. **Never `Copy` (3.0.4):** `&mut T` (unique: passed by implicit reborrow, moved by `let`, §4.2); `Secret[T]` for every `T` (a copy would survive `Zeroize`); `Cap[c]`, `LockLevel`, `Region`, `CellTicket`, futures, `Arc`, and all containers. `own T` occurrences do not affect `Copy(T)` of the type, only movability of the binding. |
 | `Pod` | scalar; `#[repr("C")]` struct/enum all of whose fields are `Pod` (enum with fixed repr); tuple/`Arr[T,n]` of `Pod`. No pointers, padding-free dense layout required where C asserts it (§7.2). |
-| `Send` | scalar; `&T` iff `Sync(T)`; `own T`/aggregates iff all fields `Send`; `Arc[T]` iff `Send(T)+Sync(T)`; `Mutex[T,r]` iff `Send(T)`; `RwLock[T,r]` iff `Send(T)+Sync(T)`; `SyncCell[T]`, `Atomic[T]`, `CondVar`, channel endpoints per §12; closure iff every move-capture is `Send` and every borrow-capture is `Sync`; `#[foreign(thread_safe)]` handles. Never: `Ptr`, `Region`, `LockLevel` across strand boundaries (§4.6.1), guards, `CellTicket`, `Mmio`. `Future[Out]` is `Send` iff every value it holds across a suspension point is `Send`; `spawn` (multi-thread executor, which migrates futures between OS threads) requires `Send`, and `spawn_local` does not (§4.6.3). |
+| `Send` | scalar; `&T` iff `Sync(T)`; `own T`/aggregates iff all fields `Send`; `Arc[T]` iff `Send(T)+Sync(T)`; `Mutex[T,r]` iff `Send(T)`; `RwLock[T,r]` iff `Send(T)+Sync(T)`; `SyncCell[T]`, `Atomic[T]`, `CondVar`, channel endpoints per §12; closure iff every move-capture is `Send` and every borrow-capture is `Sync`; `#[foreign(thread_safe)]` handles. Never: `Ptr`, `Region`, `LockLevel` across strand boundaries (§4.6.1), guards, `CellTicket`, `Mmio`. `spawn` (thread) requires a `Send` closure and a `Send` result (§4.6.2); there are no futures to assess (§4.6.3). |
 | `Sync` | `&T` iff `Sync(T)`; aggregates iff all fields `Sync`; `Arc[T]` iff `Send+Sync`; `Mutex[T,r]` iff `Send(T)`; `RwLock[T,r]` iff `Send+Sync`; `SyncCell[T]` iff `Send(T)`; `Cap[c]` (§4.4); immutables (`&str`, `&[T]` of `Sync`). |
 | `Public` | type contains no `Secret[_]` at any depth and no borrow of a secret-labelled value. (Flow labels are §4.4; this predicate is structural.) |
 | `CAbi` | `Pod`; fixed-repr enum; `Ptr[T]` in `unsafe` exports only; foreign/`Option[foreign]` in binds only; `&CStr`, `Option[&CStr]` in binds only; function-pointer types. |
