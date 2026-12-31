@@ -861,16 +861,20 @@ fn native_loopback_slowloris_partial_headers() {
     // header (no terminating blank line) against a small pool. Every
     // connection must be accepted and its bytes evicted into its own
     // accumulator, slots returning to the pool each time — the count
-    // the server exits 7 on is the full 10k when the fd limit allows
+    // the server exits 7 on is the full 2k when the fd limit allows
     // (raised here; the server binary raises its own in setup).
-    // The count is the point — 10 000 connections against a pool of 64 must all
+    // The count is the point — 2 000 connections against a pool of 64 must all
     // be accepted and evicted — but it is paid **once**, on the first backend.
     // The remaining backends run the same shape at 900, because what a backend
     // can get wrong here (slot accounting, eviction, the accept queue) does not
-    // need ten thousand connections to show, and the three legs together used to
+    // need two thousand connections to show, and the three legs together used to
     // cost 18 s of the 27 s this file spends (measured 2026-12-31).
+    // 2k rather than the 10k REACTOR.md names (D-138 item 1): the property is
+    // accept/evict accounting under oversubscription, and 2 000 still
+    // oversubscribes the 64-slot pool 31× — the same paths at a third of the
+    // wall time.
     let soft = raise_nofile();
-    let full: u64 = if soft >= 20000 { 10000 } else { 900 };
+    let full: u64 = if soft >= 4096 { 2000 } else { 900 };
     let rest: u64 = 900.min(full);
     let src = r#"pub fn main() -> i64
   eff() cost(time <= 100000000, work <= 100000000, mem <= 16777216)

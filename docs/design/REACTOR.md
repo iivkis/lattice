@@ -405,7 +405,7 @@ arm/disarm/re-arm с watermark, direct send с per-fd счётчиком, wakeup
 |---|---|---|
 | R1 | Контракт Pending-источника reactor + фейк в VM + intrinsics поверхности (`accept`/`recv`/`send` как suspending ops в границах `E3007`) | Сценарии фейка воспроизводимы и видны в трейсе: «частичный заголовок → вытеснение в acc, слот возвращён пулу»; «kernel burst: 32 CQE на одно соединение до пробуждения → burst-бюджет §3 срабатывает, пул не вычерпан»; «write-side: медленный читатель → copy-out в send-acc, выходной слот возвращён» |
 | R2 | C-реактор на epoll (переносимый бэкенд), re-arm эмулирует multishot | Цикл «пул пуст → disarmed → освободился слот → re-arm» не теряет байтов на loopback-сокетах в тесте |
-| R3 | Бэкенд io_uring: provided buffers, multishot accept/recv, direct send по §6 | Pipelining-тест порядка байт на fd (включая короткий direct send); Slowloris-тест: 10k частичных соединений не заняли пул — новое соединение получает слот; re-arm FIFO без thundering herd под искусственным `ENOBUFS`; стенд против baseline по классам нагрузки (keep-alive короткие запросы / 1M idle-соединений / pipelining) с замером overhead'а wakeup'а и частоты вытеснений |
+| R3 | Бэкенд io_uring: provided buffers, multishot accept/recv, direct send по §6 | Pipelining-тест порядка байт на fd (включая короткий direct send); Slowloris-тест: 2k частичных соединений не заняли пул — новое соединение получает слот (D-138: было 10k, свойство не про масштаб); re-arm FIFO без thundering herd под искусственным `ENOBUFS`; стенд против baseline по классам нагрузки (keep-alive короткие запросы / 1M idle-соединений / pipelining) с замером overhead'а wakeup'а и частоты вытеснений |
 | R4 | `std::net` + `std::http`: парсер поверх слот-слайсов, соединение как spawn-цель в nursery сервера | Zero-copy пример `tuned`-стиля компилируется внутри сегмента соединения; тяжёлый хендлер против лёгких соединений: лёгкие не ждут дольше `n × B` шагов (метрика — счётчики слайсов, не секундомер) |
 
 Статус: R1 приземлилась (VM-нога: фейк-реактор в `lattice-vm`, intrinsics
@@ -425,8 +425,8 @@ re-arm всегда single-shot (§4 FIFO/watermark-квоты при этом �
 у disarm при пустом пуле; искусственный `ENOBUFS` детерминированно на
 loopback не форсируется, путь armq покрыт тестом пула из одного слота).
 Проверено на loopback под default/epoll/uring: pipelining с готовыми
-данными на re-arm и ответами по порядку, Slowloris — 10k частичных
-заголовков на пуле из 64 слотов, burst/copy-out из R2. Smoke-замер
+данными на re-arm и ответами по порядку, Slowloris — 2k частичных
+заголовков на пуле из 64 слотов (D-138), burst/copy-out из R2. Smoke-замер
 pipelined echo 200KB: оба бэкенда ~5 мс — на loopback-масштабе разница
 неразличима, настоящего стенда по классам нагрузки (1M idle и т.д.)
 песочница не тянет. R4 приземлилась: `std::http` (парсер заголовков поверх acc: `parse_head`,
