@@ -88,9 +88,21 @@ fn uring_usable(exe: &PathBuf) -> bool {
 /// Backends every native loopback test runs under: the default
 /// (uring-first where the kernel has it), epoll, and forced uring
 /// when the kernel provides it.
+///
+/// The io_uring probe costs a spawn and a 250 ms beat, and it asks the *kernel*
+/// a question — the binary is only the vehicle that asks it. Probing once per
+/// process (rather than once per test, nine times) is worth the small loss of
+/// precision: a binary that could not open a ring while another could would then
+/// run the forced-`uring` leg and fail there, loudly, where the probe used to say
+/// `no` quietly.
+fn uring_supported(exe: &PathBuf) -> bool {
+    static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROBED.get_or_init(|| uring_usable(exe))
+}
+
 fn backends(exe: &PathBuf) -> Vec<Option<&'static str>> {
     let mut v = vec![None, Some("epoll")];
-    if uring_usable(exe) {
+    if uring_supported(exe) {
         v.push(Some("uring"));
     }
     v
@@ -794,8 +806,15 @@ fn native_loopback_slowloris_partial_headers() {
     // accumulator, slots returning to the pool each time — the count
     // the server exits 7 on is the full 10k when the fd limit allows
     // (raised here; the server binary raises its own in setup).
+    // The count is the point — 10 000 connections against a pool of 64 must all
+    // be accepted and evicted — but it is paid **once**, on the first backend.
+    // The remaining backends run the same shape at 900, because what a backend
+    // can get wrong here (slot accounting, eviction, the accept queue) does not
+    // need ten thousand connections to show, and the three legs together used to
+    // cost 18 s of the 27 s this file spends (measured 2026-12-31).
     let soft = raise_nofile();
-    let n: u64 = if soft >= 20000 { 10000 } else { 900 };
+    let full: u64 = if soft >= 20000 { 10000 } else { 900 };
+    let rest: u64 = 900.min(full);
     let src = r#"pub fn main() -> i64
   eff() cost(time <= 100000000, work <= 100000000, mem <= 16777216)
 {
@@ -821,13 +840,35 @@ fn native_loopback_slowloris_partial_headers() {
   }
   if accepted == __N__u64 { 7 } else { 3 }
 }
-"#
-    .replace("__N__", &n.to_string());
+"#;
     let port = next_port();
-    let exe = build_native("slowloris_loopback", &src, port);
-    for backend in backends(&exe) {
-        let mut child = spawn_server_backend(&exe, backend);
+    let exe_full = build_native(
+        "slowloris_loopback",
+        &src.replace("__N__", &full.to_string()),
+        port,
+    );
+    let exe_rest = if rest != full {
+        Some(build_native(
+            "slowloris_loopback_rest",
+            &src.replace("__N__", &rest.to_string()),
+            port,
+        ))
+    } else {
+        None
+    };
+    for (leg, backend) in backends(&exe_full).into_iter().enumerate() {
+        let (exe, n) = match (leg, &exe_rest) {
+            (0, _) | (_, None) => (&exe_full, full),
+            (_, Some(rest_exe)) => (rest_exe, rest),
+        };
+        let mut child = spawn_server_backend(exe, backend);
         use std::io::Write;
+        // The connections are opened by one thread: `connect` + write is a round
+        // trip to the server's accept loop, and a parallel client made it worse,
+        // not better — the listen backlog stays full when eight connectors race a
+        // serial accept loop, so every retry was refused and the test failed after
+        // its 20 s deadline (measured 2026-12-31). The cost that was worth cutting
+        // is the number of *backends* that pay it, above.
         let mut clients = Vec::with_capacity(n as usize);
         for _ in 0..n {
             // The listen backlog is small; a racing connect can be

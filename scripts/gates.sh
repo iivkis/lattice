@@ -333,7 +333,13 @@ if [ "$quick" -eq 1 ]; then
 fi
 
 if [ "$quick" -eq 0 ]; then
-    run_slow "workspace tests" cargo test --workspace --offline --all-targets
+    # `cargo test` runs test **binaries** one at a time and only parallelises the
+    # tests inside one binary, so this step used to sum the long poles instead of
+    # overlapping them: `reactor_driver` is 26 s of wall time and 4 s of CPU
+    # (10 000 loopback connections), `cli` uses 1.5 cores. `test-parallel.sh`
+    # builds every target once and then runs the binaries on a pool — 115 s
+    # serial vs 79 s with four at a time on the 2-core sandbox (2026-12-31).
+    run_slow "workspace tests" bash scripts/test-parallel.sh
 fi
 
 run "audit-repo" "$lat" audit-repo

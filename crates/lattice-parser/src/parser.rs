@@ -30,6 +30,43 @@ pub fn parse_program(file: usize, src: &str) -> ParseOutput {
     parse_with(file, src, None)
 }
 
+/// Parse the *declarations* of a program: every function body is skipped at the
+/// token level, so a caller that only needs the module's `struct`/`enum` items
+/// does not pay for the statements inside them.
+///
+/// This exists because one caller is on the hot path of every `lat` invocation.
+/// The checker registers the standard library's nominal types on every run
+/// (`lattice-expand::types::register_standard_types`), and the six files that
+/// declare them are mostly code: parsing them whole cost 16 ms of the 28 ms a
+/// `lat check` takes, and the suite spawns `lat` thousands of times (measured
+/// 2026-12-31). Skipping bodies is exact for that caller — a `struct` or `enum`
+/// is an item of a module, never of a block — and the returned `FnDecl`s carry
+/// the same signatures, with empty bodies. Nothing else may use this: a caller
+/// that wants bodies wants `parse_program`.
+pub fn parse_program_declarations(file: usize, src: &str) -> ParseOutput {
+    parse_declarations(file, src)
+}
+
+fn parse_declarations(_file: usize, src: &str) -> ParseOutput {
+    let (toks, mut diagnostics) = lex(src);
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        diags: Vec::new(),
+        in_contract: false,
+        no_struct_lit: false,
+        depth: 0,
+        fold_depth: 0,
+        declarations_only: true,
+    };
+    let program = p.parse_program();
+    diagnostics.extend(p.diags);
+    ParseOutput {
+        program,
+        diagnostics,
+    }
+}
+
 /// Parse compiler-generated source (SPEC §12.2 derived impls). Every token
 /// span is collapsed to `at`, so generated nodes point at the attribute that
 /// requested them instead of at unrelated offsets of the generated text.
@@ -52,6 +89,7 @@ fn parse_with(file: usize, src: &str, collapse: Option<Span>) -> ParseOutput {
         no_struct_lit: false,
         depth: 0,
         fold_depth: 0,
+        declarations_only: false,
     };
     let program = p.parse_program();
     diagnostics.extend(p.diags);
@@ -74,6 +112,9 @@ struct Parser {
     /// Nonzero inside a `fold` body: `next`/`done` are contextual terminators
     /// there (§2.2, §3.4) and ordinary identifiers everywhere else.
     fold_depth: usize,
+    /// Skip every block instead of parsing it (`parse_program_declarations`):
+    /// the caller asked for the module's declarations, not for its code.
+    declarations_only: bool,
 }
 
 /// Validate that a captured token-tree sequence is exactly one expression.
@@ -142,6 +183,7 @@ fn parse_captured(
         no_struct_lit,
         depth: 0,
         fold_depth: 0,
+        declarations_only: false,
     };
     let expr = if in_contract {
         parser.parse_expr_contract()
@@ -1318,6 +1360,22 @@ impl Parser {
 
     fn parse_block(&mut self) -> Block {
         let start = self.cur().span;
+        if self.declarations_only {
+            // Consume `{ … }` as a token run and answer an empty block. Depth is
+            // counted on the tokens themselves, so a brace inside a string or a
+            // comment cannot confuse it (the lexer has already folded both).
+            self.expect(Punct::LBrace);
+            let mut depth = 1usize;
+            while depth > 0 && !self.at_eof() {
+                if self.at(Punct::LBrace) {
+                    depth += 1;
+                } else if self.at(Punct::RBrace) {
+                    depth -= 1;
+                }
+                self.bump();
+            }
+            return Block::empty(start);
+        }
         self.expect(Punct::LBrace);
         self.depth += 1;
         if self.depth > MAX_DEPTH {

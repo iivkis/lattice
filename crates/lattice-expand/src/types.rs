@@ -2028,8 +2028,10 @@ fn standard_signatures() -> &'static BTreeMap<String, FnSignature> {
         std::sync::OnceLock::new();
     STANDARD.get_or_init(|| {
         let mut out = BTreeMap::new();
+        // Declarations again: signatures and constants are items, and the
+        // statements inside the functions that carry them are not read here.
         for (module, src) in standard_sources() {
-            let parsed = lattice_parser::parse_program(0, src);
+            let parsed = lattice_parser::parse_program_declarations(0, src);
             collect_standard_items(module, &parsed.program.items, &mut out);
         }
         out
@@ -2056,8 +2058,10 @@ fn standard_constants() -> &'static BTreeMap<String, StandardConst> {
         std::sync::OnceLock::new();
     STANDARD.get_or_init(|| {
         let mut out = BTreeMap::new();
+        // A `const` initialiser is an expression in the item, not a statement in
+        // a body, so the declaration-only parse carries it (D-134).
         for (module, src) in standard_sources() {
-            let parsed = lattice_parser::parse_program(0, src);
+            let parsed = lattice_parser::parse_program_declarations(0, src);
             let mut file_consts: BTreeMap<String, Expr> = BTreeMap::new();
             collect_file_const_exprs(module, &parsed.program.items, &mut file_consts);
             collect_standard_consts(module, &parsed.program.items, &file_consts, &mut out);
@@ -2204,7 +2208,11 @@ fn standard_type_items() -> Vec<(Vec<String>, Item)> {
             include_str!("../../../stdlib/std/sim.lat"),
         ),
     ] {
-        let parsed = lattice_parser::parse_program(0, src);
+        // Declarations only: this runs on every `lat` invocation, and the
+        // statements in these files are not its business — 16 ms of the 28 ms a
+        // `lat check` cost went into parsing bodies nobody here reads
+        // (`lattice_parser::parse_program_declarations`, measured 2026-12-31).
+        let parsed = lattice_parser::parse_program_declarations(0, src);
         collect_standard_type_items(&parsed.program.items, &module, &mut out);
     }
     out

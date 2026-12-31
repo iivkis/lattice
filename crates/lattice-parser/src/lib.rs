@@ -7,4 +7,4 @@ pub mod lexer;
 pub mod parser;
 
 pub use lexer::lex;
-pub use parser::{parse_expr_tokens, parse_program, ParseOutput};
+pub use parser::{parse_expr_tokens, parse_program, parse_program_declarations, ParseOutput};
