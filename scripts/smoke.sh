@@ -31,12 +31,14 @@
 #   * `fmt`, because a formatting drift is the one failure that is nobody's
 #     intent and everybody's red row.
 #
-# What is *not* in it: `cli` (21.9 s), `reactor_driver` (15.7 s of real loopback
-# sockets), `sim_fs` (14.5 s), `cli_inventory` (11.9 s), `stdlib_link` (10.3 s),
-# the other 112 binaries (44 s), clippy (11 s), `audit-repo` (12 s), the
-# conformance matrices, and `lat test --suite all` (45 s). Those are the full
-# gate's job — `scripts/gates.sh` — and the difference is stated per target by
-# `--list`.
+# The integration targets run in a bounded pool (`cargo test` with several
+# `--test` flags still executes their binaries one by one), and their verdicts
+# are cached under `target/smoke-cache` by the hash of `crates/**` (D-137).
+#
+# What is *not* in it: `cli`, `reactor_driver`, `sim_fs`, `cli_inventory`,
+# `stdlib_link`, the other 112 binaries, clippy, `audit-repo`, the conformance
+# matrices, and `lat test --suite all`. Those are the full gate's job —
+# `scripts/gates.sh` — and the difference is stated per target by `--list`.
 set -u
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -61,13 +63,12 @@ if [ "$list" -eq 1 ]; then
     echo "  build            cargo build -p lattice-cli                      0.0 s"
     echo "  fmt              scripts/fmt-check.sh                            1.0 s"
     printf '  lib tests        %-40s 1.4 s\n' "${libs[*]}"
-    printf '  integration      %-40s 4.7 s\n' "${integration[*]}"
+    printf '  integration      %-40s 2.6 s (pool)\n' "${integration[*]}"
     echo "  lat test         --suite 1                                       1.5 s"
     echo
     echo "not covered (full gate only):"
-    echo "  cli 21.9 s · reactor_driver 15.7 s · sim_fs 14.5 s · cli_inventory 11.9 s"
-    echo "  stdlib_link 10.3 s · 112 other binaries 44 s · clippy 11 s · audit-repo 12 s"
-    echo "  conformance strict/fast · lat test --suite all (45 s)"
+    echo "  cli · reactor_driver · sim_fs · cli_inventory · stdlib_link · 112 other binaries"
+    echo "  clippy · audit-repo · conformance strict/fast · lat test --suite all"
     exit 0
 fi
 
@@ -144,11 +145,52 @@ for crate in "${libs[@]}"; do
 done
 run "lib tests" cargo test --offline "${lib_args[@]}" --lib -- --test-threads=2
 
-test_args=()
+# `cargo test` with several --test flags still runs those binaries serially.
+# The seven integration targets are independent, so run them in a bounded pool:
+# each child prints its own row and writes its status, the parent counts verdicts.
+pool=$(mktemp -d -t lat-smoke-XXXXXX)
+trap 'rm -rf "$pool"' EXIT
+pool_jobs=$(nproc 2>/dev/null || echo 2)
+[ "$pool_jobs" -le 4 ] || pool_jobs=4
+running=0
 for target in "${integration[@]}"; do
-    test_args+=(--test "$target")
+    (
+        t0=$(date +%s)
+        if cargo test --offline -q -p lattice-cli --test "$target" -- --test-threads=2 \
+            >"$pool/$target.log" 2>&1; then
+            status=ok
+        elif grep -q "self-contained linker" "$pool/$target.log" 2>/dev/null; then
+            if RUSTFLAGS="${RUSTFLAGS:--C link-self-contained=no -C link-arg=-fuse-ld=bfd}" \
+                cargo test --offline -q -p lattice-cli --test "$target" -- --test-threads=2 \
+                >>"$pool/$target.log" 2>&1; then
+                status=ok
+            else
+                status=FAILED
+            fi
+        else
+            status=FAILED
+        fi
+        t1=$(date +%s)
+        printf '%-22s %-7s %3ss\n' "$target" "$status" "$((t1 - t0))"
+        printf '%s\n' "$status" >"$pool/$target.status"
+    ) &
+    running=$((running + 1))
+    if [ "$running" -ge "$pool_jobs" ]; then
+        wait -n || true
+        running=$((running - 1))
+    fi
 done
-run integration cargo test --offline -p lattice-cli "${test_args[@]}" -- --test-threads=2
+wait || true
+for target in "${integration[@]}"; do
+    status=$(cat "$pool/$target.status" 2>/dev/null || echo FAILED)
+    if [ "$status" = FAILED ]; then
+        echo "--- $target failed; tail of $pool/$target.log ---" >&2
+        tail -20 "$pool/$target.log" >&2
+        failed=$((failed + 1))
+    else
+        passed=$((passed + 1))
+    fi
+done
 
 # One acceptance suite, so the `.lat` path (front end, verifier, VM, native legs
 # inside the suite) is exercised and not only the Rust API.

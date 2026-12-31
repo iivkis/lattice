@@ -114,17 +114,42 @@ fn example_coverage(functions: &[&Entry]) -> Check {
 /// not compile is worse than none: it teaches the wrong thing and `GET_EXAMPLE`
 /// would hand it out.
 fn examples_check(stdlib: &Path, index: &Index) -> Check {
-    let mut bad = Vec::new();
-    let mut count = 0usize;
-    for entry in index.entries.iter().filter(|e| e.example.is_some()) {
-        count += 1;
-        let program = entry.example.clone().unwrap_or_default();
-        let path = format!("{}::{} #[example]", entry.module, entry.name);
-        let analyzed = pipeline::analyze(&path, &program, &Options::default());
-        if let Some(d) = analyzed.diagnostics.first() {
-            bad.push(format!("{}: {}", entry.path(), d.message));
+    // Each example is an independent `pipeline::analyze` call (~100 of them,
+    // ~10 s serial, D-138). Analyse them in bounded parallel chunks; results
+    // are collected in chunk order so the diagnostic list stays deterministic.
+    let examples: Vec<&Entry> = index
+        .entries
+        .iter()
+        .filter(|e| e.example.is_some())
+        .collect();
+    let count = examples.len();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 8);
+    let chunk_size = count.div_ceil(workers).max(1);
+    let mut chunks: Vec<Vec<String>> = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for group in examples.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut bad = Vec::new();
+                for entry in group {
+                    let program = entry.example.clone().unwrap_or_default();
+                    let path = format!("{}::{} #[example]", entry.module, entry.name);
+                    let analyzed = pipeline::analyze(&path, &program, &Options::default());
+                    if let Some(d) = analyzed.diagnostics.first() {
+                        bad.push(format!("{}: {}", entry.path(), d.message));
+                    }
+                }
+                bad
+            }));
         }
-    }
+        for handle in handles {
+            chunks.push(handle.join().expect("example check thread"));
+        }
+    });
+    let bad: Vec<String> = chunks.into_iter().flatten().collect();
     let _ = stdlib;
     Check {
         id: "stdlib-example-checks",
@@ -355,31 +380,56 @@ fn cost_and_eff(stdlib: &Path, functions: &[&Entry]) -> Check {
     let mut violated: Vec<String> = Vec::new();
     let mut seen = 0usize;
     let mut template: Vec<String> = Vec::new();
-    let mut core_by_file: BTreeMap<String, Vec<CoreFn>> = BTreeMap::new();
+    // A nested module (`std/ser/json`) lives inside its parent's file, so the
+    // path is shortened until a file exists: `std/ser/json.lat`, then
+    // `std/ser.lat`. Lower each distinct file once, in parallel (the derivation
+    // loop below stays serial and deterministic, D-138).
+    let mut files: Vec<String> = Vec::new();
     for entry in functions {
-        // A nested module (`std/ser/json`) lives inside its parent's file, so the
-        // path is shortened until a file exists: `std/ser/json.lat`, then
-        // `std/ser.lat`.
+        if let Some(file) = lat_file(stdlib, &entry.module) {
+            let key = file.to_string_lossy().to_string();
+            if !files.contains(&key) {
+                files.push(key);
+            }
+        }
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 8);
+    let chunk_size = files.len().div_ceil(workers).max(1);
+    let mut core_by_file: BTreeMap<String, Vec<CoreFn>> = BTreeMap::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for group in files.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut out = Vec::new();
+                for key in group {
+                    let Ok(src) = std::fs::read_to_string(key) else {
+                        continue;
+                    };
+                    let analyzed = pipeline::analyze(key, &src, &Options::default());
+                    let fns = if analyzed.diagnostics.is_empty() {
+                        analyzed.core.functions
+                    } else {
+                        Vec::new()
+                    };
+                    out.push((key.clone(), fns));
+                }
+                out
+            }));
+        }
+        for handle in handles {
+            for (key, fns) in handle.join().expect("stdlib lower thread") {
+                core_by_file.insert(key, fns);
+            }
+        }
+    });
+    for entry in functions {
         let Some(file) = lat_file(stdlib, &entry.module) else {
             continue;
         };
         let key = file.to_string_lossy().to_string();
-        if !core_by_file.contains_key(&key) {
-            let Ok(src) = std::fs::read_to_string(&file) else {
-                continue;
-            };
-            let analyzed = pipeline::analyze(
-                file.to_str().unwrap_or("<stdlib>"),
-                &src,
-                &Options::default(),
-            );
-            let fns = if analyzed.diagnostics.is_empty() {
-                analyzed.core.functions
-            } else {
-                Vec::new()
-            };
-            core_by_file.insert(key.clone(), fns);
-        }
         let Some(cores) = core_by_file.get(&key) else {
             continue;
         };

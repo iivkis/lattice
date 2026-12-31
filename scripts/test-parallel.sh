@@ -13,9 +13,10 @@
 #
 # `cargo test --workspace --all-targets` runs test **binaries one at a time** and
 # only parallelises the tests *inside* one binary (libtest threads). This
-# workspace has 117 test targets and the slowest of them is not CPU-bound at all:
-# `reactor_driver` spends 26 s of wall time and 4 s of CPU (it waits on 10 000
-# loopback connections), while `cli` uses 1.5 cores. Serial execution therefore
+# workspace has 118 test targets and the slowest of them is not CPU-bound at all:
+# `reactor_driver` waits on loopback sockets (2 000 partial-header connections
+# after D-138 item 1, was 10 000), while `cli` and `stdlib_link` spawn many
+# short `lat` processes. Serial execution therefore
 # leaves the machine idle for most of the run and sums the long poles instead of
 # overlapping them. Running the binaries concurrently is the same observation the
 # nextest benchmarks make (2–3.8× on workspaces with many test binaries), done

@@ -455,7 +455,18 @@ fn taxonomy(root: &Path) -> Vec<(String, String)> {
 /// line outside the taxonomy and outside the CLI's total code mapping either
 /// constructs `ErrorCode::<Variant>` or carries it as a solver `Reject` string.
 fn raised_codes(root: &Path, crates: &[String], names: &[(String, String)]) -> Vec<String> {
-    let mut raised: Vec<String> = Vec::new();
+    // The needle for every code is built once, not on every line of every file:
+    // the old loop formatted ~58 strings per code line and did a linear scan of
+    // `raised` for each hit (D-138), which dominated `lat audit-repo`.
+    let enum_needles: Vec<String> = names
+        .iter()
+        .map(|(variant, _)| format!("ErrorCode::{variant}"))
+        .collect();
+    let string_needles: Vec<String> = names
+        .iter()
+        .map(|(_, code)| format!("\"{code}\""))
+        .collect();
+    let mut raised: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for krate in crates {
         // The CLI is scanned by enum form only: its retired-flag tables and
         // solver-label handling name code strings without raising them,
@@ -474,18 +485,21 @@ fn raised_codes(root: &Path, crates: &[String], names: &[(String, String)]) -> V
             };
             for (_, line) in code_lines(&text) {
                 let code_line = line.trim_start();
-                for (variant, code) in names {
-                    let via_enum = code_line.contains(&format!("ErrorCode::{variant}"));
-                    let via_string = !enum_only && code_line.contains(&format!("\"{code}\""));
-                    if (via_enum || via_string) && !raised.contains(code) {
-                        raised.push(code.clone());
+                // Most lines cannot name a code in either form; skip the scan.
+                if !code_line.contains("ErrorCode::") && (enum_only || !code_line.contains("\"E")) {
+                    continue;
+                }
+                for (i, (_, code)) in names.iter().enumerate() {
+                    if code_line.contains(&enum_needles[i])
+                        || (!enum_only && code_line.contains(&string_needles[i]))
+                    {
+                        raised.insert(code.as_str());
                     }
                 }
             }
         }
     }
-    raised.sort();
-    raised
+    raised.into_iter().map(str::to_string).collect()
 }
 
 /// Run every check against the repository rooted at `root`.
