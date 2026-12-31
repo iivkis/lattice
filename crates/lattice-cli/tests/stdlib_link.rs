@@ -278,13 +278,46 @@ fn every_example_in_the_library_runs() {
     // its examples are true.
     let index =
         lattice_tool::stdlib_index::build(&workspace().join("stdlib")).expect("stdlib index");
-    let mut ran = 0usize;
-    for entry in index.entries.iter().filter(|e| e.example.is_some()) {
-        let src = entry.example.clone().unwrap_or_default();
-        let name = entry.path().replace("::", "_");
-        let (code, stdout) = vm(&format!("example_{name}"), &src);
-        assert_eq!(code, 0, "`{}` example does not run: {stdout}", entry.path());
-        ran += 1;
+    let entries: Vec<_> = index
+        .entries
+        .iter()
+        .filter(|e| e.example.is_some())
+        .collect();
+    // D-138 item 4: measured 2026-12-31, this one test was 11.2 s — not because
+    // of the four native links in the other tests (4 × 0.11 s), but because
+    // ~100 independent `lat run` processes ran one after another. Each example
+    // writes its own uniquely named file in the shared scratch dir, so running
+    // the processes in a bounded pool preserves every assertion and cuts the
+    // wait by the number of cores.
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 8);
+    let chunk_size = entries.len().div_ceil(workers).max(1);
+    let results = std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for chunk in entries.chunks(chunk_size) {
+            let tx = tx.clone();
+            scope.spawn(move || {
+                for entry in chunk {
+                    let src = entry.example.clone().unwrap_or_default();
+                    let name = entry.path().replace("::", "_");
+                    let (code, stdout) = vm(&format!("example_{name}"), &src);
+                    tx.send((entry.path().to_string(), code, stdout)).unwrap();
+                }
+            });
+        }
+        drop(tx);
+        rx.into_iter().collect::<Vec<_>>()
+    });
+    assert_eq!(
+        results.len(),
+        entries.len(),
+        "every example must be reported"
+    );
+    for (path, code, stdout) in &results {
+        assert_eq!(*code, 0, "`{path}` example does not run: {stdout}");
     }
+    let ran = results.len();
     assert!(ran >= 15, "expected the library's examples, ran {ran}");
 }

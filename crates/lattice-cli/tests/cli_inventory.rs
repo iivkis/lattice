@@ -285,22 +285,34 @@ fn implemented_flags_have_observable_effects() {
     let test = lat(&["test", p.to_str().unwrap(), "--caps", "sql"]);
     assert_eq!(test.status.code(), Some(0), "test --caps: {test:?}");
 
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // D-138 item 3: auditing the whole workspace here cost 14.7 s (measured
+    // 2026-12-31) just to prove that `--std-dir` and `--runtime-dir` reach
+    // `cmd_audit` and land in its JSON. A tiny root with an empty `crates/`
+    // and the two supplied directories exercises the same flag path in 0.03 s;
+    // the full audit is its own CI step.
+    let root = dir.join("audit-root");
+    let std_dir = dir.join("std-dir");
+    let runtime_dir = dir.join("runtime-dir");
+    for d in [&root, &std_dir, &runtime_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::create_dir_all(root.join("crates")).unwrap();
     let audit = lat(&[
         "audit-repo",
         "--root",
         root.to_str().unwrap(),
         "--std-dir",
-        "stdlib",
+        std_dir.to_str().unwrap(),
         "--runtime-dir",
-        "crates/lattice-runtime",
+        runtime_dir.to_str().unwrap(),
         "--json",
     ]);
-    assert_eq!(audit.status.code(), Some(0), "audit dirs: {audit:?}");
     let json = String::from_utf8_lossy(&audit.stdout);
     assert!(
-        json.contains("stdlib-dir") && json.contains("runtime-dir"),
-        "{json}"
+        json.contains("\"id\":\"stdlib-dir\"")
+            && json.contains("\"id\":\"runtime-dir\"")
+            && json.contains("\"ok\":true"),
+        "audit dirs: {audit:?}"
     );
 }
 
