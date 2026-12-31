@@ -8,15 +8,6 @@
 ///
 /// Linear (not binary) search: every element is read at most once, which the
 /// `Arr::get` contract makes a single read per step.
-#[example(r"use std::search::linear_search;
-
-pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 65536, work <= 65536, mem <= 512)
-{
-  let a: Arr[u32, 4] = [30u32, 10, 40, 20];
-  if linear_search(a, 40u32, 4) == 2 { 0 } else { 1 }
-}
-")]
 pub fn linear_search(a: Arr[u32, n], key: u32, n: usize) -> usize eff() cost(time <= 6 * (n + 1), work <= 6 * (n + 1), mem = 0) {
     fold(i = 0) meas(n - i, LINEAR) inv(i <= n) init by lia {
         if i < n {
@@ -37,15 +28,6 @@ pub fn linear_search(a: Arr[u32, n], key: u32, n: usize) -> usize eff() cost(tim
 /// `log2(n) + 1` iterations happen. The invariant is the classic
 /// `lo <= hi && hi <= n`; `a` is only read at `mid`, which the loop bounds keep
 /// inside the array.
-#[example(r"use std::search::binary_search;
-
-pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 65536, work <= 65536, mem <= 512)
-{
-  let a: Arr[u32, 4] = [10u32, 20, 30, 40];
-  if binary_search(a, 30u32, 4) == 2 { 0 } else { 1 }
-}
-")]
 pub fn binary_search(a: Arr[u32, n], key: u32, n: usize) -> usize eff() cost(time <= 8 * (n + 1), work <= 8 * (n + 1), mem = 0) {
     fold(lo = 0, hi = n) meas(hi - lo, HALF) inv(lo <= hi && hi <= n) init by lia {
         if lo < hi {

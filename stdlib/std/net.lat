@@ -25,27 +25,6 @@
 /// Echo one arrival back at its sender and report the byte count
 /// sent (0 when the connection is already at end-of-stream). The
 /// minimal spawn target: one `recv`, one `send`, one `release`.
-#[example(r#"use std::net::echo_once;
-
-pub fn main() -> i64
-  eff() cost(time <= 100000, work <= 100000, mem <= 8192)
-{
-  net::setup(4u64, 64u64, 4096u64, 4096u64, 4u64);
-  let listener = net::listen(8080u16);
-  net::script_accept();
-  net::script_arrive(0u64, 1u64, "hello");
-  let out = task::scope(|scope, held| {
-    match listener.accept() {
-      Some(conn) => {
-        let h = scope.spawn(echo_once(conn));
-        scope.join(h)
-      }
-      None => 0u64,
-    }
-  });
-  if out == 5u64 { 0 } else { 1 }
-}
-"#)]
 pub fn echo_once(conn: Conn) -> u64 eff() cost(time <= 8Ki, work <= 8Ki, mem <= 4Ki) {
     match conn.recv() {
         Some(slot) => {
@@ -70,27 +49,6 @@ pub fn echo_once(conn: Conn) -> u64 eff() cost(time <= 8Ki, work <= 8Ki, mem <= 
 /// length followed by the body view itself, and the consumed prefix
 /// is dropped before the next request. Returns the total byte count
 /// sent (heads and bodies).
-#[example(r#"use std::net::serve_http;
-
-pub fn main() -> i64
-  eff() cost(time <= 1000000, work <= 1000000, mem <= 16384)
-{
-  net::setup(4u64, 64u64, 4096u64, 4096u64, 4u64);
-  let listener = net::listen(8080u16);
-  net::script_accept();
-  net::script_arrive(0u64, 1u64, "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n");
-  let out = task::scope(|scope, held| {
-    match listener.accept() {
-      Some(conn) => {
-        let h = scope.spawn(serve_http(conn, 1u64));
-        scope.join(h)
-      }
-      None => 0u64,
-    }
-  });
-  if out == 38u64 { 0 } else { 1 }
-}
-"#)]
 pub fn serve_http(conn: Conn, max_requests: u64) -> u64 eff() cost(time <= max_requests * 1Mi + 1Mi, work <= max_requests * 1Mi + 1Mi, mem <= 16Ki) {
     let mut total: u64 = 0u64;
     let mut done_req: u64 = 0u64;

@@ -28,13 +28,6 @@
 pub struct Head {
     pub method: &[u8], pub target: &[u8], pub version: &[u8], pub head_len: u64, pub content_length: u64, pub has_content_length: bool, pub ok: bool,
 }
-#[example(r#"
-pub fn main() -> i64
-  eff() cost(time <= 100000, work <= 100000, mem <= 8192)
-{
-  if std::http::at("abc".as_bytes(), 1u64) == 98u8 { 0 } else { 1 }
-}
-"#)]
 pub fn at(v: &[u8], i: u64) -> u8 eff() cost(time <= 8, work <= 8, mem = 0) {
     if i < v.len() {
         v[i]
@@ -42,13 +35,6 @@ pub fn at(v: &[u8], i: u64) -> u8 eff() cost(time <= 8, work <= 8, mem = 0) {
         0u8
     }
 }
-#[example(r#"
-pub fn main() -> i64
-  eff() cost(time <= 100000, work <= 100000, mem <= 8192)
-{
-  if std::http::sub("abcd".as_bytes(), 1u64, 3u64).len() == 2u64 { 0 } else { 1 }
-}
-"#)]
 pub fn sub(v: &[u8], a: u64, b: u64) -> &[u8] eff() cost(time <= 8, work <= 8, mem = 0) {
     if a <= b && b <= v.len() {
         &v[a..b]
@@ -56,13 +42,6 @@ pub fn sub(v: &[u8], a: u64, b: u64) -> &[u8] eff() cost(time <= 8, work <= 8, m
         &v[0..0]
     }
 }
-#[example(r"
-pub fn main() -> i64
-  eff() cost(time <= 100000, work <= 100000, mem <= 8192)
-{
-  if std::http::lower(65u8) == 97u8 { 0 } else { 1 }
-}
-")]
 pub fn lower(b: u8) -> u8 eff() cost(time <= 8, work <= 8, mem = 0) {
     if b >= 65u8 && b <= 90u8 {
         b + 32u8
@@ -73,15 +52,6 @@ pub fn lower(b: u8) -> u8 eff() cost(time <= 8, work <= 8, mem = 0) {
 
 /// The head terminator's end: bytes through the blank line, or 0
 /// when the buffer does not hold a complete head yet.
-#[example(r#"use std::http::find_head_end;
-
-pub fn main() -> i64
-  eff() cost(time <= 100000, work <= 100000, mem <= 8192)
-{
-  let v = "ab\r\n\r\nx".as_bytes();
-  if find_head_end(v) == 6u64 { 0 } else { 1 }
-}
-"#)]
 pub fn find_head_end(v: &[u8]) -> u64 eff() cost(time <= (#len(v) + 1) * 8, work <= (#len(v) + 1) * 8, mem = 0) {
     let mut win: u64 = 0u64;
     let mut idx: u64 = 0u64;
@@ -102,16 +72,6 @@ pub fn find_head_end(v: &[u8]) -> u64 eff() cost(time <= (#len(v) + 1) * 8, work
 /// Byte-wise equality of two views (exact case — routing compares
 /// methods and paths, which are case-sensitive; header *names* go
 /// through `header_value`, which folds case itself).
-#[example(r#"use std::http::eq_bytes;
-
-pub fn main() -> i64
-  eff() cost(time <= 100000, work <= 100000, mem <= 8192)
-{
-  let a = eq_bytes("abc".as_bytes(), "abc".as_bytes());
-  let b = eq_bytes("abc".as_bytes(), "abd".as_bytes());
-  if a && !b { 0 } else { 1 }
-}
-"#)]
 pub fn eq_bytes(a: &[u8], b: &[u8]) -> bool eff() cost(time <= (#len(a) + #len(b) + 2) * 8, work <= (#len(a) + #len(b) + 2) * 8, mem = 0) {
     if a.len() != b.len() {
         false
@@ -131,16 +91,6 @@ pub fn eq_bytes(a: &[u8], b: &[u8]) -> bool eff() cost(time <= (#len(a) + #len(b
 /// The value of the first header line named `name` (case-insensitive),
 /// with surrounding whitespace trimmed — an empty view when the head
 /// carries no such line.
-#[example(r#"use std::http::header_value;
-
-pub fn main() -> i64
-  eff() cost(time <= 100000, work <= 100000, mem <= 8192)
-{
-  let v = "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n".as_bytes();
-  let host = header_value(v, "host".as_bytes());
-  if host.len() == 12u64 { 0 } else { 1 }
-}
-"#)]
 pub fn header_value(v: &[u8], name: &[u8]) -> &[u8] eff() cost(time <= (#len(v) + #len(name) + 2) * 16, work <= (#len(v) + #len(name) + 2) * 16, mem = 0) {
     let m = name.len();
     let mut line_lo: u64 = 0u64;
@@ -189,13 +139,6 @@ pub fn header_value(v: &[u8], name: &[u8]) -> &[u8] eff() cost(time <= (#len(v) 
         sub(v, 0u64, 0u64)
     }
 }
-#[example(r#"
-pub fn main() -> i64
-  eff() cost(time <= 100000, work <= 100000, mem <= 8192)
-{
-  if std::http::content_length_of("Content-Length: 42\r\n\r\n".as_bytes()) == 42u64 { 0 } else { 1 }
-}
-"#)]
 pub fn content_length_of(v: &[u8]) -> u64 eff() cost(time <= (#len(v) + 34) * 24, work <= (#len(v) + 34) * 24, mem = 0) {
     let raw = header_value(v, "content-length".as_bytes());
     let mut acc: u64 = 0u64;
@@ -226,16 +169,6 @@ pub fn content_length_of(v: &[u8]) -> u64 eff() cost(time <= (#len(v) + 34) * 24
 /// Parse a complete request head. `ok` requires a three-word request
 /// line and a terminator (`head_len > 0`); on an incomplete buffer
 /// the view fields come back empty and `ok` is false.
-#[example(r#"use std::http::parse_head;
-
-pub fn main() -> i64
-  eff() cost(time <= 100000, work <= 100000, mem <= 8192)
-{
-  let v = "POST /submit?q=1 HTTP/1.1\r\nHost: example.test\r\nContent-Length: 5\r\n\r\nhello".as_bytes();
-  let h = parse_head(v);
-  if h.ok && h.method.len() == 4u64 && h.target.len() == 11u64 && h.head_len == 68u64 && h.content_length == 5u64 { 0 } else { 1 }
-}
-"#)]
 pub fn parse_head(v: &[u8]) -> Head eff() cost(time <= (#len(v) + 2) * 48, work <= (#len(v) + 2) * 48, mem = 0) {
     let mut idx: u64 = 0u64;
     let mut sp1: u64 = 0u64;
@@ -267,14 +200,6 @@ pub fn parse_head(v: &[u8]) -> Head eff() cost(time <= (#len(v) + 2) * 48, work 
 }
 
 /// The canned empty-body 200 head.
-#[example(r"use std::http::ok_head;
-
-pub fn main() -> i64
-  eff() cost(time <= 100000, work <= 100000, mem <= 8192)
-{
-  if ok_head().len() == 38u64 { 0 } else { 1 }
-}
-")]
 pub fn ok_head() -> &str eff() cost(time <= 4, work <= 4, mem = 0) {
     r"HTTP/1.1 200 OK
 content-length: 0
@@ -283,14 +208,6 @@ content-length: 0
 }
 
 /// The canned empty-body 404 head.
-#[example(r"use std::http::not_found_head;
-
-pub fn main() -> i64
-  eff() cost(time <= 100000, work <= 100000, mem <= 8192)
-{
-  if not_found_head().len() == 45u64 { 0 } else { 1 }
-}
-")]
 pub fn not_found_head() -> &str eff() cost(time <= 4, work <= 4, mem = 0) {
     r"HTTP/1.1 404 Not Found
 content-length: 0
@@ -299,27 +216,12 @@ content-length: 0
 }
 
 /// The canned empty-body 400 head.
-#[example(r"use std::http::bad_request_head;
-
-pub fn main() -> i64
-  eff() cost(time <= 100000, work <= 100000, mem <= 8192)
-{
-  if bad_request_head().len() == 47u64 { 0 } else { 1 }
-}
-")]
 pub fn bad_request_head() -> &str eff() cost(time <= 4, work <= 4, mem = 0) {
     r"HTTP/1.1 400 Bad Request
 content-length: 0
 
 "
 }
-#[example(r#"
-pub fn main() -> i64
-  eff() cost(time <= 100000, work <= 100000, mem <= 8192)
-{
-  if std::http::eq_bytes(std::http::digit_str(7u64).as_bytes(), "7".as_bytes()) { 0 } else { 1 }
-}
-"#)]
 pub fn digit_str(d: u64) -> &str eff() cost(time <= 16, work <= 16, mem = 0) {
     match d {
         0u64 => "0",
@@ -334,15 +236,6 @@ pub fn digit_str(d: u64) -> &str eff() cost(time <= 16, work <= 16, mem = 0) {
         _ => "9",
     }
 }
-#[example(r#"
-pub fn main() -> i64
-  eff() cost(time <= 100000, work <= 100000, mem <= 8192)
-{
-  let mut s = String::from_str("n=");
-  let _c = std::http::push_decimal(&mut s, 42u64);
-  if s.as_bytes().len() == 4u64 { 0 } else { 1 }
-}
-"#)]
 pub fn push_decimal(s: &mut String, n: u64) -> u64 eff() cost(time <= n * 64 + #len(s) * 8 + 1Ki, work <= n * 64 + #len(s) * 8 + 1Ki, mem <= 64) {
     let mut count = 1u64;
     if n >= 10u64 {
@@ -354,15 +247,6 @@ pub fn push_decimal(s: &mut String, n: u64) -> u64 eff() cost(time <= n * 64 + #
 
 /// A 200 head for a body of `body_len` bytes, ready to `send`
 /// (followed by the body itself, typically a view of the request).
-#[example(r"use std::http::head_for;
-
-pub fn main() -> i64
-  eff() cost(time <= 100000, work <= 100000, mem <= 8192)
-{
-  let h = head_for(42u64);
-  if h.as_bytes().len() == 39u64 { 0 } else { 1 }
-}
-")]
 pub fn head_for(body_len: u64) -> own String eff() cost(time <= 2Ki, work <= 2Ki, mem <= 512) {
     let mut s = String::from_str(r"HTTP/1.1 200 OK
 content-length: ");

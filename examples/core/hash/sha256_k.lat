@@ -1,0 +1,10 @@
+//! example: core::hash::sha256_k
+//! expect: exit 0
+use core::hash::sha256_k;
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 16, work <= 16, mem = 0) {
+    if sha256_k(0u64) == 1116352408u32 && sha256_k(63u64) == 3329325298u32 {
+        0
+    } else {
+        1
+    }
+}

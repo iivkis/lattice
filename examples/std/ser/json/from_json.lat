@@ -1,0 +1,18 @@
+//! example: std::ser::json::from_json
+//! expect: exit 0
+use std::ser::json::{
+    from_json, JsonError
+}
+;
+#[derive(Serialize, Deserialize, Free)]
+pub struct Point { x: u64, y: u64 }
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 32, work <= 32, mem <= 128) {
+    let r: Result[own Point, JsonError] = from_json("{}");
+    match r {
+        Ok(p) => {
+            p.free();
+            1
+        }
+        Err(_e) => 0,
+    }
+}

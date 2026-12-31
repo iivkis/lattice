@@ -38,6 +38,18 @@ fn is_close(p: Punct) -> bool {
     matches!(p, Punct::RParen | Punct::RBracket | Punct::RBrace)
 }
 
+/// Whether writing `a` immediately followed by `b` would lex as something other
+/// than `a` then `b`. Only a token boundary that the lexer would read across
+/// (`!` `=>`, `1` `.`, `x` `1`) can glue; the check asks the lexer itself, so
+/// the list of dangerous pairs cannot drift from the lexer.
+fn glues(a: &str, b: &str) -> bool {
+    let joined = format!("{a}{b}");
+    let (tokens, _) = lex(&joined);
+    tokens
+        .first()
+        .is_some_and(|t| (t.span.end as usize) > a.len())
+}
+
 /// Punctuation that never has a space before it.
 fn tight_left(p: Punct) -> bool {
     matches!(
@@ -513,6 +525,8 @@ pub fn format_source_with(src: &str, opts: FormatOptions) -> Formatted {
     // a fresh line, since a trailing comment eats the rest of its own.
     let mut prev_end = 0usize;
     let mut after_trailing_comment = false;
+    // The spelling of the last emitted token, for the glue check below.
+    let mut prev_text = String::new();
     for i in 0..toks.len() {
         let tok = &toks[i];
         let gap_end = (tok.span.start as usize).min(src.len()).max(prev_end);
@@ -635,10 +649,15 @@ pub fn format_source_with(src: &str, opts: FormatOptions) -> Formatted {
                 }
             }
         };
-        if need_space && !at_line_start && !out.ends_with('\n') && !out.ends_with(' ') {
+        // Two tokens written with no space must not re-lex as a different
+        // token: `!` then `=>` printed as `!=>` is `!=` `>` (D-127 found by
+        // the generated token-preservation check, D-128 T0.5).
+        let glue = !need_space && prev.is_some() && glues(&prev_text, &text);
+        if (need_space || glue) && !at_line_start && !out.ends_with('\n') && !out.ends_with(' ') {
             out.push(' ');
         }
         out.push_str(&text);
+        prev_text = text.clone();
 
         match p {
             Some(Punct::LParen) | Some(Punct::LBracket) => depth += 1,

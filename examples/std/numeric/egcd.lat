@@ -1,0 +1,11 @@
+//! example: std::numeric::egcd
+//! expect: exit 0
+use std::numeric::egcd;
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 64, work <= 64, mem <= 8) {
+    let(g, s, t) = egcd(30u64, 18u64);
+    if g == 6u64 && s == 2i64 && t == - 3i64 {
+        0
+    } else {
+        1
+    }
+}

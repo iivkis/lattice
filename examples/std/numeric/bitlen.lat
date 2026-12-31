@@ -1,0 +1,10 @@
+//! example: std::numeric::bitlen
+//! expect: exit 0
+use std::numeric::bitlen;
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 8, work <= 8, mem <= 8) {
+    if bitlen(255u64) == 8u64 && bitlen(0u64) == 0u64 {
+        0
+    } else {
+        1
+    }
+}

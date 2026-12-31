@@ -1,0 +1,10 @@
+//! example: std::numeric::pow10
+//! expect: exit 0
+use std::numeric::pow10;
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 8, work <= 8, mem <= 8) {
+    if pow10(3u32) == 1000u64 {
+        0
+    } else {
+        1
+    }
+}

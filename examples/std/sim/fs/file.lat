@@ -1,0 +1,13 @@
+//! example: std::sim::fs::file
+//! expect: exit 0
+use std::sim::fs::file;
+pub fn main() -> i64 eff() cost(time <= 64, work <= 64, mem <= 32) {
+    let e = file("a.txt", 50u64);
+    let n = e.bytes.len();
+    e.free();
+    if n == 50 {
+        0
+    } else {
+        1
+    }
+}

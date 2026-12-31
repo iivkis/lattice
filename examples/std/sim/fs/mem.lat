@@ -1,0 +1,19 @@
+//! example: std::sim::fs::mem
+//! expect: exit 0
+use std::sim::fs::Fs;
+use std::sim::fs::drop_mem;
+use std::sim::fs::file_of;
+use std::sim::fs::mem;
+pub fn main() -> i64 eff() cost(time <= 64, work <= 64, mem <= 32) {
+    let m = mem(file_of("a.txt", 0x2au8, 50u64), file_of("b.txt", 1u8, 7u64), file_of("c.txt", 2u8, 0u64), file_of("d.txt", 3u8, 1u64));
+    let size = match m.stat("a.txt") {
+        Result::Ok(s) => s.size,
+        _ => 0u64,
+    };
+    drop_mem(m);
+    if size == 50u64 {
+        0
+    } else {
+        1
+    }
+}

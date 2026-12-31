@@ -93,6 +93,17 @@ pub fn build(root: &Path) -> Result<Index, String> {
         }
         index_items(&src, &module, &layer, &out.program.items, &mut index);
     }
+    // D-131 Ф1: examples live as files under `<workspace>/examples/<mirror>.lat`
+    // (a sibling of `stdlib`, so the index of stdlib modules stays clean).
+    // Inline `#[example]` attributes still take precedence during the
+    // transition, so the index can be built from either form.
+    if let Some(examples) = root.parent().map(|p| p.join("examples")) {
+        for entry in &mut index.entries {
+            if entry.example.is_none() {
+                entry.example = crate::examples::load(&examples, &entry.path());
+            }
+        }
+    }
     Ok(index)
 }
 

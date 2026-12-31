@@ -1,0 +1,12 @@
+//! example: core::hash::sha256_word
+//! expect: exit 0
+use core::hash::sha256_word;
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 65536, work <= 65536, mem <= 512) {
+    let abc: Arr[u8, 3] = [97u8, 98u8, 99u8];
+    // SHA-256 of "abc" is ba7816bf…f20015ad.
+    if sha256_word(&abc[0..3], 0u64) == 3128432319u32 {
+        0
+    } else {
+        1
+    }
+}

@@ -1,0 +1,12 @@
+//! example: std::sim::clock::fixed
+//! expect: exit 0
+use std::sim::clock::Clock;
+use std::sim::clock::fixed;
+pub fn main() -> i64 eff() cost(time <= 8, work <= 8, mem = 0) {
+    let c = fixed(500u64);
+    if c.now_nanos() == 500u64 {
+        0
+    } else {
+        1
+    }
+}

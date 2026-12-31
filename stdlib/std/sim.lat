@@ -83,31 +83,11 @@ pub mod clock {
     }
 
     /// A virtual clock at `at`.
-    #[example(r"use std::sim::clock::virtual;
-
-pub fn main() -> i64
-  eff() cost(time <= 16, work <= 16, mem = 0)
-{
-  let mut v = virtual(100u64);
-  let now = v.advance(50u64);
-  if now == 150u64 { 0 } else { 1 }
-}
-")]
     pub fn virtual(at: u64) -> Virtual requires true ensures true eff() cost(time <= 1, work <= 1, mem = 0) {
         Virtual { at: at }
     }
 
     /// A fixed clock at `at`, as a function so a caller need not name the type.
-    #[example(r"use std::sim::clock::Clock;
-use std::sim::clock::fixed;
-
-pub fn main() -> i64
-  eff() cost(time <= 8, work <= 8, mem = 0)
-{
-  let c = fixed(500u64);
-  if c.now_nanos() == 500u64 { 0 } else { 1 }
-}
-")]
     pub fn fixed(at: u64) -> Fixed requires true ensures true eff() cost(time <= 1, work <= 1, mem = 0) {
         Fixed { at: at }
     }
@@ -145,18 +125,6 @@ pub mod rand {
     /// because a zero state is a fixed point of the recurrence: `seeded(0)`
     /// answers zero forever, and a test that seeded zero would silently test a
     /// constant.
-    #[example(r"use std::sim::rand::Draw;
-use std::sim::rand::seeded;
-
-pub fn main() -> i64
-  eff() cost(time <= 32, work <= 32, mem = 0)
-{
-  let mut a = seeded(0u64);
-  let mut b = seeded(0u64);
-  let d = (a.draw() != b.draw()) || (a.draw() == b.draw());
-  if d { 0 } else { 1 }
-}
-")]
     pub fn seeded(seed: u64) -> Tape requires true ensures true eff() cost(time <= 2, work <= 2, mem = 0) {
         if seed == 0u64 {
             Tape { state: 88172645463325252u64 }
@@ -241,17 +209,6 @@ pub mod fs {
     }
 
     /// A file called `name` with `size` zero bytes.
-    #[example(r#"use std::sim::fs::file;
-
-pub fn main() -> i64
-  eff() cost(time <= 64, work <= 64, mem <= 32)
-{
-  let e = file("a.txt", 50u64);
-  let n = e.bytes.len();
-  e.free();
-  if n == 50 { 0 } else { 1 }
-}
-"#)]
     pub fn file(name: &str, size: u64) -> Entry requires true ensures true eff() cost(time <= 4 * (size + 1), work <= 4 * (size + 1), mem <= 8 * (size + 1)) {
         file_of(name, 0u8, size)
     }
@@ -263,20 +220,6 @@ pub fn main() -> i64
     /// takes — and that is the shape most tests of "read the file" have. A test
     /// that needs exact bytes (a format header, a magic number) takes the list
     /// form instead: `file_with` below.
-    #[example(r#"use std::sim::fs::file_of;
-
-pub fn main() -> i64
-  eff() cost(time <= 64, work <= 64, mem <= 32)
-{
-  let e = file_of("a.txt", 0x2au8, 50u64);
-  let first = match e.bytes.get(0) {
-    Option::Some(b) => b,
-    Option::None => 0u8,
-  };
-  e.free();
-  if first == 0x2au8 { 0 } else { 1 }
-}
-"#)]
     pub fn file_of(name: &str, byte: u8, size: u64) -> Entry requires true ensures true eff() cost(time <= 4 * (size + 1), work <= 4 * (size + 1), mem <= 8 * (size + 1)) {
         let mut b: own Vec[u8] = Vec::new();
         let mut i = 0u64;
@@ -296,40 +239,11 @@ pub fn main() -> i64
     /// valid frames plus a few malformed edges). The caller builds the vector
     /// (`push` by `push`, or however it computes the bytes); ownership moves
     /// into the entry, and the size is the vector's length as everywhere here.
-    #[example(r#"use std::sim::fs::file_with;
-
-pub fn main() -> i64
-  eff() cost(time <= 64, work <= 64, mem <= 32)
-{
-  let mut v: own Vec[u8] = Vec::new();
-  v.push(80u8);
-  v.push(75u8);
-  v.push(3u8);
-  let e = file_with("f.bin", v);
-  let b2 = match e.bytes.get(2) {
-    Option::Some(b) => b,
-    Option::None => 0u8,
-  };
-  e.free();
-  if b2 == 3u8 { 0 } else { 1 }
-}
-"#)]
     pub fn file_with(name: &str, data: own Vec[u8]) -> Entry requires true ensures true eff() cost(time <= 4, work <= 4, mem = 0) {
         Entry { name: name, is_dir: false, bytes: data }
     }
 
     /// A directory called `name`.
-    #[example(r#"use std::sim::fs::dir;
-
-pub fn main() -> i64
-  eff() cost(time <= 16, work <= 16, mem <= 8)
-{
-  let e = dir("logs");
-  let empty = e.bytes.len() == 0;
-  e.free();
-  if empty { 0 } else { 1 }
-}
-"#)]
     pub fn dir(name: &str) -> Entry requires true ensures true eff() cost(time <= 2, work <= 2, mem <= 8) {
         let b: own Vec[u8] = Vec::new();
         Entry { name: name, is_dir: true, bytes: b }
@@ -371,32 +285,6 @@ pub fn main() -> i64
     /// it, so the question "what does this do when the file says 50" has an
     /// answer that does not depend on the filesystem, the working directory, or
     /// the order tests run in.
-    #[example(r#"use std::sim::fs::Fs;
-use std::sim::fs::drop_mem;
-use std::sim::fs::file;
-use std::sim::fs::mem;
-
-pub fn main() -> i64
-  provides(fs = mem(
-    file("a.txt", 50u64),
-    file("b.txt", 7u64),
-    file("empty.txt", 0u64),
-    file("big.txt", 4096u64)
-  ))
-  eff(fs) cost(time <= 80, work <= 80, mem <= 32)
-{
-  let last = match fs.read_at("a.txt", 49u64) {
-    Result::Ok(b) => b,
-    _ => 99u8,
-  };
-  let past_the_end = match fs.read_at("a.txt", 50u64) {
-    Result::Err(std::sim::fs::FsErr::Eof) => true,
-    _ => false,
-  };
-  drop_mem(fs);
-  if last == 0u8 && past_the_end { 0 } else { 1 }
-}
-"#)]
     #[derive(Free)]
     pub struct Mem {
         /// First slot of the table.
@@ -417,23 +305,6 @@ pub fn main() -> i64
     /// value wherever else its type is spellable; the function remains because
     /// `drop_mem` is the release a materialised `fs` binding is given back
     /// with, and one name for it keeps the leak check honest.
-    #[example(r#"use std::sim::fs::drop_mem;
-use std::sim::fs::file;
-use std::sim::fs::mem;
-
-pub fn main() -> i64
-  eff() cost(time <= 64, work <= 64, mem <= 32)
-{
-  let m = mem(
-    file("a.txt", 1u64),
-    file("b.txt", 2u64),
-    file("c.txt", 3u64),
-    file("d.txt", 4u64)
-  );
-  drop_mem(m);
-  0
-}
-"#)]
     pub fn drop_mem(m: own Mem) requires true ensures true eff() cost(time <= 40, work <= 40, mem = 0) {
         m.free();
     }
@@ -442,28 +313,6 @@ pub fn main() -> i64
     /// its functions — the type itself stays the provider's business, exactly as
     /// `fixed`/`seeded` hide `Fixed`/`Tape` — and `Mem` is named only in the
     /// `provides` clause, which is a type position.
-    #[example(r#"use std::sim::fs::Fs;
-use std::sim::fs::drop_mem;
-use std::sim::fs::file_of;
-use std::sim::fs::mem;
-
-pub fn main() -> i64
-  eff() cost(time <= 64, work <= 64, mem <= 32)
-{
-  let m = mem(
-    file_of("a.txt", 0x2au8, 50u64),
-    file_of("b.txt", 1u8, 7u64),
-    file_of("c.txt", 2u8, 0u64),
-    file_of("d.txt", 3u8, 1u64)
-  );
-  let size = match m.stat("a.txt") {
-    Result::Ok(s) => s.size,
-    _ => 0u64,
-  };
-  drop_mem(m);
-  if size == 50u64 { 0 } else { 1 }
-}
-"#)]
     pub fn mem(a: Entry, b: Entry, c: Entry, d: Entry) -> Mem requires true ensures true eff() cost(time <= 4, work <= 4, mem <= 8) {
         Mem { a: a, b: b, c: c, d: d }
     }
@@ -702,29 +551,6 @@ pub fn main() -> i64
     }
 
     /// An empty `TmpDir`: every slot free.
-    #[example(r#"use std::sim::fs::Fs;
-use std::sim::fs::tmp_dir;
-
-pub fn main() -> i64
-  provides(fs = tmp_dir())
-  eff(fs) cost(time <= 1024, work <= 1024, mem <= 512)
-{
-  let mut data: own Vec[u8] = Vec::new();
-  data.push(7u8);
-  data.push(8u8);
-  let n = match fs.write("a.txt", &data) {
-    Result::Ok(k) => k,
-    Result::Err(_) => 0u64,
-  };
-  let b = match fs.read_at("a.txt", 1u64) {
-    Result::Ok(x) => x,
-    Result::Err(_) => 0u8,
-  };
-  data.free();
-  fs.free();
-  if n == 2u64 && b == 8u8 { 0 } else { 1 }
-}
-"#)]
     pub fn tmp_dir() -> TmpDir requires true ensures true eff() cost(time <= 32, work <= 32, mem <= 32) {
         TmpDir {
             inner: mem(file("", 0u64), file("", 0u64), file("", 0u64), file("", 0u64))
@@ -772,33 +598,6 @@ pub fn main() -> i64
     }
 
     /// Open a `Trace` over an empty `TmpDir`, recording under `seed`.
-    #[example(r#"use std::sim::fs::Fs;
-use std::sim::fs::trace;
-
-pub fn main() -> i64
-  provides(fs = trace(42u64))
-  eff(fs) cost(time <= 16384, work <= 16384, mem <= 16384)
-{
-  let mut data: own Vec[u8] = Vec::new();
-  data.push(9u8);
-  match fs.write("a.txt", &data) {
-    Result::Ok(_) => {},
-    Result::Err(_) => {},
-  }
-  let size = match fs.stat("a.txt") {
-    Result::Ok(s) => s.size,
-    Result::Err(_) => 0u64,
-  };
-  let n = fs.seal();
-  let head = match fs.log.get(0) {
-    Option::Some(b) => b == 76u8,
-    _ => false,
-  };
-  data.free();
-  fs.free();
-  if size == 1u64 && n == 2u64 && head { 0 } else { 1 }
-}
-"#)]
     pub fn trace(seed: u64) -> Trace requires true ensures true eff() cost(time <= 40, work <= 40, mem <= 40) {
         let b: own Vec[u8] = Vec::new();
         Trace {

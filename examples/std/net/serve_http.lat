@@ -1,0 +1,25 @@
+//! example: std::net::serve_http
+//! expect: exit 0
+use std::net::serve_http;
+pub fn main() -> i64 eff() cost(time <= 1000000, work <= 1000000, mem <= 16384) {
+    net::setup(4u64, 64u64, 4096u64, 4096u64, 4u64);
+    let listener = net::listen(8080u16);
+    net::script_accept();
+    net::script_arrive(0u64, 1u64, r"GET / HTTP/1.1
+Host: example.test
+
+");
+    let out = task::scope(| scope, held | {
+        match listener.accept() {
+            Some(conn) => {
+                let h = scope.spawn(serve_http(conn, 1u64)); scope.join(h)
+            }
+            None => 0u64,
+        }
+    });
+    if out == 38u64 {
+        0
+    } else {
+        1
+    }
+}

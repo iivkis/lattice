@@ -1,0 +1,10 @@
+//! example: core::numeric::wrapping_sub_u16
+//! expect: exit 0
+use core::numeric::wrapping_sub_u16;
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 8, work <= 8, mem <= 8) {
+    if wrapping_sub_u16(0u16, 1u16) == 65535u16 {
+        0
+    } else {
+        1
+    }
+}

@@ -1,0 +1,13 @@
+//! example: std::sim::fs::dir
+//! expect: exit 0
+use std::sim::fs::dir;
+pub fn main() -> i64 eff() cost(time <= 16, work <= 16, mem <= 8) {
+    let e = dir("logs");
+    let empty = e.bytes.len() == 0;
+    e.free();
+    if empty {
+        0
+    } else {
+        1
+    }
+}

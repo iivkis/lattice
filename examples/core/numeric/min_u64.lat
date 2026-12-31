@@ -1,0 +1,10 @@
+//! example: core::numeric::min_u64
+//! expect: exit 0
+use core::numeric::min_u64;
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 8, work <= 8, mem <= 8) {
+    if min_u64(9u64, 4u64) == 4u64 {
+        0
+    } else {
+        1
+    }
+}

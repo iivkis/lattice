@@ -1,0 +1,9 @@
+//! example: core::numeric::checked_sub_u32
+//! expect: exit 0
+use core::numeric::checked_sub_u32;
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 8, work <= 8, mem <= 8) {
+    match checked_sub_u32(1u32, 2u32) {
+        Some(_) => 1,
+        None => 0,
+    }
+}

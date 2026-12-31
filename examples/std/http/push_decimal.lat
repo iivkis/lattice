@@ -1,0 +1,11 @@
+//! example: std::http::push_decimal
+//! expect: exit 0
+pub fn main() -> i64 eff() cost(time <= 100000, work <= 100000, mem <= 8192) {
+    let mut s = String::from_str("n=");
+    let _c = std::http::push_decimal(&mut s, 42u64);
+    if s.as_bytes().len() == 4u64 {
+        0
+    } else {
+        1
+    }
+}

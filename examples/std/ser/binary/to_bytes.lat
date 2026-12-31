@@ -1,0 +1,21 @@
+//! example: std::ser::binary::to_bytes
+//! expect: exit 0
+use std::ser::binary::to_bytes;
+#[derive(Serialize)]
+pub struct Point { x: u64, y: u64 }
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 32, work <= 32, mem <= 128) {
+    let p = Point { x: 1u64, y: 2u64 };
+    let bytes = match to_bytes(&p) {
+        Ok(b) => b,
+        Err(_e) => {
+            return 1;
+        }
+    };
+    let n = bytes.len();
+    bytes.free();
+    if n > 0u64 {
+        0
+    } else {
+        1
+    }
+}

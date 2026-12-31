@@ -1,0 +1,12 @@
+//! example: std::sim::clock::virtual
+//! expect: exit 0
+use std::sim::clock::virtual;
+pub fn main() -> i64 eff() cost(time <= 16, work <= 16, mem = 0) {
+    let mut v = virtual(100u64);
+    let now = v.advance(50u64);
+    if now == 150u64 {
+        0
+    } else {
+        1
+    }
+}

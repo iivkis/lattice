@@ -1,0 +1,16 @@
+//! example: std::sim::fs::file_of
+//! expect: exit 0
+use std::sim::fs::file_of;
+pub fn main() -> i64 eff() cost(time <= 64, work <= 64, mem <= 32) {
+    let e = file_of("a.txt", 0x2au8, 50u64);
+    let first = match e.bytes.get(0) {
+        Option::Some(b) => b,
+        Option::None => 0u8,
+    };
+    e.free();
+    if first == 0x2au8 {
+        0
+    } else {
+        1
+    }
+}

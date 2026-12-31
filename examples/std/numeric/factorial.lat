@@ -1,0 +1,10 @@
+//! example: std::numeric::factorial
+//! expect: exit 0
+use std::numeric::factorial;
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 8, work <= 8, mem <= 8) {
+    if factorial(5u32) == 120u64 {
+        0
+    } else {
+        1
+    }
+}

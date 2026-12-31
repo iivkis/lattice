@@ -1,0 +1,13 @@
+//! example: std::http::find_head_end
+//! expect: exit 0
+use std::http::find_head_end;
+pub fn main() -> i64 eff() cost(time <= 100000, work <= 100000, mem <= 8192) {
+    let v = r"ab
+
+x".as_bytes();
+    if find_head_end(v) == 6u64 {
+        0
+    } else {
+        1
+    }
+}

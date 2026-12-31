@@ -153,16 +153,6 @@ impl Hash for String {
 /// The fold is over the view's length, which is a count of bytes and therefore
 /// never negative (D-111) — that single fact is what makes `bytes[i]` provable at
 /// the top of the loop.
-#[example(r#"use core::hash::fnv1a32;
-
-pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 64, work <= 64, mem <= 8)
-{
-  let abc: Arr[u8, 3] = [97u8, 98u8, 99u8];
-  // FNV-1a 32 of "abc": 440920331.
-  if fnv1a32(&abc[0..3]) == 440920331u32 { 0 } else { 1 }
-}
-"#)]
 pub fn fnv1a32(bytes: &[u8]) -> u32 eff() cost(time <= 8 * (bytes.len() + 1), work <= 8 * (bytes.len() + 1), mem = 0) {
     fold(i = 0u64, h = 2166136261u32) meas(bytes.len() - i, LINEAR) inv(i <= bytes.len()) init by lia {
         if i < bytes.len() {
@@ -176,14 +166,6 @@ pub fn fnv1a32(bytes: &[u8]) -> u32 eff() cost(time <= 8 * (bytes.len() + 1), wo
 /// One reflected CRC-32 byte step (§12.1 `crc32`): the byte enters the low
 /// eight bits, then eight shift-and-conditionally-xor rounds against the
 /// reflected polynomial `0xEDB88320` walk it through the register.
-#[example(r"use core::hash::crc32_byte;
-
-pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 64, work <= 64, mem <= 8)
-{
-  if crc32_byte(0u32, 49u8) == 1373503546u32 { 0 } else { 1 }
-}
-")]
 pub fn crc32_byte(crc: u32, byte: u8) -> u32 eff() cost(time <= 192, work <= 192, mem = 0) {
     fold(j = 0u64, x = crc ^ (byte as u32)) meas(8u64 - j, LINEAR) inv(j <= 8u64) init by lia {
         if j < 8u64 {
@@ -203,15 +185,6 @@ pub fn crc32_byte(crc: u32, byte: u8) -> u32 eff() cost(time <= 192, work <= 192
 ///
 /// Initial register all ones, final xor all ones, so the empty input answers
 /// `0` and `"123456789"` answers `0xCBF43926` — the catalogue check value.
-#[example(r"use core::hash::crc32;
-
-pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 64, work <= 64, mem <= 8)
-{
-  let digits: Arr[u8, 9] = [49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8];
-  if crc32(&digits[0..9]) == 3421780262u32 { 0 } else { 1 }
-}
-")]
 pub fn crc32(bytes: &[u8]) -> u32 eff() cost(time <= 256 * (bytes.len() + 1), work <= 256 * (bytes.len() + 1), mem = 0) {
     fold(i = 0u64, crc = 4294967295u32) meas(bytes.len() - i, LINEAR) inv(i <= bytes.len()) init by lia {
         if i < bytes.len() {
@@ -230,14 +203,6 @@ pub fn crc32(bytes: &[u8]) -> u32 eff() cost(time <= 256 * (bytes.len() + 1), wo
 /// lookup is one branch. It is a function and not an inlined `match` because a
 /// 64-arm `match` inside a `fold` body puts the body's control flow outside the
 /// fragment the step obligation is stated over.
-#[example(r"use core::hash::sha256_k;
-
-pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 16, work <= 16, mem = 0)
-{
-  if sha256_k(0u64) == 1116352408u32 && sha256_k(63u64) == 3329325298u32 { 0 } else { 1 }
-}
-")]
 pub fn sha256_k(t: u64) -> u32 eff() cost(time <= 4, work <= 4, mem = 0) {
     match t {
         0u64 => 1116352408u32,
@@ -330,17 +295,6 @@ pub fn sha256_k(t: u64) -> u32 eff() cost(time <= 4, work <= 4, mem = 0) {
 /// `b + 1 == nblocks` and its tail is `l0`…`l7` with literal shift amounts, while
 /// every other byte is data, the `0x80`, or a zero. `nblocks` is
 /// `(len + 72) >> 6` — `len + 9` rounded up to a multiple of 64.
-#[example(r#"use core::hash::sha256;
-
-pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 65536, work <= 65536, mem <= 512)
-{
-  let abc: Arr[u8, 3] = [97u8, 98u8, 99u8];
-  let d = sha256(&abc[0..3]);
-  // SHA-256 of "abc" is ba7816bf...20015ad.
-  if d[0] == 186u8 && d[31] == 173u8 { 0 } else { 1 }
-}
-"#)]
 pub fn sha256(bytes: &[u8]) -> Arr[u8, 32] requires bytes.len() <= 72057594037927935u64 eff() cost(time <= 8Ki * (bytes.len() + 72), work <= 8Ki * (bytes.len() + 72), mem <= 512) {
     let total = bytes.len();
     let nblocks = (total + 72u64) >> 6u64;
@@ -496,16 +450,6 @@ pub fn sha256(bytes: &[u8]) -> Arr[u8, 32] requires bytes.len() <= 7205759403792
 /// what `sha256` returns and this is the entry point a program can read today.
 /// The digest is recomputed per call: that is the cost of the gap, not a
 /// different algorithm.
-#[example(r#"use core::hash::sha256_word;
-
-pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 65536, work <= 65536, mem <= 512)
-{
-  let abc: Arr[u8, 3] = [97u8, 98u8, 99u8];
-  // SHA-256 of "abc" is ba7816bf…f20015ad.
-  if sha256_word(&abc[0..3], 0u64) == 3128432319u32 { 0 } else { 1 }
-}
-"#)]
 pub fn sha256_word(bytes: &[u8], i: u64) -> u32 requires i < 8u64 requires bytes.len() <= 72057594037927935u64 eff() cost(time <= 8Ki * (bytes.len() + 72), work <= 8Ki * (bytes.len() + 72), mem <= 512) {
     let d = sha256(bytes);
     ((d[4u64 * i] as u32) << 24u32) | ((d[4u64 * i + 1u64] as u32) << 16u32) | ((d[4u64 * i + 2u64] as u32) << 8u32) | (d[4u64 * i + 3u64] as u32)

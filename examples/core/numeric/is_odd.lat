@@ -1,0 +1,10 @@
+//! example: core::numeric::is_odd
+//! expect: exit 0
+use core::numeric::is_odd;
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 8, work <= 8, mem <= 8) {
+    if is_odd(7u64) {
+        0
+    } else {
+        1
+    }
+}

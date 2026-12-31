@@ -1,0 +1,11 @@
+//! example: std::search::binary_search
+//! expect: exit 0
+use std::search::binary_search;
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 65536, work <= 65536, mem <= 512) {
+    let a: Arr[u32, 4] = [10u32, 20, 30, 40];
+    if binary_search(a, 30u32, 4) == 2 {
+        0
+    } else {
+        1
+    }
+}

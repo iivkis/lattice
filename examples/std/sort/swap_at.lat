@@ -1,0 +1,12 @@
+//! example: std::sort::swap_at
+//! expect: exit 0
+use std::sort::swap_at;
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 65536, work <= 65536, mem <= 512) {
+    let a: Arr[u32, 4] = [30u32, 10, 40, 20];
+    let b = swap_at(a, 0, 3, 4);
+    if b[0] == 20u32 && b[3] == 30u32 {
+        0
+    } else {
+        1
+    }
+}

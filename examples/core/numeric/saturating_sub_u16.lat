@@ -1,0 +1,10 @@
+//! example: core::numeric::saturating_sub_u16
+//! expect: exit 0
+use core::numeric::saturating_sub_u16;
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 8, work <= 8, mem <= 8) {
+    if saturating_sub_u16(1u16, 2u16) == 0u16 {
+        0
+    } else {
+        1
+    }
+}

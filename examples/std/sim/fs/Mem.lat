@@ -1,0 +1,22 @@
+//! example: std::sim::fs::Mem
+//! expect: exit 0
+use std::sim::fs::Fs;
+use std::sim::fs::drop_mem;
+use std::sim::fs::file;
+use std::sim::fs::mem;
+pub fn main() -> i64 provides(fs = mem(file("a.txt", 50u64), file("b.txt", 7u64), file("empty.txt", 0u64), file("big.txt", 4096u64))) eff(fs) cost(time <= 80, work <= 80, mem <= 32) {
+    let last = match fs.read_at("a.txt", 49u64) {
+        Result::Ok(b) => b,
+        _ => 99u8,
+    };
+    let past_the_end = match fs.read_at("a.txt", 50u64) {
+        Result::Err(std::sim::fs::FsErr::Eof) => true,
+        _ => false,
+    };
+    drop_mem(fs);
+    if last == 0u8 && past_the_end {
+        0
+    } else {
+        1
+    }
+}

@@ -1,0 +1,28 @@
+//! example: std::sim::fs::trace
+//! expect: exit 0
+use std::sim::fs::Fs;
+use std::sim::fs::trace;
+pub fn main() -> i64 provides(fs = trace(42u64)) eff(fs) cost(time <= 16384, work <= 16384, mem <= 16384) {
+    let mut data: own Vec[u8] = Vec::new();
+    data.push(9u8);
+    match fs.write("a.txt", &data) {
+        Result::Ok(_) => {},
+        Result::Err(_) => {},
+    }
+    let size = match fs.stat("a.txt") {
+        Result::Ok(s) => s.size,
+        Result::Err(_) => 0u64,
+    };
+    let n = fs.seal();
+    let head = match fs.log.get(0) {
+        Option::Some(b) => b == 76u8,
+        _ => false,
+    };
+    data.free();
+    fs.free();
+    if size == 1u64 && n == 2u64 && head {
+        0
+    } else {
+        1
+    }
+}
