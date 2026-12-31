@@ -302,6 +302,21 @@ impl W {
     }
     fn instr(&mut self, ins: &LirInstr) -> Result<(), Diagnostic> {
         match ins {
+            // An indirect call carries a value the payload's linear validator
+            // cannot re-check yet: the callee is a word whose meaning is the
+            // *program's* function table, and the payload is checked without the
+            // program's other functions (§11.4). Refusing here keeps `latb`'s
+            // guarantee — every instruction it admits is re-provable — instead of
+            // widening the format with an instruction nothing can re-prove.
+            LirInstr::CallValue { .. } | LirInstr::FnAddr { .. } => {
+                return Err(bad(
+                    "an indirect call (`FnPtr` value called where it arrives) has no payload \
+                     form yet: the payload's linear validator re-proves every instruction from \
+                     the instruction alone, and a callee word needs the program's function \
+                     table (D-93)",
+                )
+                .with_subcode("PAYLOAD_UNPROVABLE"))
+            }
             LirInstr::Const(lit, ty) => {
                 self.u8(0);
                 self.lit(lit);
@@ -1481,6 +1496,14 @@ where
                         }
                     }
                     LirInstr::Call { args, rets, .. } => {
+                        for (_, t) in args {
+                            walk(t, f)?;
+                        }
+                        tys(rets, f)?;
+                    }
+                    LirInstr::FnAddr { ty: t, .. } => walk(t, f)?,
+                    LirInstr::CallValue { callee, args, rets } => {
+                        let _ = callee;
                         for (_, t) in args {
                             walk(t, f)?;
                         }

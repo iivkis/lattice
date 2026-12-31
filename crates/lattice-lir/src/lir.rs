@@ -386,6 +386,22 @@ pub enum LirInstr {
         /// the backends use this to preserve tuple-field projection.
         aggregate: bool,
     },
+    /// Call through a value (D-93 option (b), §4.5 callbacks): the callee is a
+    /// `FnPtr` operand — an opaque code id — instead of a symbol, so the target
+    /// is decided at run time.
+    CallValue {
+        callee: LirValue,
+        args: Vec<(LirValue, LirTy)>,
+        rets: Vec<LirTy>,
+    },
+    /// The address of a function as a value (D-93 option (b)): the callee side
+    /// of an indirect call. One opaque word — the VM writes the callee's index
+    /// in the program's function table, the native backend its code address —
+    /// and no program reads it: `call_value` is the only consumer.
+    FnAddr {
+        symbol: String,
+        ty: LirTy,
+    },
     /// Deep copy of a fixed-size array value (D-132): operand 0 is the source
     /// `Arr[T, n]` and the result is a fresh block with the same bytes.
     ///
@@ -478,6 +494,8 @@ impl LirInstr {
                 "aggregate"
             }
             LirInstr::Call { .. } => "call",
+            LirInstr::CallValue { .. } => "call_value",
+            LirInstr::FnAddr { .. } => "fn_addr",
             LirInstr::CopyArr { .. } => "copy_arr",
             LirInstr::FfiCall { .. } => "ffi_call",
             LirInstr::Zeroize(_) => "zeroize",
@@ -513,6 +531,13 @@ impl LirInstr {
             | LirInstr::Free(value)
             | LirInstr::Len(value)
             | LirInstr::Zeroize(value) => out.push(*value),
+            // The callee is read, not defined: dispatch needs the word before
+            // the arguments reach the new frame.
+            LirInstr::FnAddr { .. } => {}
+            LirInstr::CallValue { callee, args, .. } => {
+                out.push(*callee);
+                out.extend(args.iter().map(|(value, _)| *value));
+            }
             LirInstr::CopyArr { src, .. } => out.push(*src),
             LirInstr::Offset { base, index, .. }
             | LirInstr::Load {

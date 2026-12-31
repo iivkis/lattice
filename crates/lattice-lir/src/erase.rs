@@ -439,6 +439,13 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
                 "u64" | "c_size_t" | "c_ssize_t" | "usize" | "Sender" | "Receiver" | "Scope"
                 | "JoinHandle" | "Conn" | "Listener" => LirTy::int(64, false),
                 "i64" | "isize" | "c_long" | "c_ulong" => LirTy::int(64, true),
+                // A callable value (D-93 option (b)) is one machine word: the
+                // VM stores the callee's index in the program's function table,
+                // the native backend stores its address. Nothing in the language
+                // inspects the word — it is opaque, and only `call_value` reads
+                // it — so the two backends may disagree about its contents while
+                // agreeing about its size and about every observable answer.
+                "FnPtr" => LirTy::int(64, false),
                 "u128" => LirTy::int(128, false),
                 "i128" => LirTy::int(128, true),
                 "f16" => LirTy::float(FloatTy::F16),
@@ -2661,6 +2668,60 @@ fn translate(
                     true,
                 )
             }
+        }
+        // An indirect call is structural, not a runtime primitive (D-93): the
+        // callee is an operand, so falling into the arm below would have made it
+        // `Runtime { primitive: "op:call_value" }` — a hook nothing implements.
+        FnAddr { symbol } => {
+            let ty = ins
+                .result_ty
+                .clone()
+                .and_then(|t| stored_lir_ty(&t, &opts.layout))
+                .unwrap_or(LirTy::int(64, false));
+            (
+                LirInstr::FnAddr {
+                    symbol: symbol.clone(),
+                    ty,
+                },
+                true,
+            )
+        }
+        CallValue { nargs } => {
+            let callee = a(ctx, 0)?;
+            let formal = ins.signature.as_ref().map(|s| s.params.clone());
+            let mut args = Vec::new();
+            for (i, operand) in ins
+                .operands
+                .iter()
+                .skip(1)
+                .take((*nargs as usize).min(ins.operands.len().saturating_sub(1)))
+                .enumerate()
+            {
+                let ty = formal
+                    .as_ref()
+                    .and_then(|ps| ps.get(i))
+                    .and_then(|t| stored_lir_ty(t, &opts.layout))
+                    .or_else(|| {
+                        value_types
+                            .get(operand)
+                            .and_then(|t| stored_lir_ty(t, &opts.layout))
+                    });
+                let Some(ty) = ty else { continue };
+                if let Some(value) = ctx.value(*operand) {
+                    args.push((value, ty));
+                }
+            }
+            let returns = ins
+                .signature
+                .as_ref()
+                .map(|s| s.rets.clone())
+                .or_else(|| ins.result_ty.clone().map(|t| vec![t]))
+                .unwrap_or_default();
+            let rets = returns
+                .iter()
+                .filter_map(|t| stored_lir_ty(t, &opts.layout))
+                .collect::<Vec<_>>();
+            (LirInstr::CallValue { callee, args, rets }, true)
         }
         other => {
             // Everything else (tensors, vector lanes, gradients) is a runtime

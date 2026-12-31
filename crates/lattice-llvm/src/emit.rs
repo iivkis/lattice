@@ -3751,6 +3751,21 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
         None => format!("%{n}_tmp{temporary}"),
     };
     match ins {
+        // An indirect call is executed by the VM, which checks the callee's
+        // arity at the moment of the call. Native has no such check — a call
+        // through a word whose signature is not in the type would be undefined
+        // behaviour, not a diagnostic — so the backend refuses the program
+        // instead of compiling a call it cannot make safe (D-93).
+        LirInstr::CallValue { .. } | LirInstr::FnAddr { .. } => {
+            e.fail(
+                "an indirect call (`FnPtr` value called where it arrives) has no native executor \
+                 yet: the callee word's signature is not part of the `FnPtr` type, so a native \
+                 call could not be checked and would be undefined behaviour rather than a \
+                 diagnostic. Run it in the VM (`lat run`), or call the value where it is written \
+                 (D-93)",
+            );
+            return;
+        }
         LirInstr::Const(lit, ty) => {
             let v = d("const");
             if let Some(dst) = dst {

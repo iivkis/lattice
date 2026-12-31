@@ -4754,6 +4754,51 @@ impl<'p> Machine<'p> {
                     _ => return Err(Trap::NoSuchFunction(target.clone())),
                 }
             }
+            // A callable value is one word: the callee's index in this
+            // machine's function table (D-93 option (b)). The language never
+            // reads the word, so its contents are the executor's business — what
+            // both sides agree on is that a `FnPtr` is one machine word and that
+            // `call_value` is the only thing that turns it into a call.
+            LirInstr::FnAddr { symbol, .. } => {
+                let Some(index) = self.by_name.get(symbol.as_str()) else {
+                    return Err(Trap::NoSuchFunction(symbol.clone()));
+                };
+                Some(Value::Int(*index as i128))
+            }
+            LirInstr::CallValue { callee, args, rets } => {
+                let Value::Int(word) = self.value(*callee)? else {
+                    return Err(Trap::Runtime(
+                        "call through a value: the callee is not a code word".into(),
+                    ));
+                };
+                let index = usize::try_from(word)
+                    .ok()
+                    .filter(|i| *i < self.exec.len())
+                    .ok_or_else(|| {
+                        Trap::Runtime(format!("call through a value: no function #{word}"))
+                    })?;
+                let mut vals = Vec::with_capacity(args.len());
+                for (a, _) in args {
+                    vals.push(self.value(*a)?);
+                }
+                // `call` is where the arity check lives: a `FnPtr` type carries
+                // its result type and nothing about its parameters, so the
+                // argument count is the one thing that cannot be checked before
+                // the word is known. A mismatch is a trap here, never a wrong
+                // frame — which is the whole reason the native backend refuses
+                // this instruction instead of emitting a call it cannot check.
+                let out = self.call(index, &vals)?;
+                for (arg_index, value) in &out.updates {
+                    if let Some((operand, _)) = args.get(*arg_index) {
+                        self.set_slot(*operand, value.clone());
+                    }
+                }
+                Some(match out.rets.len() {
+                    0 => Value::Unit,
+                    1 => out.rets.first().cloned().unwrap_or(Value::Unit),
+                    _ => Value::Agg(out.rets),
+                })
+            }
             LirInstr::Zeroize(v) => {
                 let p = self.value(*v)?;
                 if let Value::Ptr(p) = p {

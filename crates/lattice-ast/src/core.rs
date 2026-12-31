@@ -702,6 +702,21 @@ pub enum Op {
         target: CallTarget,
         nargs: u32,
     },
+    /// The address of a function as a value (D-93 option (b)): the callee side
+    /// of an indirect call. One opaque machine word — the VM writes the callee's
+    /// index in the program's function table, the native backend its code
+    /// address — and no program reads it; `CallValue` is the only consumer.
+    FnAddr {
+        symbol: String,
+    },
+    /// Call through a value: operand 0 is the callee (a `FnPtr` word), followed
+    /// by `nargs` argument operands. The `FnPtr` type carries the result type
+    /// and nothing about the parameters, so the argument count is checked where
+    /// the callee becomes known: at run time in the VM, and by refusal in the
+    /// native backend, which cannot make that check (D-93).
+    CallValue {
+        nargs: u32,
+    },
     FoldBegin {
         decay: Decay,
         state_slots: u32,
@@ -831,6 +846,8 @@ impl Op {
             Pack => "pack",
             Unpack => "unpack",
             Call { .. } => "call",
+            FnAddr { .. } => "fn_addr",
+            CallValue { .. } => "call_value",
             FoldBegin { .. } => "fold",
             FoldNext { .. } => "fold_next",
             FoldDone => "fold_done",

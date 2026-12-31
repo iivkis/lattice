@@ -103,6 +103,7 @@ fn escaping_allocations(f: &LirFn) -> BTreeSet<LirValue> {
                 | LirInstr::FoldBegin { .. }
                 | LirInstr::FoldNext { .. }
                 | LirInstr::ParJoin { .. }
+                | LirInstr::FnAddr { .. }
                 | LirInstr::Const(..) => {}
                 // Native length queries read the allocation header. Promoting
                 // this block to an `alloca` would make `lat_alloc_len` inspect
@@ -143,6 +144,14 @@ fn escaping_allocations(f: &LirFn) -> BTreeSet<LirValue> {
                 | LirInstr::FfiCall { args, .. }
                 | LirInstr::Runtime { args, .. } => {
                     for value in args {
+                        mark(*value);
+                    }
+                }
+                // An indirect call hands its arguments to a callee the compiler
+                // cannot see, so they escape exactly like a direct call's.
+                LirInstr::CallValue { callee, args, .. } => {
+                    mark(*callee);
+                    for (value, _) in args {
                         mark(*value);
                     }
                 }
