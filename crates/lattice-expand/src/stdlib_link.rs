@@ -364,20 +364,20 @@ pub fn splice(items: &mut Vec<Item>, keys: &BTreeSet<String>) -> Vec<String> {
             } else {
                 None
             };
-            let is_trait = trait_impl.is_some();
             if let Some((type_at, impl_item)) = inherent.or(trait_impl) {
                 let prefix = module_segments(module);
                 let mut segments = prefix.clone();
-                // A trait impl lands in the module that declares it — the
-                // scope the owner's name was found at, without the owner:
-                // its bodies call that module's siblings by bare name (the
-                // sys handler's `now_nanos(self)` is the sealed read beside
-                // it), which a nesting under the owner would strand.
-                let land_scope: &[String] = if is_trait {
-                    &type_at[..type_at.len().saturating_sub(1)]
-                } else {
-                    &type_at
-                };
+                // An impl lands in the module that declares it — the scope
+                // the owner's name was found at, without the owner: its
+                // bodies call that module's siblings by bare name (the sys
+                // handler's `now_nanos(self)` is the sealed read beside it),
+                // which a nesting under the owner would strand. Keeping the
+                // owner segment (the old inherent branch) created a phantom
+                // `mod Duration` beside `struct Duration` — duplicate-name
+                // and coherence rejections whenever the struct landed first
+                // (a narrow `use std::time::Instant;`), and a silently
+                // missing struct when the phantom landed first.
+                let land_scope: &[String] = &type_at[..type_at.len().saturating_sub(1)];
                 segments.extend(land_scope.iter().cloned());
                 land_anonymous(items, &segments, impl_item.clone());
                 let scope = type_at[..type_at.len().saturating_sub(1)].to_vec();
