@@ -87,6 +87,70 @@ pub mod clock {
         }
     }
 
+    /// A clock the test moves by hand.
+    ///
+    /// Reads answer the state; `advance` jumps it forward — the
+    /// virtual-time discipline (`docs/TESTABILITY.md` §6): time passes only
+    /// where the test says so, jumped straight to the next interesting
+    /// instant, so a duration assertion is about the program's arithmetic
+    /// and never about the machine's speed. The trait reads are `&self`;
+    /// advancing is the inherent `&mut self` step the test calls between
+    /// handing out borrows, so no interior mutability is needed.
+    /// `advance` saturates at `u64::MAX` rather than wrapping: time does
+    /// not wrap, and the reading stays monotonic at the cap.
+    pub struct Virtual { pub now: u64 }
+
+    impl Virtual {
+        /// Jump the clock forward by `dt` nanoseconds; answers the new
+        /// reading (saturated at `u64::MAX`).
+        fn advance(&mut self, dt: u64) -> u64
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            if dt > 18446744073709551615u64 - self.now {
+                self.now = 18446744073709551615u64;
+            } else {
+                self.now = self.now + dt;
+            }
+            self.now
+        }
+    }
+
+    impl Clock for Virtual {
+        fn now_nanos(&self) -> u64
+            eff() cost(time <= 1, work <= 1, mem = 0)
+        {
+            self.now
+        }
+
+        /// The virtual instant read as a wall clock: the same split
+        /// `Fixed::wall` performs, so both readings pin together.
+        fn wall(&self) -> (i64, u64)
+            eff() cost(time <= 4, work <= 4, mem = 0)
+        {
+            ((self.now / 1_000_000_000u64) as i64, self.now % 1_000_000_000u64)
+        }
+    }
+
+    /// A virtual clock at `at`, as a function so a caller need not name the type.
+    #[example(r#"use std::sim::clock::Clock;
+use std::sim::clock::virtual;
+
+pub fn main() -> i64
+  eff() cost(time <= 16, work <= 16, mem = 0)
+{
+  let mut v = virtual(500u64);
+  let at = v.advance(1u64);
+  if at == 501u64 && v.now_nanos() == 501u64 { 0 } else { 1 }
+}
+"#)]
+    pub fn virtual(at: u64) -> Virtual
+        requires true
+        ensures true
+        eff() cost(time <= 1, work <= 1, mem = 0)
+    {
+        Virtual { now: at }
+    }
+
     /// A fixed clock at `at`, as a function so a caller need not name the type.
     #[example(r#"use std::sim::clock::Clock;
 use std::sim::clock::fixed;

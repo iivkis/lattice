@@ -594,6 +594,88 @@ pub fn main() -> i64
     assert_eq!(native.status.code(), Some(42), "native exit code");
 }
 
+/// `std::sim::clock::Virtual` under `provides`: the test moves the clock
+/// by hand between two facade reads, so the elapsed duration is exactly
+/// the jumped amount on both legs, and a jump past `u64::MAX` saturates
+/// (monotonic, never wrapping). Zero bind crossings in the trace: the
+/// provider instantiation links no bind of the kind.
+#[test]
+fn virtual_clock_executes_over_sim_provider() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("virtual-clock-sim");
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"virtualclocksim\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.lat"),
+        r#"use std::time::Instant;
+use std::sim::clock::virtual;
+
+pub fn main() -> i64
+  provides(clock = std::sim::clock::Virtual)
+  eff(clock) cost(time <= 512, work <= 512, mem <= 64)
+{
+  let mut v = virtual(1000000000u64);
+  let t0 = Instant::now(&v);
+  if v.advance(2000000000u64) != 3000000000u64 { return -1i64; }
+  if t0.elapsed(&v).as_secs() != 2u64 { return -2i64; }
+  if v.advance(18446744073709551615u64) != 18446744073709551615u64 { return -3i64; }
+  if v.advance(1u64) != 18446744073709551615u64 { return -4i64; }
+  42
+}
+"#,
+    )
+    .unwrap();
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(trace.matches("b1|").count(), 0, "trace:\n{trace}");
+
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+
+    let exe = dir.join("virtualclocksim_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}
+
 /// D-119 step 0 continued: the `std::fs` facade over `std::sys::fs`
 /// executes on both legs — create/write/sync/close, open/read/seek,
 /// `read_to_end` tails, then the `fs::write`/`fs::read`/`fs::exists`
