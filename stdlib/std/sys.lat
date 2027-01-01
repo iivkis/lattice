@@ -19,9 +19,9 @@
 //! (`sim::clock::Clock`, `sim::rand::Draw`, `sim::fs::Fs`); their methods
 //! declare `eff(k)`, which the sys handlers implement at exactly that
 //! effect and the providers discharge below (`eff()`). The handler impl on
-//! the token has landed for `clock`, `rand` and `stdio` (below, over the
-//! sealed reads); `fs` still serves its facade through the free functions
-//! of this module (D-119 step 2 continues kind by kind). An `impl` on
+//! the token has landed for `clock`, `rand`, `stdio` and `fs` (below, over the
+//! sealed reads); the `fs` and `rand` substrates arrive as `&mut Cap[k]`,
+//! the handler receivers' shape, because both surfaces advance state. An `impl` on
 //! `Cap[k]` outside this module is refused at the name pass — the token's
 //! implementation is sealed here.
 
@@ -145,7 +145,7 @@ pub mod fs {
     /// Open `path` read-only. The descriptor, or `-1` when the open failed
     /// (the errno kind is not crossed — see the `std::fs` header).
     // No `#[example]` for the reason `clock::now_nanos` carries.
-    pub fn open_ro(cap: &Cap[fs], path: &str) -> i32
+    pub fn open_ro(cap: &mut Cap[fs], path: &str) -> i32
         requires true
         ensures true
         eff(fs) cost(time <= 32, work <= 32, mem <= 32)
@@ -157,7 +157,7 @@ pub mod fs {
     /// it exists (mode `0666` subject to the process umask). The descriptor,
     /// or `-1` when the open failed.
     // No `#[example]` for the reason `clock::now_nanos` carries.
-    pub fn open_create(cap: &Cap[fs], path: &str) -> i32
+    pub fn open_create(cap: &mut Cap[fs], path: &str) -> i32
         requires true
         ensures true
         eff(fs) cost(time <= 32, work <= 32, mem <= 32)
@@ -168,7 +168,7 @@ pub mod fs {
     /// Read up to `buf.len()` bytes from `fd` into `buf`: the byte count
     /// (`0` at end of file), or `-1` on error.
     // No `#[example]` for the reason `clock::now_nanos` carries.
-    pub fn read_into(cap: &Cap[fs], fd: i32, buf: &mut [u8]) -> i64
+    pub fn read_into(cap: &mut Cap[fs], fd: i32, buf: &mut [u8]) -> i64
         requires true
         ensures true
         eff(fs) cost(time <= 32, work <= 32, mem <= 32)
@@ -179,7 +179,7 @@ pub mod fs {
     /// Write `buf` to `fd`: the byte count written (possibly short), or
     /// `-1` on error.
     // No `#[example]` for the reason `clock::now_nanos` carries.
-    pub fn write_from(cap: &Cap[fs], fd: i32, buf: &[u8]) -> i64
+    pub fn write_from(cap: &mut Cap[fs], fd: i32, buf: &[u8]) -> i64
         requires true
         ensures true
         eff(fs) cost(time <= 32, work <= 32, mem <= 32)
@@ -189,7 +189,7 @@ pub mod fs {
 
     /// Close `fd`: `0` on success, `-1` on error.
     // No `#[example]` for the reason `clock::now_nanos` carries.
-    pub fn close_fd(cap: &Cap[fs], fd: i32) -> i32
+    pub fn close_fd(cap: &mut Cap[fs], fd: i32) -> i32
         requires true
         ensures true
         eff(fs) cost(time <= 32, work <= 32, mem <= 32)
@@ -201,7 +201,7 @@ pub mod fs {
     /// `1` from the current position, `2` from the end): the new position,
     /// or `-1` on error.
     // No `#[example]` for the reason `clock::now_nanos` carries.
-    pub fn seek_to(cap: &Cap[fs], fd: i32, offset: i64, whence: i32) -> i64
+    pub fn seek_to(cap: &mut Cap[fs], fd: i32, offset: i64, whence: i32) -> i64
         requires true
         ensures true
         eff(fs) cost(time <= 32, work <= 32, mem <= 32)
@@ -212,12 +212,68 @@ pub mod fs {
     /// Flush `fd`'s data and metadata to the device: `0` on success, `-1`
     /// on error.
     // No `#[example]` for the reason `clock::now_nanos` carries.
-    pub fn sync_fd(cap: &Cap[fs], fd: i32) -> i32
+    pub fn sync_fd(cap: &mut Cap[fs], fd: i32) -> i32
         requires true
         ensures true
         eff(fs) cost(time <= 32, work <= 32, mem <= 32)
     {
         fsync(fd)
+    }
+
+    /// The sys handler of the kind (D-119 step 2): the `fs` provider
+    /// trait's descriptor surface on the token itself. A facade's
+    /// `cap.open_ro(..)` / `cap.read_into(..)` / … in the default
+    /// instantiation resolves here, and the bodies are the sealed
+    /// descriptor calls above — the crossing and its cost are exactly
+    /// the free functions'. The substrate arrives as `&mut Cap[fs]`
+    /// (the handler receiver's shape: an open table's positions advance,
+    /// so the trait's methods take `&mut self`, and a mutable borrow
+    /// read through the mode is still the injected token — the bind gate
+    /// strips the mode). Only the descriptor surface is implemented:
+    /// `stat`/`read_at` are the provider's test-facing queries and are
+    /// never asked of the token (as `draw` is never asked of `Cap[rand]`).
+    impl std::sim::fs::Fs for Cap[fs] {
+        fn open_ro(&mut self, path: &str) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            open_ro(self, path)
+        }
+
+        fn open_create(&mut self, path: &str) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            open_create(self, path)
+        }
+
+        fn read_into(&mut self, fd: i32, buf: &mut [u8]) -> i64
+            eff(fs) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+        {
+            read_into(self, fd, buf)
+        }
+
+        fn write_from(&mut self, fd: i32, buf: &[u8]) -> i64
+            eff(fs) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+        {
+            write_from(self, fd, buf)
+        }
+
+        fn close_fd(&mut self, fd: i32) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            close_fd(self, fd)
+        }
+
+        fn seek_to(&mut self, fd: i32, offset: i64, whence: i32) -> i64
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            seek_to(self, fd, offset, whence)
+        }
+
+        fn sync_fd(&mut self, fd: i32) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            sync_fd(self, fd)
+        }
     }
 }
 

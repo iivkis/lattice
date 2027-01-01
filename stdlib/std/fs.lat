@@ -2,10 +2,11 @@
 //! `File` over the sealed descriptor surface of `std::sys::fs`.
 //!
 //! The facade split of §12.2: this module declares no bind of its own.
-//! Every syscall goes through `std::sys::fs`, so when the sys-handler
-//! trait impl lands (D-119) the sys side is substituted underneath this
-//! surface and nothing here moves — exactly the seam the `std::sim::fs`
-//! provider answers from the other side.
+//! Every syscall goes through the `fs` provider trait's descriptor
+//! methods on the `&mut Cap[fs]` borrow, so this surface is written once
+//! for both instantiations (D-119 step 2): the sealed sys handler
+//! (`std::sys::fs`) answers in the default one, a provider
+//! (`std::sim::fs::Mem`) under `provides(fs = …)`.
 //!
 //! Measured deviations from the SPEC text, all forced by what the sys
 //! layer can cross today and all value-preserving:
@@ -19,10 +20,15 @@
 //! * `File` does not yet implement the `Read`/`Write`/`Seek` traits. The
 //!   trait methods take no `&Cap[fs]` (SPEC §12.2 spelling), so the cap is
 //!   threaded explicitly through the inherent methods below — the
-//!   `std::time::Instant::elapsed(&self, cap)` precedent. `Cap[k]`
-//!   elaboration itself has landed (D-119 step 1, expansion granularity);
-//!   what remains is the sys-handler trait impl on the token, and the
-//!   methods here are the half it will bind.
+//!   `std::time::Instant::elapsed(&self, cap)` precedent. The provider
+//!   trait impl on the token has landed (D-119 step 2); what remains is
+//!   the generic layer over it (`Read`/`Write`/`Seek` impls for `File`,
+//!   whose methods take no cap), not the substitution.
+//! * The cap arrives as `&mut Cap[fs]`, not the shared `&Cap[fs]` of
+//!   `std::io`: an open table's positions advance when bytes move, so
+//!   the trait's descriptor methods take `&mut self` — the `std::rand`
+//!   precedent, recorded there as the second deviation of its kind and
+//!   here as this one's, for the same reason.
 //! * Closing is the module function `fs::close(own f, cap)`, not the
 //!   method `File::close(own self, cap)`: in this build the result of an
 //!   own-receiver method call loses its closed erased layout before the
@@ -77,6 +83,28 @@ pub enum SeekFrom {
     End(i64),
 }
 
+impl SeekFrom {
+    /// The `(offset, whence)` pair the descriptor surface is asked with:
+    /// `Start` past the largest representable offset answers whence `-1`,
+    /// which every handler refuses without moving. A separate method —
+    /// not a `match` inside `File::seek` — because the VM drops an
+    /// `&mut` receiver's write-back when the borrow is threaded through
+    /// a `match` before the call (DEVIATIONS D-122); with the pair
+    /// computed here, `File::seek`'s call site is the entry-region shape
+    /// whose write-back the VM preserves.
+    fn parts(self) -> (i64, i32)
+        eff() cost(time <= 16, work <= 16, mem <= 16)
+    {
+        match self {
+            SeekFrom::Start(o) => {
+                if o <= 9223372036854775807u64 { (o as i64, 0i32) } else { (0i64, -1i32) }
+            }
+            SeekFrom::Current(d) => (d, 1i32),
+            SeekFrom::End(d) => (d, 2i32),
+        }
+    }
+}
+
 /// An open file descriptor (SPEC §12.2): the `own` token a program reads
 /// through, writes through, seeks and finally closes. Linear by its
 /// `own` bindings at every use site; `close` consumes it, so a descriptor
@@ -91,38 +119,38 @@ pub struct File { fd: i32 }
 impl File {
     /// Open `path` for reading. `Err(OpenErr::Failed)` when the open is
     /// refused for any reason (missing file, permission, …).
-    fn open(path: &str, cap: &Cap[fs]) -> ResultOwnFileOpenErr
+    fn open(path: &str, cap: &mut Cap[fs]) -> ResultOwnFileOpenErr
         eff(fs) cost(time <= 64, work <= 64, mem <= 64)
     {
-        let fd = std::sys::fs::open_ro(cap, path);
+        let fd = cap.open_ro(path);
         if fd >= 0i32 { Ok(File { fd: fd }) } else { Err(OpenErr::Failed) }
     }
 
     /// Open `path` for writing, creating it if needed and truncating it
     /// if it exists. `Err(OpenErr::Failed)` when the open is refused.
-    fn create(path: &str, cap: &Cap[fs]) -> ResultOwnFileOpenErr
+    fn create(path: &str, cap: &mut Cap[fs]) -> ResultOwnFileOpenErr
         eff(fs) cost(time <= 64, work <= 64, mem <= 64)
     {
-        let fd = std::sys::fs::open_create(cap, path);
+        let fd = cap.open_create(path);
         if fd >= 0i32 { Ok(File { fd: fd }) } else { Err(OpenErr::Failed) }
     }
 
     /// Read up to `buf.len()` bytes into `buf`: the count read (`0` at end
     /// of file — an answer, not an error), or why the read failed.
-    fn read(&mut self, buf: &mut [u8], cap: &Cap[fs]) -> ResultU64IoErr
-        eff(fs) cost(time <= 64, work <= 64, mem <= 64)
+    fn read(&mut self, buf: &mut [u8], cap: &mut Cap[fs]) -> ResultU64IoErr
+        eff(fs) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
     {
-        let n = std::sys::fs::read_into(cap, self.fd, buf);
+        let n = cap.read_into(self.fd, buf);
         if n >= 0i64 { Ok(n as u64) } else { Err(IoErr::Failed) }
     }
 
     /// Write `buf`: the count written. A short count is possible — the
     /// descriptor is not obliged to take every byte in one call — so a
     /// caller that must write all of `buf` uses `write_all` below.
-    fn write(&mut self, buf: &[u8], cap: &Cap[fs]) -> ResultU64IoErr
-        eff(fs) cost(time <= 64, work <= 64, mem <= 64)
+    fn write(&mut self, buf: &[u8], cap: &mut Cap[fs]) -> ResultU64IoErr
+        eff(fs) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
     {
-        let n = std::sys::fs::write_from(cap, self.fd, buf);
+        let n = cap.write_from(self.fd, buf);
         if n >= 0i64 { Ok(n as u64) } else { Err(IoErr::Failed) }
     }
 
@@ -131,7 +159,7 @@ impl File {
     /// `IoErr::Failed` rather than spinning: with this sys surface there
     /// is no interrupt to retry through, and a silent infinite loop is
     /// worse than a refusal.
-    fn write_all(&mut self, buf: &[u8], cap: &Cap[fs]) -> ResultIoErr
+    fn write_all(&mut self, buf: &[u8], cap: &mut Cap[fs]) -> ResultIoErr
         eff(fs) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
     {
         let n: u64 = buf.len();
@@ -163,7 +191,7 @@ impl File {
     /// cost ceiling is a declared bound, not a measurement: the iteration
     /// count is the file's, which no signature can name, so the caller
     /// budgets the ceiling it can afford.
-    fn read_to_end(&mut self, cap: &Cap[fs]) -> ResultOwnVecU8IoErr
+    fn read_to_end(&mut self, cap: &mut Cap[fs]) -> ResultOwnVecU8IoErr
         eff(fs) cost(time <= 1000000, work <= 1000000, mem <= 1000000)
     {
         let mut out: own Vec[u8] = Vec::new();
@@ -208,30 +236,21 @@ impl File {
 
     /// Move the file position to `pos`: the new position, or `Failed`
     /// (including a `Start` offset past the largest representable one,
-    /// which no syscall is asked to answer).
-    fn seek(&mut self, pos: SeekFrom, cap: &Cap[fs]) -> ResultU64IoErr
+    /// which the descriptor surface refuses with whence `-1` without
+    /// moving — see `SeekFrom::parts`).
+    fn seek(&mut self, pos: SeekFrom, cap: &mut Cap[fs]) -> ResultU64IoErr
         eff(fs) cost(time <= 64, work <= 64, mem <= 64)
     {
-        let (offset, whence) = match pos {
-            SeekFrom::Start(o) => {
-                if o <= 9223372036854775807u64 { (o as i64, 0i32) } else { (0i64, -1i32) }
-            }
-            SeekFrom::Current(d) => (d, 1i32),
-            SeekFrom::End(d) => (d, 2i32),
-        };
-        if whence < 0i32 {
-            Err(IoErr::Failed)
-        } else {
-            let p = std::sys::fs::seek_to(cap, self.fd, offset, whence);
-            if p >= 0i64 { Ok(p as u64) } else { Err(IoErr::Failed) }
-        }
+        let (offset, whence) = pos.parts();
+        let p = cap.seek_to(self.fd, offset, whence);
+        if p >= 0i64 { Ok(p as u64) } else { Err(IoErr::Failed) }
     }
 
     /// Flush this file's data and metadata to the device.
-    fn sync_all(&self, cap: &Cap[fs]) -> ResultIoErr
+    fn sync_all(&self, cap: &mut Cap[fs]) -> ResultIoErr
         eff(fs) cost(time <= 64, work <= 64, mem <= 64)
     {
-        if std::sys::fs::sync_fd(cap, self.fd) == 0i32 {
+        if cap.sync_fd(self.fd) == 0i32 {
             Ok(())
         } else {
             Err(IoErr::Failed)
@@ -250,11 +269,11 @@ impl File {
 /// — the third measured deviation, recorded here until that erasure path
 /// is repaired. The destructure is the consumption: it hands the
 /// descriptor out and leaves no `File` behind to leak or reuse.
-pub fn close(f: own File, cap: &Cap[fs]) -> ResultIoErr
+pub fn close(f: own File, cap: &mut Cap[fs]) -> ResultIoErr
     eff(fs) cost(time <= 64, work <= 64, mem <= 64)
 {
     let File { fd } = f;
-    let rc = std::sys::fs::close_fd(cap, fd);
+    let rc = cap.close_fd(fd);
     if rc == 0i32 { Ok(()) } else { Err(IoErr::Failed) }
 }
 
@@ -265,7 +284,7 @@ pub fn close(f: own File, cap: &Cap[fs]) -> ResultIoErr
 /// discarded on the success path: the bytes are already in hand, and a
 /// close that fails after a complete read changes nothing the caller
 /// can act on here.
-pub fn read(path: &str, cap: &Cap[fs]) -> ResultOwnVecU8IoErr
+pub fn read(path: &str, cap: &mut Cap[fs]) -> ResultOwnVecU8IoErr
     eff(fs) cost(time <= 2000000, work <= 2000000, mem <= 2000000)
 {
     match File::open(path, cap) {
@@ -287,7 +306,7 @@ pub fn read(path: &str, cap: &Cap[fs]) -> ResultOwnVecU8IoErr
 /// it (SPEC §12.2 `fs::write`): create, write every byte, close. The
 /// close result is the answer on the success path — a file whose close
 /// refuses may not have flushed, and that refusal is the caller's news.
-pub fn write(path: &str, data: &[u8], cap: &Cap[fs]) -> ResultIoErr
+pub fn write(path: &str, data: &[u8], cap: &mut Cap[fs]) -> ResultIoErr
     eff(fs) cost(time <= 128 * (data.len() + 1), work <= 128 * (data.len() + 1), mem <= 128 * (data.len() + 1))
 {
     match File::create(path, cap) {
@@ -308,7 +327,7 @@ pub fn write(path: &str, data: &[u8], cap: &Cap[fs]) -> ResultIoErr
 /// Whether `path` can be opened for reading. Any refusal — missing,
 /// unpermitted, not a file — reads as `false` (SPEC §12.2): existence is
 /// the question, the reason is `File::open`'s to give.
-pub fn exists(path: &str, cap: &Cap[fs]) -> bool
+pub fn exists(path: &str, cap: &mut Cap[fs]) -> bool
     eff(fs) cost(time <= 128, work <= 128, mem <= 128)
 {
     match File::open(path, cap) {

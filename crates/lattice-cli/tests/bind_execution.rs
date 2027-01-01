@@ -627,7 +627,7 @@ use std::fs::IoErr;
 use std::fs::OpenErr;
 use std::fs::SeekFrom;
 
-pub fn main(cap: &Cap[fs]) -> i64 eff(fs) cost(time <= 4000000, work <= 4000000, mem <= 4000000) {
+pub fn main(cap: &mut Cap[fs]) -> i64 eff(fs) cost(time <= 4000000, work <= 4000000, mem <= 4000000) {
     let mut w: own File = match File::create("__PATH__", cap) {
         Ok(f) => f,
         Err(OpenErr::Failed) => { return -1i64; }
@@ -828,6 +828,160 @@ pub fn main(cap: &Cap[fs]) -> i64 eff(fs) cost(time <= 4000000, work <= 4000000,
         b"Z[".to_vec(),
         "the native leg wrote the second file"
     );
+}
+
+/// D-119 step 2, kind `fs`: the same `std::fs` facade over a root's
+/// `provides(fs = std::sim::fs::Mem)` — the trait calls on the
+/// elaborated `&mut Mem` borrow resolve to Mem's descriptor surface
+/// (opens mint slot descriptors, positions advance, `open_create`
+/// truncates, writes splice), the sys handler and its binds are not
+/// linked into this expansion (zero `b1|` trace records), and nothing
+/// touches the host filesystem.
+#[test]
+fn fs_facade_executes_over_sim_provider() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("fs-facade-sim");
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"fsfacadesim\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.lat"),
+        r#"use std::fs::File;
+use std::fs::close;
+use std::fs::exists;
+use std::fs::OpenErr;
+use std::fs::SeekFrom;
+use std::sim::fs::drop_mem;
+use std::sim::fs::file_of;
+use std::sim::fs::mem;
+
+pub fn main() -> i64
+  provides(fs = std::sim::fs::Mem)
+  eff(fs) cost(time <= 8192, work <= 8192, mem <= 4096)
+{
+    let mut m = mem(
+        file_of("a.txt", 0x2au8, 4u64),
+        file_of("b.txt", 1u8, 2u64),
+        file_of("c.txt", 2u8, 0u64),
+        file_of("d.txt", 3u8, 1u64)
+    );
+    let mut f: own File = match File::open("a.txt", &mut m) {
+        Ok(f0) => f0,
+        Err(OpenErr::Failed) => { drop_mem(m); return -11i64; }
+    };
+    let mut total: u64 = 0u64;
+    match f.read_to_end(&mut m) {
+        Ok(v) => {
+            total = v.len();
+            if v.len() > 0u64 { if v[0u64] != 0x2au8 { total = 99u64; } }
+            v.free();
+        }
+        Err(_) => { total = 98u64; }
+    }
+    match f.seek(SeekFrom::Start(1u64), &mut m) {
+        Ok(p) => { if p != 1u64 { total = 97u64; } }
+        Err(_) => { total = 96u64; }
+    }
+    let mut buf: own ByteBuf[4] = ByteBuf::new();
+    match buf.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+    match buf.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+    match buf.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+    match buf.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+    let view = buf.as_mut_bytes();
+    let mut nr: u64 = 0u64;
+    match f.read(view, &mut m) {
+        Ok(n) => { nr = n; }
+        Err(_) => { nr = 99u64; }
+    }
+    let bv = buf.as_bytes();
+    if bv.len() > 0u64 { if bv[0u64] != 0x2au8 { nr = 98u64; } }
+    buf.free();
+    match close(f, &mut m) {
+        Ok(_) => {}
+        Err(_) => { total = 95u64; }
+    }
+    let ex = exists("a.txt", &mut m);
+    let nex = exists("missing.txt", &mut m);
+    let mut w: own File = match File::create("a.txt", &mut m) {
+        Ok(f0) => f0,
+        Err(OpenErr::Failed) => { drop_mem(m); return -12i64; }
+    };
+    let mut src: own ByteBuf[4] = ByteBuf::new();
+    match src.try_push(88u8) { Ok(_) => {} Err(_) => {} }
+    match src.try_push(89u8) { Ok(_) => {} Err(_) => {} }
+    let mut wok: bool = false;
+    match w.write_all(src.as_bytes(), &mut m) {
+        Ok(_) => { wok = true; }
+        Err(_) => {}
+    }
+    src.free();
+    match close(w, &mut m) {
+        Ok(_) => {}
+        Err(_) => { wok = false; }
+    }
+    let mut rlen: u64 = 0u64;
+    match std::fs::read("a.txt", &mut m) {
+        Ok(v) => {
+            rlen = v.len();
+            if v.len() > 0u64 { if v[0u64] != 88u8 { rlen = 99u64; } }
+            v.free();
+        }
+        Err(_) => { rlen = 98u64; }
+    }
+    drop_mem(m);
+    if total == 4u64 && nr == 3u64 && ex && !nex && wok && rlen == 2u64 { 42i64 } else { -13i64 }
+}
+"#,
+    )
+    .unwrap();
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(trace.matches("b1|").count(), 0, "trace:\n{trace}");
+
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+
+    let exe = dir.join("fsfacadesim_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
 }
 
 /// D-119 step 0 continued: the `std::rand` facade over `std::sys::rand`
