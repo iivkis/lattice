@@ -1128,12 +1128,14 @@ pub fn main() -> i64
 /// name instead of the process's own descriptors.
 pub mod stdio {
     /// The standard streams as the facade sees them: descriptor reads and
-    /// writes, answered by the kind's handler. The receiver is `&self` —
-    /// the sys token is a shared borrow and the descriptor surface is
-    /// stateless (the kernel holds the stream position, this trait does
-    /// not) — so a provider here answers from what it is, not from what
-    /// it remembers. `#[provider(stdio)]`: served by
-    /// `provides(stdio = …)`.
+    /// writes, answered by the kind's handler. The receiver is `&mut self`
+    /// — the `rand`/`fs` precedent, for the same reason: a provider here
+    /// is stateful (a capture's scripted input is consumed, its output
+    /// accumulates), and the signature is the kind's, uniform over
+    /// instantiations. The sys handler ignores the state — the kernel
+    /// holds the stream position — but answers at the same receiver, so
+    /// the facade is written once for both instantiations.
+    /// `#[provider(stdio)]`: served by `provides(stdio = …)`.
     ///
     /// The methods declare `eff(stdio)` — the interface belongs to the
     /// kind, and the sys handler (`std::sys::stdio`) implements it at
@@ -1142,12 +1144,12 @@ pub mod stdio {
     pub trait Stdio {
         /// Read up to `buf.len()` bytes from `fd` into `buf`: the byte
         /// count (`0` at end of input), or `-1` on error.
-        fn read_from(&self, fd: i32, buf: &mut [u8]) -> i64
+        fn read_from(&mut self, fd: i32, buf: &mut [u8]) -> i64
             eff(stdio) cost(time <= 32, work <= 32, mem <= 32);
 
         /// Write `buf` to `fd`: the byte count written (possibly short),
         /// or `-1` on error.
-        fn write_to(&self, fd: i32, buf: &[u8]) -> i64
+        fn write_to(&mut self, fd: i32, buf: &[u8]) -> i64
             eff(stdio) cost(time <= 32, work <= 32, mem <= 32);
     }
 
@@ -1155,19 +1157,19 @@ pub mod stdio {
     /// none, reads answer end-of-input at once. This is the stdio a test
     /// names when the question is control flow ("did the write loop
     /// finish, how many bytes did it claim to write") rather than the
-    /// bytes themselves — capturing output for assertion is a recording
-    /// provider, which needs mutable state behind the shared borrow and
-    /// is not here yet (D-119).
+    /// bytes themselves — for the bytes, `Capture` below. (Both sit on
+    /// the `&mut self` receiver the trait now declares; `Sink` simply
+    /// has no state to advance.)
     pub struct Sink {}
 
     impl Stdio for Sink {
-        fn read_from(&self, fd: i32, buf: &mut [u8]) -> i64
+        fn read_from(&mut self, fd: i32, buf: &mut [u8]) -> i64
             eff() cost(time <= 2, work <= 2, mem = 0)
         {
             0i64
         }
 
-        fn write_to(&self, fd: i32, buf: &[u8]) -> i64
+        fn write_to(&mut self, fd: i32, buf: &[u8]) -> i64
             eff() cost(time <= 8, work <= 8, mem = 0)
         {
             buf.len() as i64
@@ -1182,7 +1184,7 @@ pub fn main() -> i64
   provides(stdio = std::sim::stdio::Sink)
   eff(stdio) cost(time <= 128, work <= 128, mem <= 64)
 {
-  let s = sink();
+  let mut s = sink();
   let inp = stdin();
   let mut buf: own ByteBuf[4] = ByteBuf::new();
   let mut i: u64 = 0u64;
@@ -1191,7 +1193,7 @@ pub fn main() -> i64
     i = i + 1u64;
   }
   let view = buf.as_mut_bytes();
-  let code = match inp.read(view, &s) {
+  let code = match inp.read(view, &mut s) {
     Result::Ok(n) => { if n == 0u64 { 0i64 } else { 1i64 } }
     Result::Err(_) => 2i64,
   };
@@ -1204,5 +1206,233 @@ pub fn main() -> i64
         eff() cost(time <= 1, work <= 1, mem = 0)
     {
         Sink {}
+    }
+
+    /// A stream that remembers: reads serve the scripted input in order,
+    /// writes accumulate into the captured output, which the test then
+    /// asserts on (`written_len`/`written_byte`/`output_is` below). This
+    /// is the recording provider `Sink`'s doc comment said was waiting on
+    /// mutable state; the trait's `&mut self` receiver (the `rand`/`fs`
+    /// precedent) is what made the state ordinary fields.
+    ///
+    /// Two honest boundaries, stated here rather than discovered by a
+    /// failing assertion:
+    ///
+    /// * stdout and stderr merge into one buffer, in call order. One
+    ///   provider serves the kind; a test that must tell the streams
+    ///   apart asserts on the merged order, which is the order the
+    ///   program actually wrote in.
+    /// * Capture covers the facade surface (`std::io` handles), not the
+    ///   `print!`/`println!` macros: those lower to the VM's builtin io
+    ///   write (`__lat_io_write`, the D-105 path) and bypass this trait
+    ///   in both instantiations — a program that prints only through the
+    ///   macro writes to the real stdout whatever provider it names.
+    ///   Routing the macro through the elaborated `&Cap[stdio]` is a
+    ///   separate compiler slice, recorded in D-119.
+    #[derive(Free)]
+    pub struct Capture {
+        /// The scripted input, served in order from descriptor 0.
+        pub input: own Vec[u8],
+        /// How much of `input` reads have consumed.
+        pub pos: u64,
+        /// Everything written to descriptors 1 and 2, in call order.
+        pub written: own Vec[u8],
+    }
+
+    impl Capture {
+        /// Bytes captured so far.
+        fn written_len(&self) -> u64
+            eff() cost(time <= 2, work <= 2, mem = 0)
+        {
+            self.written.len()
+        }
+
+        /// The byte at `i` of the captured output; `0` past the end (the
+        /// `None` arm of `Vec::get` — assert `written_len` first, as the
+        /// `Vec::get` examples everywhere in this library do).
+        fn written_byte(&self, i: u64) -> u8
+            eff() cost(time <= 4, work <= 4, mem = 0)
+        {
+            match self.written.get(i) {
+                Option::Some(b) => b,
+                Option::None => 0u8,
+            }
+        }
+
+        /// Whether the captured output is exactly `expect`, byte for byte.
+        /// A `fold`: the index is a loop variable, and only the fold's
+        /// measure/invariant puts `expect[i]` inside the supported
+        /// fragment (D-01.6) — a `while` over the slice length is refused.
+        fn output_is(&self, expect: &[u8]) -> bool
+            eff() cost(time <= 64 * (expect.len() + 1), work <= 64 * (expect.len() + 1), mem = 0)
+        {
+            fold (i = 0u64, eq = self.written.len() == expect.len())
+              meas(expect.len() - i, LINEAR) inv(i <= expect.len()) init by lia
+            {
+                if i < expect.len() {
+                    match self.written.get(i) {
+                        Option::Some(b) => {
+                            next i = i + 1u64,
+                                 eq = eq && b == expect[i];
+                        }
+                        Option::None => {
+                            next i = i + 1u64,
+                                 eq = false;
+                        }
+                    }
+                } else { done eq; }
+            }
+        }
+    }
+
+    impl Stdio for Capture {
+        fn read_from(&mut self, fd: i32, buf: &mut [u8]) -> i64
+            eff() cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem = 0)
+        {
+            if fd == 0i32 {
+                let pos = self.pos;
+                let ilen = self.input.len();
+                let avail = if pos < ilen { ilen - pos } else { 0u64 };
+                let count = if avail < buf.len() { avail } else { buf.len() };
+                fold (i = 0u64) meas(buf.len() - i, LINEAR) inv(i <= buf.len()) init by lia {
+                    if i < buf.len() && i < count {
+                        match self.input.get(pos + i) {
+                            Option::Some(v) => { buf[i] = v; }
+                            Option::None => { buf[i] = 0u8; }
+                        }
+                        next i = i + 1u64;
+                    } else {
+                        done 0i64;
+                    }
+                };
+                self.pos = pos + count;
+                count as i64
+            } else {
+                -1i64
+            }
+        }
+
+        fn write_to(&mut self, fd: i32, buf: &[u8]) -> i64
+            eff() cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+        {
+            if fd == 1i32 || fd == 2i32 {
+                // Append by rebuild — the `Mem::write_from` shape verbatim
+                // (prefix, then the new bytes, then clear + push back): a
+                // `while` over a slice length with a loop-variable index
+                // sits outside the solver's fragment (D-01.6), and this
+                // spelling is the one the checker already accepts.
+                let start = self.written.len();
+                let blen = buf.len();
+                let mut tmp: own Vec[u8] = Vec::new();
+                let mut j: u64 = 0u64;
+                while j < start {
+                    match self.written.get(j) {
+                        Option::Some(b) => { tmp.push(b); }
+                        Option::None => { tmp.push(0u8); }
+                    }
+                    j = j + 1u64;
+                }
+                while tmp.len() < start + blen {
+                    let idx = tmp.len() - start;
+                    let byte: u8 = if idx < buf.len() { buf[idx] } else { 0u8 };
+                    tmp.push(byte);
+                }
+                let tbound = tmp.len();
+                self.written.clear();
+                let mut t: u64 = 0u64;
+                while t < tbound {
+                    match tmp.get(t) {
+                        Option::Some(b) => { self.written.push(b); }
+                        Option::None => { self.written.push(0u8); }
+                    }
+                    t = t + 1u64;
+                }
+                tmp.free();
+                blen as i64
+            } else {
+                -1i64
+            }
+        }
+    }
+
+    /// An empty capture: reads answer end-of-input at once, writes
+    /// accumulate from nothing.
+    #[example(r#"use std::io::stdout;
+use std::sim::stdio::capture;
+
+pub fn main() -> i64
+  provides(stdio = std::sim::stdio::Capture)
+  eff(stdio) cost(time <= 512, work <= 512, mem <= 256)
+{
+  let mut cap = capture();
+  let out = stdout();
+  let mut b: own ByteBuf[2] = ByteBuf::new();
+  match b.try_push(111u8) { Ok(_) => {} Err(_) => {} }
+  match b.try_push(107u8) { Ok(_) => {} Err(_) => {} }
+  let w = match out.write_all(b.as_bytes(), &mut cap) {
+    Result::Ok(_) => 1u64,
+    Result::Err(_) => 0u64,
+  };
+  b.free();
+  let ok = w == 1u64 && cap.written_len() == 2u64 && cap.written_byte(0u64) == 111u8 && cap.written_byte(1u64) == 107u8;
+  cap.free();
+  if ok { 0i64 } else { 1i64 }
+}
+"#)]
+    pub fn capture() -> Capture
+        requires true
+        ensures true
+        eff() cost(time <= 4, work <= 4, mem <= 16)
+    {
+        Capture { input: Vec::new(), pos: 0u64, written: Vec::new() }
+    }
+
+    /// A capture that serves `input` on descriptor 0 before answering
+    /// EOF: the bytes are copied, the caller's slice is not retained.
+    #[example(r#"use std::io::stdin;
+use std::sim::stdio::capture_with;
+
+pub fn main() -> i64
+  provides(stdio = std::sim::stdio::Capture)
+  eff(stdio) cost(time <= 512, work <= 512, mem <= 256)
+{
+  let mut script: own ByteBuf[2] = ByteBuf::new();
+  match script.try_push(97u8) { Ok(_) => {} Err(_) => {} }
+  match script.try_push(98u8) { Ok(_) => {} Err(_) => {} }
+  let mut cap = capture_with(script.as_bytes());
+  script.free();
+  let inp = stdin();
+  let mut b: own ByteBuf[2] = ByteBuf::new();
+  match b.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+  match b.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+  let v = b.as_mut_bytes();
+  let n = match inp.read(v, &mut cap) {
+    Result::Ok(n) => n,
+    Result::Err(_) => 99u64,
+  };
+  let content_ok = if b.len() >= 2u64 {
+    let view = b.as_bytes();
+    view.len() == 2u64 && view[0] == 97u8 && view[1] == 98u8
+  } else { false };
+  b.free();
+  cap.free();
+  if n == 2u64 && content_ok { 0i64 } else { 1i64 }
+}
+"#)]
+    pub fn capture_with(input: &[u8]) -> Capture
+        requires true
+        ensures true
+        eff() cost(time <= 64 * (input.len() + 1), work <= 64 * (input.len() + 1), mem <= 64 * (input.len() + 1))
+    {
+        let mut c = Capture { input: Vec::new(), pos: 0u64, written: Vec::new() };
+        fold (i = 0u64) meas(input.len() - i, LINEAR) inv(i <= input.len()) init by lia {
+            if i < input.len() {
+                c.input.push(input[i]);
+                next i = i + 1u64;
+            } else {
+                done 0u64;
+            }
+        };
+        c
     }
 }

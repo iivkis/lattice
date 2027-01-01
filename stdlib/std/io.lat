@@ -4,13 +4,13 @@
 //!
 //! The facade split of §12.2: this module declares no bind of its own.
 //! Every byte goes through the `stdio` provider trait's methods on the
-//! `&Cap[stdio]` borrow, so this surface is written once for both
+//! `&mut Cap[stdio]` borrow, so this surface is written once for both
 //! instantiations (D-119 step 2): the sealed sys handler
 //! (`std::sys::stdio`) answers in the default one, a provider
 //! (`std::sim::stdio::Sink` today) under `provides(stdio = …)`.
 //!
-//! Measured deviations from the SPEC text, both forced by what the sys
-//! layer can cross today and both value-preserving:
+//! Measured deviations from the SPEC text, forced by what the sys
+//! layer can cross today and value-preserving:
 //!
 //! * The handles are plain `Copy` values, not `own` tokens — the SPEC
 //!   constructors spell `io::stdin() -> own Stdin`. A standard stream
@@ -20,7 +20,7 @@
 //!   behind it — and the derived-`Free` route does not splice from a
 //!   library module (`E1004`, the same wall `std::fs::close` records).
 //!   The capability gate is unaffected: every read and write still
-//!   takes the entry's `&Cap[stdio]` explicitly.
+//!   takes the entry's `&mut Cap[stdio]` explicitly.
 //! * `Stdin`/`Stdout`/`Stderr` do not yet implement the `Read`/`Write`
 //!   traits. The trait methods take no `&Cap[stdio]` (SPEC §12.2
 //!   spelling), so the cap is threaded explicitly through the inherent
@@ -31,6 +31,14 @@
 //!   (`read_to_end`/`write_all`/`copy` as free functions), and
 //!   `BufReader`/`BufWriter`. The inherent `write_all` below is the
 //!   loop they will share.
+//!
+//! * The facade takes `&mut Cap[stdio]`, never a shared borrow: the
+//!   provider receiver is `&mut self` (the `rand`/`fs` precedent, landed
+//!   with `Capture`), because a provider's state advances on every call —
+//!   scripted input is consumed, output accumulates. The sys handler
+//!   ignores the state (the kernel holds the streams), but the signature
+//!   is the kind's and uniform over instantiations, so this facade says
+//!   `&mut` too.
 //!
 //! `StdioErr` here is this module's own (mirroring `std::fs::IoErr`'s
 //! shape): `UnexpectedEof` is produced by the exact-read helpers when
@@ -101,7 +109,7 @@ pub fn stderr() -> Stderr eff() cost(time <= 4, work <= 4, mem = 0) {
 impl Stdin {
     /// Read up to `buf.len()` bytes into `buf`: the count read (`0` at
     /// end of input — an answer, not an error), or why the read failed.
-    fn read(&self, buf: &mut [u8], cap: &Cap[stdio]) -> ResultU64StdioErr
+    fn read(&self, buf: &mut [u8], cap: &mut Cap[stdio]) -> ResultU64StdioErr
         eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
     {
         let n = cap.read_from(self.fd, buf);
@@ -113,7 +121,7 @@ impl Stdout {
     /// Write `buf`: the count written. A short count is possible — the
     /// stream is not obliged to take every byte in one call — so a
     /// caller that must write all of `buf` uses `write_all` below.
-    fn write(&self, buf: &[u8], cap: &Cap[stdio]) -> ResultU64StdioErr
+    fn write(&self, buf: &[u8], cap: &mut Cap[stdio]) -> ResultU64StdioErr
         eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
     {
         let n = cap.write_to(self.fd, buf);
@@ -127,7 +135,7 @@ impl Stdout {
     /// a private sibling called only from impl bodies is unreachable
     /// from every policy root when this file is checked on its own
     /// (E7001), so the spelling is duplicated here and in `Stderr`.
-    fn write_all(&self, buf: &[u8], cap: &Cap[stdio]) -> ResultStdioErr
+    fn write_all(&self, buf: &[u8], cap: &mut Cap[stdio]) -> ResultStdioErr
         eff(stdio) cost(time <= 128 * (buf.len() + 1), work <= 128 * (buf.len() + 1), mem <= 128 * (buf.len() + 1))
     {
         let n: u64 = buf.len();
@@ -152,7 +160,7 @@ impl Stdout {
 
     /// Flush: a no-op that answers `Ok` — this handle is unbuffered, so
     /// there is nothing to drain (see the type's doc comment).
-    fn flush(&self, cap: &Cap[stdio]) -> ResultStdioErr
+    fn flush(&self, cap: &mut Cap[stdio]) -> ResultStdioErr
         eff(stdio) cost(time <= 4, work <= 4, mem = 0)
     {
         Ok(())
@@ -161,7 +169,7 @@ impl Stdout {
 
 impl Stderr {
     /// Write `buf`: the count written. See `Stdout::write`.
-    fn write(&self, buf: &[u8], cap: &Cap[stdio]) -> ResultU64StdioErr
+    fn write(&self, buf: &[u8], cap: &mut Cap[stdio]) -> ResultU64StdioErr
         eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
     {
         let n = cap.write_to(self.fd, buf);
@@ -170,7 +178,7 @@ impl Stderr {
 
     /// Write all of `buf`, looping over short writes. See
     /// `Stdout::write_all` on the spelling.
-    fn write_all(&self, buf: &[u8], cap: &Cap[stdio]) -> ResultStdioErr
+    fn write_all(&self, buf: &[u8], cap: &mut Cap[stdio]) -> ResultStdioErr
         eff(stdio) cost(time <= 128 * (buf.len() + 1), work <= 128 * (buf.len() + 1), mem <= 128 * (buf.len() + 1))
     {
         let n: u64 = buf.len();
@@ -194,7 +202,7 @@ impl Stderr {
     }
 
     /// Flush: a no-op that answers `Ok` — this handle is unbuffered.
-    fn flush(&self, cap: &Cap[stdio]) -> ResultStdioErr
+    fn flush(&self, cap: &mut Cap[stdio]) -> ResultStdioErr
         eff(stdio) cost(time <= 4, work <= 4, mem = 0)
     {
         Ok(())

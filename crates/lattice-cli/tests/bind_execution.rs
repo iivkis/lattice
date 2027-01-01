@@ -1345,7 +1345,7 @@ use std::io::stderr;
 use std::io::stdin;
 use std::io::stdout;
 
-pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 4096, work <= 4096, mem <= 4096) {
+pub fn main(cap: &mut Cap[stdio]) -> i64 eff(stdio) cost(time <= 4096, work <= 4096, mem <= 4096) {
     let mut err = stderr();
     let mut msg: own ByteBuf[4] = ByteBuf::new();
     match msg.try_push(111u8) { Ok(_) => {} Err(_) => {} }
@@ -1474,7 +1474,7 @@ pub fn main() -> i64
   provides(stdio = std::sim::stdio::Sink)
   eff(stdio) cost(time <= 1024, work <= 1024, mem <= 256)
 {
-    let s = sink();
+    let mut s = sink();
     let out = stdout();
     let errh = stderr();
     let inp = stdin();
@@ -1484,24 +1484,24 @@ pub fn main() -> i64
         match b.try_push(0u8) { Ok(_) => {} Err(_) => {} }
         i = i + 1u64;
     }
-    let w1 = match out.write(b.as_bytes(), &s) {
+    let w1 = match out.write(b.as_bytes(), &mut s) {
         Result::Ok(n) => n,
         Result::Err(_) => 999u64,
     };
-    let w2 = match out.write_all(b.as_bytes(), &s) {
+    let w2 = match out.write_all(b.as_bytes(), &mut s) {
         Result::Ok(_) => 1u64,
         Result::Err(_) => 0u64,
     };
-    let w3 = match errh.write(b.as_bytes(), &s) {
+    let w3 = match errh.write(b.as_bytes(), &mut s) {
         Result::Ok(n) => n,
         Result::Err(_) => 999u64,
     };
-    let f1 = match out.flush(&s) {
+    let f1 = match out.flush(&mut s) {
         Result::Ok(_) => 1u64,
         Result::Err(_) => 0u64,
     };
     let v = b.as_mut_bytes();
-    let r1 = match inp.read(v, &s) {
+    let r1 = match inp.read(v, &mut s) {
         Result::Ok(n) => n,
         Result::Err(_) => 999u64,
     };
@@ -1542,6 +1542,140 @@ pub fn main() -> i64
     assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
 
     let exe = dir.join("stdiofacadesim_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}
+
+/// D-119 step 2, kind `stdio`, recording provider: the same facade over
+/// `provides(stdio = std::sim::stdio::Capture)` — writes through both
+/// output handles accumulate (merged, in call order) and are asserted
+/// byte for byte, reads serve the scripted input in order then EOF, and
+/// a trait call on a wrong descriptor is refused (`-1`). Zero `b1|`
+/// records: no bind of the kind is linked into the instantiation.
+#[test]
+fn stdio_capture_executes_over_sim_provider() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("stdio-capture-sim");
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"capturesim\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.lat"),
+        r#"use std::io::stdin;
+use std::io::stdout;
+use std::io::stderr;
+use std::sim::stdio::Stdio;
+use std::sim::stdio::capture_with;
+
+pub fn main() -> i64
+  provides(stdio = std::sim::stdio::Capture)
+  eff(stdio) cost(time <= 4096, work <= 4096, mem <= 1024)
+{
+  let mut inp: own ByteBuf[3] = ByteBuf::new();
+  match inp.try_push(97u8) { Ok(_) => {} Err(_) => {} }
+  match inp.try_push(98u8) { Ok(_) => {} Err(_) => {} }
+  match inp.try_push(99u8) { Ok(_) => {} Err(_) => {} }
+  let mut cap = capture_with(inp.as_bytes());
+  inp.free();
+  let out = stdout();
+  let errh = stderr();
+  let inn = stdin();
+  let mut b: own ByteBuf[2] = ByteBuf::new();
+  match b.try_push(111u8) { Ok(_) => {} Err(_) => {} }
+  match b.try_push(107u8) { Ok(_) => {} Err(_) => {} }
+  let w1 = match out.write_all(b.as_bytes(), &mut cap) {
+    Result::Ok(_) => 1u64,
+    Result::Err(_) => 0u64,
+  };
+  let w2 = match errh.write(b.as_bytes(), &mut cap) {
+    Result::Ok(n) => n,
+    Result::Err(_) => 99u64,
+  };
+  b.free();
+  let mut rb: own ByteBuf[4] = ByteBuf::new();
+  match rb.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+  match rb.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+  match rb.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+  match rb.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+  let v = rb.as_mut_bytes();
+  let r1 = match inn.read(v, &mut cap) {
+    Result::Ok(n) => n,
+    Result::Err(_) => 99u64,
+  };
+  let v2 = rb.as_mut_bytes();
+  let r2 = match inn.read(v2, &mut cap) {
+    Result::Ok(n) => n,
+    Result::Err(_) => 99u64,
+  };
+  let content_ok = if rb.len() >= 4u64 {
+    let view = rb.as_bytes();
+    view.len() == 4u64 && view[0] == 97u8 && view[2] == 99u8
+  } else { false };
+  rb.free();
+  let mut exp: own ByteBuf[4] = ByteBuf::new();
+  match exp.try_push(111u8) { Ok(_) => {} Err(_) => {} }
+  match exp.try_push(107u8) { Ok(_) => {} Err(_) => {} }
+  match exp.try_push(111u8) { Ok(_) => {} Err(_) => {} }
+  match exp.try_push(107u8) { Ok(_) => {} Err(_) => {} }
+  let merged_ok = cap.output_is(exp.as_bytes());
+  let bad_w = cap.write_to(7i32, exp.as_bytes());
+  exp.free();
+  let mut scratch: own ByteBuf[1] = ByteBuf::new();
+  let sv = scratch.as_mut_bytes();
+  let bad_r = cap.read_from(1i32, sv);
+  scratch.free();
+  cap.free();
+  if w1 == 1u64 && w2 == 2u64 && r1 == 3u64 && r2 == 0u64 && content_ok && merged_ok && bad_w == -1i64 && bad_r == -1i64 { 42i64 } else { -1i64 }
+}
+"#,
+    )
+    .unwrap();
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(trace.matches("b1|").count(), 0, "trace:\n{trace}");
+
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+
+    let exe = dir.join("capturesim_native");
     let build = lat(
         &dir,
         &[
