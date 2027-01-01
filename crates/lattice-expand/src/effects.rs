@@ -806,6 +806,99 @@ pub fn callee_effects(items: &[Item]) -> std::collections::BTreeMap<String, Vec<
     map
 }
 
+/// Path-call edges between top-level functions, resolved exactly as
+/// [`infer_effects`] resolves callees (last segment of a `Path` callee, bare
+/// names), by running the inference walk with an identity callee map
+/// (`name ↦ [name]`) and reading the collected names back as edges. The
+/// traversal is therefore the certificate walker's own — conservative
+/// macro-token scan included — and the kind strings the walk inserts by
+/// itself (`stdio` for `print!`) drop out against the function-name filter.
+pub fn call_edges(
+    items: &[Item],
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut identity: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for item in items {
+        if let ItemKind::Fn(f) = &item.kind {
+            identity.insert(f.name.name.clone(), vec![f.name.name.clone()]);
+        }
+    }
+    let binds: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for item in items {
+        if let ItemKind::Fn(f) = &item.kind {
+            let got = infer_effects(f, &identity, &binds);
+            edges
+                .entry(f.name.name.clone())
+                .or_default()
+                .extend(got.caps.into_iter().filter(|c| identity.contains_key(c)));
+        }
+    }
+    edges
+}
+
+/// `profile = strict` for test roots (`docs/TESTABILITY.md` §2 rule 6): a
+/// `#[test]` root whose reachable effect set — its own effects and those of
+/// everything it calls, transitively — contains a kind its `provides` clause
+/// does not name is rejected with `E3005/UNPROVIDED`, the elaboration's own
+/// refusal. `effects` is the per-function declared-or-inferred set the
+/// effects loop stored on the expansion; reachability follows [`call_edges`],
+/// the certificate walker's bare-name path-call model. Under `standard` the
+/// sys instantiation of a test is an announced choice (an integration test),
+/// so the caller runs this only for `strict`.
+pub fn strict_test_diagnostics(
+    flat: &[(Vec<String>, Item)],
+    effects: &std::collections::BTreeMap<String, Vec<String>>,
+    edges: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for (module, item) in flat {
+        let ItemKind::Fn(decl) = &item.kind else {
+            continue;
+        };
+        if !item.has_attr("test") {
+            continue;
+        }
+        let bare = decl.name.name.clone();
+        let mut seen: std::collections::BTreeSet<String> = [bare.clone()].into_iter().collect();
+        let mut kinds: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut worklist = vec![bare.clone()];
+        while let Some(name) = worklist.pop() {
+            if let Some(cs) = effects.get(&name) {
+                kinds.extend(cs.iter().cloned());
+            }
+            if let Some(next) = edges.get(&name) {
+                for n in next {
+                    if seen.insert(n.clone()) {
+                        worklist.push(n.clone());
+                    }
+                }
+            }
+        }
+        let provided = provided_kinds(decl);
+        let qualified = if module.is_empty() {
+            bare.clone()
+        } else {
+            format!("{}::{bare}", module.join("::"))
+        };
+        for kind in kinds.difference(&provided.caps) {
+            out.push(
+                Diagnostic::new(
+                    ErrorCode::Capability,
+                    decl.span,
+                    format!(
+                        "test `{qualified}` reaches effect `{kind}` without a provider: \
+                         the strict profile requires the test root to provide every kind \
+                         it reaches (`provides({kind} = …)`)"
+                    ),
+                )
+                .with_subcode("UNPROVIDED"),
+            );
+        }
+    }
+    out
+}
+
 /// Effects declared by an `extern "C"` block (`cap = "…"` or `eff(…)`).
 pub fn bind_effects(items: &[Item]) -> std::collections::BTreeMap<String, Vec<String>> {
     fn walk(items: &[Item], map: &mut std::collections::BTreeMap<String, Vec<String>>) {

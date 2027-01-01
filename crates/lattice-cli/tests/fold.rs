@@ -24,6 +24,19 @@ fn stdout(o: &Output) -> String {
 fn scratch(name: &str, src: &str) -> PathBuf {
     let dir = lattice_tool::scratch::base().join(format!("lat-fold-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    // Integration fixtures: `#[test]` roots here print to the real stdout so
+    // the executors' bytes can be compared — under the default `strict`
+    // profile that sys instantiation at a test root is refused
+    // (`E3005/UNPROVIDED`, TESTABILITY §2 rule 6), so the scratch project
+    // declares `standard`, the announced choice (as in `tests/buffers.rs`).
+    static MANIFEST: std::sync::Once = std::sync::Once::new();
+    MANIFEST.call_once(|| {
+        std::fs::write(
+            dir.join("lat.toml"),
+            "[package]\nname = \"fold\"\nedition = \"3.0.6\"\n\n[quality]\nprofile = \"standard\"\n",
+        )
+        .unwrap();
+    });
     let p = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();
     p

@@ -422,3 +422,149 @@ fn the_instantiation_map_is_written_beside_the_artifact() {
     let sys_map = std::fs::read_to_string(format!("{}.latmap", out3.display())).unwrap();
     assert!(sys_map.contains("root main: sys\n"), "{sys_map}");
 }
+
+/// `tick` over the elaborated `&Cap[clock]`: the helper shape the strict
+/// probes below reach the kind through.
+const TICK: &str = "
+fn tick(cap: &Cap[clock]) -> i64
+  eff(clock) cost(time <= 8, work <= 8, mem = 0)
+{
+  cap.now_nanos() as i64
+}
+";
+
+#[test]
+fn strict_profile_refuses_a_test_root_that_reaches_an_unprovided_kind() {
+    // No manifest: the §1.2 defaults hold, and the default profile is strict.
+    // The test root takes the sys token and reaches `clock` through `tick`
+    // but provides nothing — under strict that sys instantiation is not
+    // representable at a test root (TESTABILITY §2 rule 6).
+    let mut src = String::from(CLOCK);
+    src += TICK;
+    src += r#"
+#[test]
+pub fn t(cap: &Cap[clock]) -> bool
+  eff(clock) cost(time <= 16, work <= 16, mem = 0)
+{
+  tick(cap) > 0
+}
+"#;
+    let out = text(&check(&program("strict-test", &src)));
+    assert!(out.contains("E3005/UNPROVIDED"), "{out}");
+    assert!(out.contains("test `t` reaches effect `clock`"), "{out}");
+}
+
+#[test]
+fn strict_reachability_is_transitive() {
+    // The kind is reached two calls deep; the refusal names the root, not
+    // the intermediate helper.
+    let mut src = String::from(CLOCK);
+    src += TICK;
+    src += r#"
+fn mid(cap: &Cap[clock]) -> i64
+  eff(clock) cost(time <= 8, work <= 8, mem = 0)
+{
+  tick(cap) + 1
+}
+
+#[test]
+pub fn t(cap: &Cap[clock]) -> bool
+  eff(clock) cost(time <= 16, work <= 16, mem = 0)
+{
+  mid(cap) > 0
+}
+"#;
+    let out = text(&check(&program("strict-deep", &src)));
+    assert!(out.contains("E3005/UNPROVIDED"), "{out}");
+    assert!(out.contains("test `t` reaches effect `clock`"), "{out}");
+}
+
+#[test]
+fn strict_profile_accepts_a_providing_test_root_and_it_runs() {
+    let mut src = String::from(CLOCK);
+    src += TICK;
+    src += r#"
+#[test]
+pub fn t() -> bool
+  provides(clock = Fixed)
+  eff(clock) cost(time <= 16, work <= 16, mem = 0)
+{
+  tick(&Fixed { at: 7u64 }) == 7
+}
+"#;
+    let p = program("strict-provided", &src);
+    let o = check(&p);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let run = lat(&["test", p.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run));
+    assert!(text(&run).contains("1 passed"), "{}", text(&run));
+}
+
+#[test]
+fn strict_profile_flags_only_the_unprovided_kind() {
+    // The root provides `clock` but reaches `stdio` through the sys token:
+    // exactly one refusal, for `stdio` — precision, not a blanket ban.
+    let mut src = String::from(CLOCK);
+    src += TICK;
+    src += r#"
+fn noisy(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem = 0)
+{
+  3
+}
+
+#[test]
+pub fn t(cap: &Cap[stdio]) -> bool
+  provides(clock = Fixed)
+  eff(clock, stdio) cost(time <= 16, work <= 16, mem = 0)
+{
+  tick(&Fixed { at: 7u64 }) == 7 && noisy(cap) == 3
+}
+"#;
+    let out = text(&check(&program("strict-partial", &src)));
+    assert_eq!(out.matches("E3005/UNPROVIDED").count(), 1, "{out}");
+    assert!(out.contains("reaches effect `stdio`"), "{out}");
+    assert!(!out.contains("reaches effect `clock`"), "{out}");
+}
+
+#[test]
+fn strict_profile_does_not_police_main() {
+    // Rule 6 is about test roots: a `main` reaching `clock` over the sys
+    // token is the ordinary application shape and stays accepted.
+    let mut src = String::from(CLOCK);
+    src += TICK;
+    src += r#"
+pub fn main(cap: &Cap[clock]) -> i64
+  eff(clock) cost(time <= 16, work <= 16, mem = 0)
+{
+  tick(cap) + 1
+}
+"#;
+    let o = check(&program("strict-main", &src));
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+}
+
+#[test]
+fn standard_profile_leaves_the_sys_test_an_announced_choice() {
+    // The same unprovided test root as the strict refusal above, under
+    // `profile = "standard"`: the sys instantiation is the declared
+    // integration-test choice, so the check passes.
+    let mut src = String::from(CLOCK);
+    src += TICK;
+    src += r#"
+#[test]
+pub fn t(cap: &Cap[clock]) -> bool
+  eff(clock) cost(time <= 16, work <= 16, mem = 0)
+{
+  tick(cap) > 0
+}
+"#;
+    let p = program("standard-test", &src);
+    std::fs::write(
+        p.parent().unwrap().join("lat.toml"),
+        "[package]\nname = \"demo\"\nedition = \"3.0.6\"\n\n[quality]\nprofile = \"standard\"\n",
+    )
+    .unwrap();
+    let o = check(&p);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+}

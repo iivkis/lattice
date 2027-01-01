@@ -30,6 +30,7 @@ use crate::name::{self, ModuleTree};
 use crate::types::TypeTable;
 use crate::visibility;
 use lattice_ast::diag::{Diagnostic, ErrorCode};
+use lattice_ast::manifest::QualityProfile;
 use lattice_ast::span::Span;
 use lattice_ast::surface::{ExprKind, FnDecl, ImplItem, Item, ItemKind, TraitItem};
 use lattice_core::{EffectCert, FfiBoundaryCert};
@@ -1272,6 +1273,17 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
                 );
             }
         }
+    }
+    // `profile = strict` for test roots (TESTABILITY §2 rule 6): a `#[test]`
+    // root that reaches a kind it does not provide is refused with the
+    // elaboration's own `E3005/UNPROVIDED`, here, over this instantiation's
+    // own reachability — a sys test under strict is not representable. Under
+    // `standard` the sys instantiation stays the announced integration-test
+    // choice and nothing is added.
+    if config.shape.profile == QualityProfile::Strict {
+        let edges = effects::call_edges(&flat_items);
+        let strict_diags = effects::strict_test_diagnostics(&flat, &ex.effects, &edges);
+        ex.diagnostics.extend(strict_diags);
     }
     for (module, item) in &flat {
         match &item.kind {
