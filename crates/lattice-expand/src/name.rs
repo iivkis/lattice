@@ -573,8 +573,13 @@ pub fn check_coherence(tree: &ModuleTree, out: &mut Vec<Diagnostic>) {
         } else if let Some(td) = tree
             .items
             .iter()
-            .find(|i| i.class.is_type_like() && i.name == self_ty)
+            .filter(|i| i.class.is_type_like() && i.name == self_ty)
+            .min_by_key(|i| i.module != imp.module)
         {
+            // The namesake defined beside the impl is the impl's type (the
+            // D-119 shadow: a user's `Mem` in a submodule beside the
+            // standard one, whose inherent impls splice in beside it);
+            // only when no namesake lives here is the impl misplaced.
             if td.module != imp.module {
                 out.push(
                     Diagnostic::new(
@@ -648,6 +653,37 @@ mod tests {
     #[test]
     fn impl_coherence_is_enforced() {
         let items = parse("trait T { }\nstruct S { x: u64 }\nmod other { impl T for S { } }\n");
+        let mut diags = Vec::new();
+        let tree = collect(&items, &[], &mut diags);
+        check_coherence(&tree, &mut diags);
+        assert!(
+            diags.iter().any(|d| d.subcode == Some("COHERENCE")),
+            "expected coherence diagnostic, got {diags:?}"
+        );
+    }
+
+    #[test]
+    fn inherent_impl_matches_its_own_namesake() {
+        // Two types share a short name in different modules (the D-119
+        // shadow: a user's `Mem` beside the standard one). The inherent
+        // impl belongs to the namesake defined in its own module, not to
+        // whichever type registered first.
+        let items = parse(
+            "mod inner { struct S { x: u64 } }\nmod home { struct S { y: u64 } impl S { fn m(&self) -> u64 { 0u64 } } }\n",
+        );
+        let mut diags = Vec::new();
+        let tree = collect(&items, &[], &mut diags);
+        check_coherence(&tree, &mut diags);
+        assert!(
+            !diags.iter().any(|d| d.subcode == Some("COHERENCE")),
+            "expected no coherence diagnostic, got {diags:?}"
+        );
+    }
+
+    #[test]
+    fn inherent_impl_away_from_every_namesake_is_refused() {
+        let items =
+            parse("struct S { x: u64 }\nmod other { impl S { fn m(&self) -> u64 { 0u64 } } }\n");
         let mut diags = Vec::new();
         let tree = collect(&items, &[], &mut diags);
         check_coherence(&tree, &mut diags);

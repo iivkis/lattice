@@ -937,13 +937,13 @@ use std::fs::OpenErr;
 use std::fs::SeekFrom;
 use std::sim::fs::drop_mem;
 use std::sim::fs::file_of;
-use std::sim::fs::mem;
+use std::sim::fs::mem4;
 
 pub fn main() -> i64
   provides(fs = std::sim::fs::Mem)
   eff(fs) cost(time <= 8192, work <= 8192, mem <= 4096)
 {
-    let mut m = mem(
+    let mut m = mem4(
         file_of("a.txt", 0x2au8, 4u64),
         file_of("b.txt", 1u8, 2u64),
         file_of("c.txt", 2u8, 0u64),
@@ -1049,6 +1049,232 @@ pub fn main() -> i64
     assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
 
     let exe = dir.join("fsfacadesim_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}
+
+/// Dynamic `Mem` rows over the facade (D-119): `File::create` on a name
+/// the table does not have mints the fifth row, a seek past the written
+/// bytes leaves a zero gap, and the file reads back whole through
+/// `std::fs::read` — every answer computed by the provider, so the trace
+/// holds no binds and the replay is identical.
+#[test]
+fn fs_dynamic_names_execute_over_sim_provider() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("fs-dyn-names");
+    package(
+        &dir,
+        r#"use std::fs::File;
+use std::fs::close;
+use std::fs::exists;
+use std::fs::OpenErr;
+use std::fs::SeekFrom;
+use std::sim::fs::drop_mem;
+use std::sim::fs::file_of;
+use std::sim::fs::mem4;
+
+pub fn main() -> i64
+  provides(fs = std::sim::fs::Mem)
+  eff(fs) cost(time <= 16384, work <= 16384, mem <= 8192)
+{
+  let mut m = mem4(
+    file_of("a.txt", 0x2au8, 4u64),
+    file_of("b.txt", 1u8, 2u64),
+    file_of("c.txt", 2u8, 0u64),
+    file_of("d.txt", 3u8, 1u64)
+  );
+  let mut verdict: i64 = 42i64;
+  let mut w: own File = match File::create("new.txt", &mut m) {
+    Ok(f0) => f0,
+    Err(OpenErr::Failed) => { drop_mem(m); return -11i64; }
+  };
+  let mut src: own ByteBuf[8] = ByteBuf::new();
+  match src.try_push(65u8) { Ok(_) => {} Err(_) => {} }
+  match src.try_push(66u8) { Ok(_) => {} Err(_) => {} }
+  match w.write_all(src.as_bytes(), &mut m) {
+    Ok(_) => {}
+    Err(_) => { verdict = -12i64; }
+  }
+  src.free();
+  match w.seek(SeekFrom::Start(5u64), &mut m) {
+    Ok(p) => { if p != 5u64 { verdict = -13i64; } }
+    Err(_) => { verdict = -14i64; }
+  }
+  let mut src2: own ByteBuf[2] = ByteBuf::new();
+  match src2.try_push(88u8) { Ok(_) => {} Err(_) => {} }
+  match src2.try_push(89u8) { Ok(_) => {} Err(_) => {} }
+  match w.write_all(src2.as_bytes(), &mut m) {
+    Ok(_) => {}
+    Err(_) => { verdict = -15i64; }
+  }
+  src2.free();
+  match close(w, &mut m) {
+    Ok(_) => {}
+    Err(_) => { verdict = -16i64; }
+  }
+  if verdict == 42i64 && !exists("new.txt", &mut m) { verdict = -17i64; }
+  match std::fs::read("new.txt", &mut m) {
+    Ok(v) => {
+      if v.len() != 7u64 { verdict = -18i64; }
+      if v.len() >= 7u64 {
+        if v[0u64] != 65u8 || v[1u64] != 66u8 || v[2u64] != 0u8 || v[5u64] != 88u8 || v[6u64] != 89u8 { verdict = -19i64; }
+      }
+      v.free();
+    }
+    Err(_) => { if verdict == 42i64 { verdict = -20i64; } }
+  }
+  if verdict == 42i64 && exists("nope.txt", &mut m) { verdict = -21i64; }
+  drop_mem(m);
+  verdict
+}"#,
+    );
+    let manifest = dir.join("lat.toml");
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(trace.matches("b1|").count(), 0, "trace:\n{trace}");
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+    let exe = dir.join("fsdynnames_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}
+
+/// `sim::fs::TmpDir` over the facade: `fresh_name` hands out `tmp0`,
+/// `tmp1`, … — names the table does not have yet — and creating the
+/// first of them through the facade mints its row in the delegated
+/// `Mem`, so it exists and reads back while the second fresh name still
+/// does not. The two names differ (checked with the consuming `!=` last,
+/// after their last use as paths), and no bind crosses either leg.
+#[test]
+fn fs_tmpdir_executes_over_sim_provider() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("fs-tmpdir-names");
+    package(
+        &dir,
+        r#"use std::fs::File;
+use std::fs::close;
+use std::fs::exists;
+use std::fs::OpenErr;
+use std::sim::fs::drop_tmpdir;
+use std::sim::fs::tmpdir;
+
+pub fn main() -> i64
+  provides(fs = std::sim::fs::TmpDir)
+  eff(fs) cost(time <= 16384, work <= 16384, mem <= 8192)
+{
+  let mut d = tmpdir();
+  let n1 = d.fresh_name();
+  let n2 = d.fresh_name();
+  let mut verdict: i64 = 42i64;
+  if n1.len() != 4u64 || n2.len() != 4u64 { verdict = -11i64; }
+  let mut w: own File = match File::create(n1.as_str(), &mut d) {
+    Ok(f0) => f0,
+    Err(OpenErr::Failed) => { n1.free(); n2.free(); drop_tmpdir(d); return -12i64; }
+  };
+  let mut src: own ByteBuf[4] = ByteBuf::new();
+  match src.try_push(104u8) { Ok(_) => {} Err(_) => {} }
+  match src.try_push(105u8) { Ok(_) => {} Err(_) => {} }
+  match w.write_all(src.as_bytes(), &mut d) {
+    Ok(_) => {}
+    Err(_) => { verdict = -13i64; }
+  }
+  src.free();
+  match close(w, &mut d) {
+    Ok(_) => {}
+    Err(_) => { verdict = -14i64; }
+  }
+  if verdict == 42i64 && !exists(n1.as_str(), &mut d) { verdict = -15i64; }
+  if verdict == 42i64 && exists(n2.as_str(), &mut d) { verdict = -16i64; }
+  if verdict == 42i64 {
+    match std::fs::read(n1.as_str(), &mut d) {
+      Ok(v) => {
+        if v.len() != 2u64 { verdict = -17i64; }
+        if v.len() >= 2u64 {
+          if v[0u64] != 104u8 || v[1u64] != 105u8 { verdict = -18i64; }
+        }
+        v.free();
+      }
+      Err(_) => { verdict = -19i64; }
+    }
+  }
+  let ne = n1 != n2;
+  drop_tmpdir(d);
+  if verdict == 42i64 && ne { 42i64 } else { verdict }
+}"#,
+    );
+    let manifest = dir.join("lat.toml");
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(trace.matches("b1|").count(), 0, "trace:\n{trace}");
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+    let exe = dir.join("fstmpdir_native");
     let build = lat(
         &dir,
         &[
@@ -1713,7 +1939,7 @@ use std::fs::File;
 use std::fs::close;
 use std::sim::fs::drop_mem;
 use std::sim::fs::file_of;
-use std::sim::fs::mem;
+use std::sim::fs::mem4;
 
 pub fn main(cap: &Cap[clock]) -> i64
   eff(clock) cost(time <= 512, work <= 512, mem <= 64)
@@ -1741,7 +1967,7 @@ pub fn sim_fs() -> bool
   provides(fs = std::sim::fs::Mem)
   eff(fs) cost(time <= 8192, work <= 8192, mem <= 4096)
 {
-  let mut m = mem(
+  let mut m = mem4(
       file_of("a.txt", 0x2au8, 4u64),
       file_of("b.txt", 1u8, 2u64),
       file_of("c.txt", 2u8, 0u64),

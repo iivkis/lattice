@@ -280,26 +280,32 @@ pub fn main() -> i64
 /// answer is a function of the table and the question asked, which is what makes
 /// the test reproducible on every executor.
 ///
-/// Capacity is in the type: four slots. A file's content is an `own Vec[u8]`, so
-/// its length *is* its size — there is no second place for a size to live and
-/// disagree — and the caller owns what it reads. What `Mem` does not do yet is
-/// *write*: `read_at` answers one byte and `stat` answers the size; a program
-/// that wants the whole file loops, which is what a real read does too. `write`
-/// needs `Mem` to replace a slot it owns, and `sim::fs::Trace`
-/// (`docs/TESTABILITY.md` §4) sits on top of these two methods.
+/// Capacity is a row count, not a type: the table is parallel columns
+/// (names, kinds, regions, positions, flags) over one flat byte store, so a
+/// test writes down as many files as it has questions, and `open_create`
+/// mints a new name the way a real filesystem does. A file's size is its
+/// row's length field, and every read is bounded by it — there is no second
+/// place for a size to live and disagree. Writes append: a rewritten file's
+/// next image lands past the store's end and the row is pointed at it, so
+/// the bytes a test declared are never moved under it. `sim::fs::Trace`
+/// (`docs/TESTABILITY.md` §4) sits on top of the descriptor surface.
 ///
-/// Two shapes below are forced, not chosen, and both are named so the next
-/// change knows what it is looking at:
+/// The columns are forced, not chosen, and named so the next change knows
+/// what it is looking at:
 ///
-/// * the impl spells every slot out instead of calling a helper. An `impl` body
-///   is spliced into a program *alone* — the linker follows calls from
-///   functions, not from methods — so a private module function called from
-///   `Fs::stat` would be missing in exactly the program that used it
-///   (`E1004/unknown name`). Splitting the impl into `impl Entry` blocks has the
-///   same problem; the four branches are the price of item-granular linking.
-/// * `Mem` holds four fields rather than `Arr[Entry, 4]`, because an executor
-///   cannot yet run an aggregate whose element holds a string constant
-///   (`E5005/VM`).
+/// * not `Vec[Entry]`, and not `Vec[&str]` either: the language reads a
+///   vector's elements only by copy or by move (`get` / `pop`), and an
+///   `Entry` owns its bytes, so an `&self` query (`stat`, `read_at`) could
+///   not answer about one at all (D-01.2) — and a vector of slices is
+///   refused outright on the native leg, which stores no slice elements
+///   in vectors (E5006). Parallel `Copy` columns over the byte store are
+///   the shape both receivers and both executors can read; element
+///   writes go through a guarded local handle (D-98). Names are bytes in
+///   the store like contents are, compared byte by byte.
+/// * a descriptor is a row number, and a row has one position: a second
+///   open of the same name rewinds the shared position rather than minting
+///   an independent one — the simplification an in-memory table states
+///   honestly.
 pub mod fs {
     /// What a file is, as far as a program's control flow can depend on it.
     pub struct Stat {
@@ -475,7 +481,8 @@ pub fn main() -> i64
             eff(fs) cost(time <= 32, work <= 32, mem <= 32);
     }
 
-    /// A directory written down in a test: four slots, named at construction.
+    /// A directory written down in a test: named rows, added at construction
+    /// and by `open_create` as the program runs.
     ///
     /// The table is the *input* of the test, not a file on the machine that runs
     /// it, so the question "what does this do when the file says 50" has an
@@ -484,13 +491,13 @@ pub fn main() -> i64
     #[example(r#"use std::sim::fs::Fs;
 use std::sim::fs::drop_mem;
 use std::sim::fs::file;
-use std::sim::fs::mem;
+use std::sim::fs::mem4;
 
 pub fn main() -> i64
   provides(fs = std::sim::fs::Mem)
   eff(fs) cost(time <= 64, work <= 64, mem <= 32)
 {
-  let m = mem(
+  let m = mem4(
     file("a.txt", 50u64),
     file("b.txt", 7u64),
     file("empty.txt", 0u64),
@@ -510,54 +517,50 @@ pub fn main() -> i64
 "#)]
     #[derive(Free)]
     pub struct Mem {
-        /// First slot of the table.
-        pub a: Entry,
-        /// Second slot.
-        pub b: Entry,
-        /// Third slot.
-        pub c: Entry,
-        /// Fourth slot.
-        pub d: Entry,
-        /// Read/write position of the first slot's open descriptor.
-        pub pos_a: u64,
-        /// Second slot's position.
-        pub pos_b: u64,
-        /// Third slot's position.
-        pub pos_c: u64,
-        /// Fourth slot's position.
-        pub pos_d: u64,
-        /// Whether the first slot is currently open.
-        pub open_a: bool,
-        /// Second slot's open flag.
-        pub open_b: bool,
-        /// Third slot's open flag.
-        pub open_c: bool,
-        /// Fourth slot's open flag.
-        pub open_d: bool,
-        /// Whether the first slot was opened for writing.
-        pub w_a: bool,
-        /// Second slot's writable flag.
-        pub w_b: bool,
-        /// Third slot's writable flag.
-        pub w_c: bool,
-        /// Fourth slot's writable flag.
-        pub w_d: bool,
+        /// The name store: every row's name bytes, concatenated. Row `i`'s
+        /// name is `ndata[noffs[i] .. noffs[i] + nlens[i]]`, compared byte
+        /// by byte — a `Vec[&str]` column is refused on the native leg
+        /// (no slice elements in vectors, E5006), and a name's bytes are
+        /// nobody's business but its row's.
+        pub ndata: own Vec[u8],
+        /// Per row: where the row's name starts in `ndata`.
+        pub noffs: own Vec[u64],
+        /// Per row: how many bytes the row's name has. All per-row columns
+        /// have this length; a descriptor is a row index into them.
+        pub nlens: own Vec[u64],
+        /// Per row: whether the entry is a directory.
+        pub dirs: own Vec[bool],
+        /// Per row: where the entry's bytes start in `data`.
+        pub offs: own Vec[u64],
+        /// Per row: how many bytes the entry has (zero for a directory);
+        /// every read is bounded by it.
+        pub lens: own Vec[u64],
+        /// The flat byte store: row `i` is
+        /// `data[offs[i] .. offs[i] + lens[i]]`. Writes append; a superseded
+        /// image stays as dead space no row points at.
+        pub data: own Vec[u8],
+        /// Per row: the open descriptor's read/write position.
+        pub pos: own Vec[u64],
+        /// Per row: whether the descriptor is currently open.
+        pub open: own Vec[bool],
+        /// Per row: whether the descriptor was opened for writing.
+        pub w: own Vec[bool],
     }
 
     /// Give back a `Mem` table.
     ///
-    /// `Mem` owns four vectors, so it is a one-shot value: a caller that is done
+    /// `Mem` owns its columns, so it is a one-shot value: a caller that is done
     /// with it releases it, and this is the name to call. It is a function
     /// because a program cannot spell a library type — only the `provides` clause
     /// can, and that is a type position, not an expression.
     #[example(r#"use std::sim::fs::drop_mem;
 use std::sim::fs::file;
-use std::sim::fs::mem;
+use std::sim::fs::mem4;
 
 pub fn main() -> i64
   eff() cost(time <= 32, work <= 32, mem <= 32)
 {
-  let m = mem(
+  let m = mem4(
     file("a.txt", 1u64),
     file("b.txt", 2u64),
     file("c.txt", 3u64),
@@ -575,19 +578,52 @@ pub fn main() -> i64
         m.free();
     }
 
-    /// A `Mem` table over four slots. A program reaches a library type through
-    /// its functions — the type itself stays the provider's business, exactly as
-    /// `fixed`/`seeded` hide `Fixed`/`Tape` — and `Mem` is named only in the
-    /// `provides` clause, which is a type position.
+    /// An empty `Mem` table: no rows yet. A program that wants a table of a
+    /// size it does not know in advance starts here and adds entries with
+    /// `add_entry`; `open_create` mints further rows as the program runs.
     #[example(r#"use std::sim::fs::Fs;
 use std::sim::fs::drop_mem;
-use std::sim::fs::file_of;
 use std::sim::fs::mem;
 
 pub fn main() -> i64
-  eff() cost(time <= 64, work <= 64, mem <= 32)
+  provides(fs = std::sim::fs::Mem)
+  eff(fs) cost(time <= 64, work <= 64, mem <= 32)
 {
-  let m = mem(
+  let m = mem();
+  let missing = match m.stat("a.txt") {
+    Result::Ok(_) => false,
+    _ => true,
+  };
+  drop_mem(m);
+  if missing { 0 } else { 1 }
+}
+"#)]
+    pub fn mem() -> Mem
+        requires true
+        ensures true
+        eff() cost(time <= 16, work <= 16, mem <= 32)
+    {
+        Mem {
+            ndata: Vec::new(), noffs: Vec::new(), nlens: Vec::new(), dirs: Vec::new(), offs: Vec::new(), lens: Vec::new(),
+            data: Vec::new(), pos: Vec::new(), open: Vec::new(), w: Vec::new(),
+        }
+    }
+
+    /// A `Mem` table over four named entries. A program reaches a library type
+    /// through its functions — the type itself stays the provider's business,
+    /// exactly as `fixed`/`seeded` hide `Fixed`/`Tape` — and `Mem` is named
+    /// only in the `provides` clause, which is a type position. For a table
+    /// of any other size, start from `mem()` and `add_entry`.
+    #[example(r#"use std::sim::fs::Fs;
+use std::sim::fs::drop_mem;
+use std::sim::fs::file_of;
+use std::sim::fs::mem4;
+
+pub fn main() -> i64
+  provides(fs = std::sim::fs::Mem)
+  eff(fs) cost(time <= 64, work <= 64, mem <= 32)
+{
+  let m = mem4(
     file_of("a.txt", 0x2au8, 50u64),
     file_of("b.txt", 1u8, 7u64),
     file_of("c.txt", 2u8, 0u64),
@@ -601,525 +637,592 @@ pub fn main() -> i64
   if size == 50u64 { 0 } else { 1 }
 }
 "#)]
-    pub fn mem(a: Entry, b: Entry, c: Entry, d: Entry) -> Mem
+    pub fn mem4(a: Entry, b: Entry, c: Entry, d: Entry) -> Mem
         requires true
         ensures true
-        eff() cost(time <= 4, work <= 4, mem <= 8)
+        eff() cost(time <= 64, work <= 64, mem <= 32)
     {
-        Mem {
-            a: a, b: b, c: c, d: d,
-            pos_a: 0u64, pos_b: 0u64, pos_c: 0u64, pos_d: 0u64,
-            open_a: false, open_b: false, open_c: false, open_d: false,
-            w_a: false, w_b: false, w_c: false, w_d: false,
+        let mut m = mem();
+        m.add_entry(a);
+        m.add_entry(b);
+        m.add_entry(c);
+        m.add_entry(d);
+        m
+    }
+
+    /// The row operations the trait methods are written in terms of.
+    ///
+    /// They live on `Mem` itself so that the spliced `impl Fs for Mem`
+    /// carries its callees with it: an `impl` body travels into a program
+    /// on its own, and the helpers it calls are part of the same block.
+    impl Mem {
+        /// Add the entry a test wrote down: its name becomes a row and its
+        /// bytes are copied into the store. The entry is spent either way —
+        /// the table keeps the bytes, not the `Entry`.
+        fn add_entry(&mut self, e: Entry)
+            eff() cost(time <= 64 * (e.bytes.len() + self.data.len() + 1), work <= 64 * (e.bytes.len() + self.data.len() + 1), mem <= 64 * (e.bytes.len() + self.data.len() + 1))
+        {
+            let off = self.data.len();
+            let noff = self.ndata.len();
+            let n = e.bytes.len();
+            let nm = e.name;
+            let is_dir = e.is_dir;
+            if !is_dir {
+                let mut k: u64 = 0u64;
+                while k < n {
+                    match e.bytes.get(k) {
+                        Option::Some(b) => { self.data.push(b); }
+                        Option::None => { self.data.push(0u8); }
+                    }
+                    k = k + 1u64;
+                }
+            }
+            let mut k: u64 = 0u64;
+            while k < nm.len() {
+                self.ndata.push(nm[k]);
+                k = k + 1u64;
+            }
+            self.noffs.push(noff);
+            self.nlens.push(nm.len());
+            self.dirs.push(is_dir);
+            self.offs.push(off);
+            self.lens.push(if is_dir { 0u64 } else { n });
+            self.pos.push(0u64);
+            self.open.push(false);
+            self.w.push(false);
+            e.free();
+        }
+
+        /// Whether row `slot`'s name is `path`, byte by byte. A row past
+        /// the table's end has no name, so it matches nothing.
+        fn name_eq(&self, slot: u64, path: &str) -> bool
+            eff() cost(time <= 64 * (path.len() + 1), work <= 64 * (path.len() + 1), mem = 0)
+        {
+            let n = match self.nlens.get(slot) {
+                Option::Some(x) => x,
+                Option::None => 0u64,
+            };
+            let hit = n == path.len();
+            if !hit {
+                false
+            } else {
+                let off = match self.noffs.get(slot) {
+                    Option::Some(x) => x,
+                    Option::None => 0u64,
+                };
+                let mut ok: bool = true;
+                let mut k: u64 = 0u64;
+                while k < path.len() {
+                    match self.ndata.get(off + k) {
+                        Option::Some(b) => {
+                            if b != path[k] { ok = false; }
+                        }
+                        Option::None => { ok = false; }
+                    }
+                    k = k + 1u64;
+                }
+                ok
+            }
+        }
+
+        /// The row a path names, or `-1`: the linear scan every query
+        /// starts with. The table is a test's fixture, not a database.
+        fn slot(&self, path: &str) -> i64
+            eff() cost(time <= 64 * (self.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.nlens.len() + 1) * (path.len() + 1), mem = 0)
+        {
+            let n = self.nlens.len();
+            fold (i = 0u64) meas(n - i, LINEAR) inv(i <= n) init by lia {
+                if i < n && self.name_eq(i, path) {
+                    done (i as i64);
+                } else if i < n {
+                    next i = i + 1u64;
+                } else {
+                    done -1i64;
+                }
+            }
+        }
+
+        /// The row a descriptor names, or `-1` when it is not a row.
+        fn row_of(&self, fd: i32) -> i64
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let f = fd as i64;
+            if f >= 0i64 && (f as u64) < self.nlens.len() { f } else { -1i64 }
+        }
+
+        fn is_dir_at(&self, slot: u64) -> bool
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.dirs.get(slot) {
+                Option::Some(d) => d,
+                Option::None => false,
+            }
+        }
+
+        fn len_at(&self, slot: u64) -> u64
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.lens.get(slot) {
+                Option::Some(n) => n,
+                Option::None => 0u64,
+            }
+        }
+
+        fn off_at(&self, slot: u64) -> u64
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.offs.get(slot) {
+                Option::Some(n) => n,
+                Option::None => 0u64,
+            }
+        }
+
+        fn pos_at(&self, slot: u64) -> u64
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.pos.get(slot) {
+                Option::Some(n) => n,
+                Option::None => 0u64,
+            }
+        }
+
+        fn open_at(&self, slot: u64) -> bool
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.open.get(slot) {
+                Option::Some(b) => b,
+                Option::None => false,
+            }
+        }
+
+        fn w_at(&self, slot: u64) -> bool
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.w.get(slot) {
+                Option::Some(b) => b,
+                Option::None => false,
+            }
+        }
+
+        // Element writes go through a guarded local handle: a field path
+        // would rebuild the enclosing value (D-98), and the guard is on
+        // the handle itself, which is what the solver tracks.
+        fn set_len(&mut self, slot: u64, x: u64)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let lens = &mut self.lens;
+            if slot < lens.len() {
+                lens[slot] = x;
+            }
+        }
+
+        fn set_off(&mut self, slot: u64, x: u64)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let offs = &mut self.offs;
+            if slot < offs.len() {
+                offs[slot] = x;
+            }
+        }
+
+        fn set_pos(&mut self, slot: u64, x: u64)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let pos = &mut self.pos;
+            if slot < pos.len() {
+                pos[slot] = x;
+            }
+        }
+
+        fn set_open(&mut self, slot: u64, x: bool)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let open = &mut self.open;
+            if slot < open.len() {
+                open[slot] = x;
+            }
+        }
+
+        fn set_w(&mut self, slot: u64, x: bool)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let w = &mut self.w;
+            if slot < w.len() {
+                w[slot] = x;
+            }
+        }
+
+        /// Append a named file that does not exist yet and open it for
+        /// writing: the row `open_create` mints for a new name.
+        fn create(&mut self, path: &str) -> i64
+            eff() cost(time <= 64 * (self.data.len() + self.nlens.len() + 1), work <= 64 * (self.data.len() + self.nlens.len() + 1), mem <= 64 * (self.nlens.len() + 1))
+        {
+            let row = self.nlens.len();
+            let noff = self.ndata.len();
+            let mut k: u64 = 0u64;
+            while k < path.len() {
+                self.ndata.push(path[k]);
+                k = k + 1u64;
+            }
+            self.noffs.push(noff);
+            self.nlens.push(path.len());
+            self.dirs.push(false);
+            self.offs.push(self.data.len());
+            self.lens.push(0u64);
+            self.pos.push(0u64);
+            self.open.push(true);
+            self.w.push(true);
+            row as i64
         }
     }
 
     impl Fs for Mem {
         fn stat(&self, path: &str) -> StatResult
-            eff() cost(time <= 16, work <= 16, mem = 0)
+            eff() cost(time <= 64 * (self.nlens.len() + 1), work <= 64 * (self.nlens.len() + 1), mem = 0)
         {
-            if path == self.a.name {
-                Result::Ok(Stat {
-                    size: if self.a.is_dir { 0u64 } else { self.a.bytes.len() as u64 },
-                    is_dir: self.a.is_dir,
-                })
+            let s = self.slot(path);
+            if s < 0i64 {
+                Result::Err(FsErr::NotFound)
             } else {
-            if path == self.b.name {
+                let i = s as u64;
+                let isd = self.is_dir_at(i);
+                let n = self.len_at(i);
                 Result::Ok(Stat {
-                    size: if self.b.is_dir { 0u64 } else { self.b.bytes.len() as u64 },
-                    is_dir: self.b.is_dir,
+                    size: if isd { 0u64 } else { n },
+                    is_dir: isd,
                 })
-            } else {
-            if path == self.c.name {
-                Result::Ok(Stat {
-                    size: if self.c.is_dir { 0u64 } else { self.c.bytes.len() as u64 },
-                    is_dir: self.c.is_dir,
-                })
-            } else {
-            if path == self.d.name {
-                Result::Ok(Stat {
-                    size: if self.d.is_dir { 0u64 } else { self.d.bytes.len() as u64 },
-                    is_dir: self.d.is_dir,
-                })
-            } else {
-                                                Result::Err(FsErr::NotFound)
-                                                }
-                                    }
-                        }
             }
         }
 
         fn read_at(&self, path: &str, off: u64) -> ByteResult
-            eff() cost(time <= 24, work <= 24, mem = 0)
+            eff() cost(time <= 64 * (self.nlens.len() + 1), work <= 64 * (self.nlens.len() + 1), mem = 0)
         {
-            if path == self.a.name {
-                if self.a.is_dir {
-                    Result::Err(FsErr::IsDir)
-                } else {
-                    match self.a.bytes.get(off as usize) {
+            let s = self.slot(path);
+            if s < 0i64 {
+                Result::Err(FsErr::NotFound)
+            } else if self.is_dir_at(s as u64) {
+                Result::Err(FsErr::IsDir)
+            } else {
+                let i = s as u64;
+                let n = self.len_at(i);
+                if off < n {
+                    match self.data.get(self.off_at(i) + off) {
                         Option::Some(b) => Result::Ok(b),
                         Option::None => Result::Err(FsErr::Eof),
                     }
-                }
-            } else {
-            if path == self.b.name {
-                if self.b.is_dir {
-                    Result::Err(FsErr::IsDir)
                 } else {
-                    match self.b.bytes.get(off as usize) {
-                        Option::Some(b) => Result::Ok(b),
-                        Option::None => Result::Err(FsErr::Eof),
-                    }
+                    Result::Err(FsErr::Eof)
                 }
-            } else {
-            if path == self.c.name {
-                if self.c.is_dir {
-                    Result::Err(FsErr::IsDir)
-                } else {
-                    match self.c.bytes.get(off as usize) {
-                        Option::Some(b) => Result::Ok(b),
-                        Option::None => Result::Err(FsErr::Eof),
-                    }
-                }
-            } else {
-            if path == self.d.name {
-                if self.d.is_dir {
-                    Result::Err(FsErr::IsDir)
-                } else {
-                    match self.d.bytes.get(off as usize) {
-                        Option::Some(b) => Result::Ok(b),
-                        Option::None => Result::Err(FsErr::Eof),
-                    }
-                }
-            } else {
-                                                Result::Err(FsErr::NotFound)
-                                                }
-                                    }
-                        }
             }
         }
 
-        // The descriptor surface (D-119 step 2). A descriptor is a slot
-        // number; a slot has one position and one open flag, so a second
+        // The descriptor surface (D-119 step 2). A descriptor is a row
+        // number; a row has one position and one open flag, so a second
         // open of the same name rewinds the shared position rather than
-        // minting an independent one — the simplification a four-slot
-        // table can state honestly. `open_create` truncates the slot it
-        // names; a name outside the table cannot be created, because
-        // the table is the whole filesystem a test declared. Writes
-        // rebuild the slot's bytes in place (prefix, zero gap, the new
-        // bytes, suffix) through a scratch vector: the language writes
-        // elements through a vector's own handle, not through a field
-        // path (D-98), and this provider's handles are fields.
+        // minting an independent one — the simplification the table states
+        // honestly. `open_create` truncates the row it names, or mints a
+        // new row for a name the table does not have yet: the table starts
+        // as the test's fixture and then grows the way a real directory
+        // does. Writes append the entry's next image past the store's end
+        // and point the row at it (`write_from`).
 
         fn open_ro(&mut self, path: &str) -> i32
-            eff() cost(time <= 32, work <= 32, mem <= 32)
+            eff() cost(time <= 64 * (self.nlens.len() + 1), work <= 64 * (self.nlens.len() + 1), mem = 0)
         {
-            if path == self.a.name {
-                self.pos_a = 0u64;
-                self.open_a = true;
-                self.w_a = false;
-                0i32
-            } else if path == self.b.name {
-                self.pos_b = 0u64;
-                self.open_b = true;
-                self.w_b = false;
-                1i32
-            } else if path == self.c.name {
-                self.pos_c = 0u64;
-                self.open_c = true;
-                self.w_c = false;
-                2i32
-            } else if path == self.d.name {
-                self.pos_d = 0u64;
-                self.open_d = true;
-                self.w_d = false;
-                3i32
-            } else {
+            let s = self.slot(path);
+            if s < 0i64 || s >= 2147483648i64 {
                 -1i32
+            } else {
+                let i = s as u64;
+                self.set_pos(i, 0u64);
+                self.set_open(i, true);
+                self.set_w(i, false);
+                s as i32
             }
         }
 
         fn open_create(&mut self, path: &str) -> i32
-            eff() cost(time <= 32, work <= 32, mem <= 32)
+            eff() cost(time <= 64 * (self.data.len() + self.nlens.len() + 1), work <= 64 * (self.data.len() + self.nlens.len() + 1), mem <= 64 * (self.nlens.len() + 1))
         {
-            if path == self.a.name && !self.a.is_dir {
-                self.a.bytes.clear();
-                self.pos_a = 0u64;
-                self.open_a = true;
-                self.w_a = true;
-                0i32
-            } else if path == self.b.name && !self.b.is_dir {
-                self.b.bytes.clear();
-                self.pos_b = 0u64;
-                self.open_b = true;
-                1i32
-            } else if path == self.c.name && !self.c.is_dir {
-                self.c.bytes.clear();
-                self.pos_c = 0u64;
-                self.open_c = true;
-                self.w_c = true;
-                2i32
-            } else if path == self.d.name && !self.d.is_dir {
-                self.d.bytes.clear();
-                self.pos_d = 0u64;
-                self.open_d = true;
-                self.w_d = true;
-                3i32
-            } else {
+            let s = self.slot(path);
+            if s >= 2147483648i64 {
                 -1i32
+            } else if s >= 0i64 {
+                if self.is_dir_at(s as u64) {
+                    -1i32
+                } else {
+                    let i = s as u64;
+                    self.set_len(i, 0u64);
+                    self.set_pos(i, 0u64);
+                    self.set_open(i, true);
+                    self.set_w(i, true);
+                    s as i32
+                }
+            } else {
+                let r = self.create(path);
+                if r < 2147483648i64 { r as i32 } else { -1i32 }
             }
         }
 
         fn read_into(&mut self, fd: i32, buf: &mut [u8]) -> i64
             eff() cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem = 0)
         {
-            if fd == 0i32 && self.open_a && !self.a.is_dir {
-                let pos = self.pos_a;
-                let elen = self.a.bytes.len();
-                let avail = if pos < elen { elen - pos } else { 0u64 };
-                let count = if avail < buf.len() { avail } else { buf.len() };
-                fold (i = 0u64) meas(buf.len() - i, LINEAR) inv(i <= buf.len()) init by lia {
-                    if i < buf.len() && i < count {
-                        match self.a.bytes.get(pos + i) {
-                            Option::Some(v) => { buf[i] = v; }
-                            Option::None => { buf[i] = 0u8; }
-                        }
-                        next i = i + 1u64;
-                    } else {
-                        done 0i64;
-                    }
-                };
-                self.pos_a = pos + count;
-                count as i64
-            } else if fd == 1i32 && self.open_b && !self.b.is_dir {
-                let pos = self.pos_b;
-                let elen = self.b.bytes.len();
-                let avail = if pos < elen { elen - pos } else { 0u64 };
-                let count = if avail < buf.len() { avail } else { buf.len() };
-                fold (i = 0u64) meas(buf.len() - i, LINEAR) inv(i <= buf.len()) init by lia {
-                    if i < buf.len() && i < count {
-                        match self.b.bytes.get(pos + i) {
-                            Option::Some(v) => { buf[i] = v; }
-                            Option::None => { buf[i] = 0u8; }
-                        }
-                        next i = i + 1u64;
-                    } else {
-                        done 0i64;
-                    }
-                };
-                self.pos_b = pos + count;
-                count as i64
-            } else if fd == 2i32 && self.open_c && !self.c.is_dir {
-                let pos = self.pos_c;
-                let elen = self.c.bytes.len();
-                let avail = if pos < elen { elen - pos } else { 0u64 };
-                let count = if avail < buf.len() { avail } else { buf.len() };
-                fold (i = 0u64) meas(buf.len() - i, LINEAR) inv(i <= buf.len()) init by lia {
-                    if i < buf.len() && i < count {
-                        match self.c.bytes.get(pos + i) {
-                            Option::Some(v) => { buf[i] = v; }
-                            Option::None => { buf[i] = 0u8; }
-                        }
-                        next i = i + 1u64;
-                    } else {
-                        done 0i64;
-                    }
-                };
-                self.pos_c = pos + count;
-                count as i64
-            } else if fd == 3i32 && self.open_d && !self.d.is_dir {
-                let pos = self.pos_d;
-                let elen = self.d.bytes.len();
-                let avail = if pos < elen { elen - pos } else { 0u64 };
-                let count = if avail < buf.len() { avail } else { buf.len() };
-                fold (i = 0u64) meas(buf.len() - i, LINEAR) inv(i <= buf.len()) init by lia {
-                    if i < buf.len() && i < count {
-                        match self.d.bytes.get(pos + i) {
-                            Option::Some(v) => { buf[i] = v; }
-                            Option::None => { buf[i] = 0u8; }
-                        }
-                        next i = i + 1u64;
-                    } else {
-                        done 0i64;
-                    }
-                };
-                self.pos_d = pos + count;
-                count as i64
-            } else {
+            let s = self.row_of(fd);
+            if s < 0i64 {
                 -1i64
+            } else {
+                let i = s as u64;
+                if !self.open_at(i) || self.is_dir_at(i) {
+                    -1i64
+                } else {
+                    let pos = self.pos_at(i);
+                    let base = self.off_at(i);
+                    let elen = self.len_at(i);
+                    let avail = if pos < elen { elen - pos } else { 0u64 };
+                    let count = if avail < buf.len() { avail } else { buf.len() };
+                    fold (k = 0u64) meas(buf.len() - k, LINEAR) inv(k <= buf.len()) init by lia {
+                        if k < buf.len() && k < count {
+                            match self.data.get(base + pos + k) {
+                                Option::Some(v) => { buf[k] = v; }
+                                Option::None => { buf[k] = 0u8; }
+                            }
+                            next k = k + 1u64;
+                        } else {
+                            done 0i64;
+                        }
+                    };
+                    self.set_pos(i, pos + count);
+                    count as i64
+                }
             }
         }
 
         fn write_from(&mut self, fd: i32, buf: &[u8]) -> i64
-            eff() cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+            eff() cost(time <= 64 * (self.data.len() + buf.len() + 1), work <= 64 * (self.data.len() + buf.len() + 1), mem <= 64 * (self.data.len() + buf.len() + 1))
         {
-            if fd == 0i32 && self.open_a && self.w_a && !self.a.is_dir {
-                let pos = self.pos_a;
-                let elen = self.a.bytes.len();
-                let mut tmp: own Vec[u8] = Vec::new();
-                let mut j: u64 = 0u64;
-                while j < elen {
-                    if j < pos {
-                        match self.a.bytes.get(j) {
-                            Option::Some(b) => { tmp.push(b); }
-                            Option::None => { tmp.push(0u8); }
-                        }
-                    }
-                    j = j + 1u64;
-                }
-                while tmp.len() < pos {
-                    tmp.push(0u8);
-                }
-                let blen = buf.len();
-                while tmp.len() < pos + buf.len() {
-                    let idx = tmp.len() - pos;
-                    let byte: u8 = if idx < buf.len() { buf[idx] } else { 0u8 };
-                    tmp.push(byte);
-                }
-                let start = if pos < elen { pos } else { elen };
-                let mut k: u64 = start;
-                while k < elen {
-                    match self.a.bytes.get(k) {
-                        Option::Some(b) => { tmp.push(b); }
-                        Option::None => { tmp.push(0u8); }
-                    }
-                    k = k + 1u64;
-                }
-                let tbound = tmp.len();
-                self.a.bytes.clear();
-                let mut t: u64 = 0u64;
-                while t < tbound {
-                    match tmp.get(t) {
-                        Option::Some(b) => { self.a.bytes.push(b); }
-                        Option::None => { self.a.bytes.push(0u8); }
-                    }
-                    t = t + 1u64;
-                }
-                tmp.free();
-                self.pos_a = pos + blen;
-                blen as i64
-            } else if fd == 1i32 && self.open_b && self.w_b && !self.b.is_dir {
-                let pos = self.pos_b;
-                let elen = self.b.bytes.len();
-                let mut tmp: own Vec[u8] = Vec::new();
-                let mut j: u64 = 0u64;
-                while j < elen {
-                    if j < pos {
-                        match self.b.bytes.get(j) {
-                            Option::Some(b) => { tmp.push(b); }
-                            Option::None => { tmp.push(0u8); }
-                        }
-                    }
-                    j = j + 1u64;
-                }
-                while tmp.len() < pos {
-                    tmp.push(0u8);
-                }
-                let blen = buf.len();
-                while tmp.len() < pos + buf.len() {
-                    let idx = tmp.len() - pos;
-                    let byte: u8 = if idx < buf.len() { buf[idx] } else { 0u8 };
-                    tmp.push(byte);
-                }
-                let start = if pos < elen { pos } else { elen };
-                let mut k: u64 = start;
-                while k < elen {
-                    match self.b.bytes.get(k) {
-                        Option::Some(b) => { tmp.push(b); }
-                        Option::None => { tmp.push(0u8); }
-                    }
-                    k = k + 1u64;
-                }
-                let tbound = tmp.len();
-                self.b.bytes.clear();
-                let mut t: u64 = 0u64;
-                while t < tbound {
-                    match tmp.get(t) {
-                        Option::Some(b) => { self.b.bytes.push(b); }
-                        Option::None => { self.b.bytes.push(0u8); }
-                    }
-                    t = t + 1u64;
-                }
-                tmp.free();
-                self.pos_b = pos + blen;
-                blen as i64
-            } else if fd == 2i32 && self.open_c && self.w_c && !self.c.is_dir {
-                let pos = self.pos_c;
-                let elen = self.c.bytes.len();
-                let mut tmp: own Vec[u8] = Vec::new();
-                let mut j: u64 = 0u64;
-                while j < elen {
-                    if j < pos {
-                        match self.c.bytes.get(j) {
-                            Option::Some(b) => { tmp.push(b); }
-                            Option::None => { tmp.push(0u8); }
-                        }
-                    }
-                    j = j + 1u64;
-                }
-                while tmp.len() < pos {
-                    tmp.push(0u8);
-                }
-                let blen = buf.len();
-                while tmp.len() < pos + buf.len() {
-                    let idx = tmp.len() - pos;
-                    let byte: u8 = if idx < buf.len() { buf[idx] } else { 0u8 };
-                    tmp.push(byte);
-                }
-                let start = if pos < elen { pos } else { elen };
-                let mut k: u64 = start;
-                while k < elen {
-                    match self.c.bytes.get(k) {
-                        Option::Some(b) => { tmp.push(b); }
-                        Option::None => { tmp.push(0u8); }
-                    }
-                    k = k + 1u64;
-                }
-                let tbound = tmp.len();
-                self.c.bytes.clear();
-                let mut t: u64 = 0u64;
-                while t < tbound {
-                    match tmp.get(t) {
-                        Option::Some(b) => { self.c.bytes.push(b); }
-                        Option::None => { self.c.bytes.push(0u8); }
-                    }
-                    t = t + 1u64;
-                }
-                tmp.free();
-                self.pos_c = pos + blen;
-                blen as i64
-            } else if fd == 3i32 && self.open_d && self.w_d && !self.d.is_dir {
-                let pos = self.pos_d;
-                let elen = self.d.bytes.len();
-                let mut tmp: own Vec[u8] = Vec::new();
-                let mut j: u64 = 0u64;
-                while j < elen {
-                    if j < pos {
-                        match self.d.bytes.get(j) {
-                            Option::Some(b) => { tmp.push(b); }
-                            Option::None => { tmp.push(0u8); }
-                        }
-                    }
-                    j = j + 1u64;
-                }
-                while tmp.len() < pos {
-                    tmp.push(0u8);
-                }
-                let blen = buf.len();
-                while tmp.len() < pos + buf.len() {
-                    let idx = tmp.len() - pos;
-                    let byte: u8 = if idx < buf.len() { buf[idx] } else { 0u8 };
-                    tmp.push(byte);
-                }
-                let start = if pos < elen { pos } else { elen };
-                let mut k: u64 = start;
-                while k < elen {
-                    match self.d.bytes.get(k) {
-                        Option::Some(b) => { tmp.push(b); }
-                        Option::None => { tmp.push(0u8); }
-                    }
-                    k = k + 1u64;
-                }
-                let tbound = tmp.len();
-                self.d.bytes.clear();
-                let mut t: u64 = 0u64;
-                while t < tbound {
-                    match tmp.get(t) {
-                        Option::Some(b) => { self.d.bytes.push(b); }
-                        Option::None => { self.d.bytes.push(0u8); }
-                    }
-                    t = t + 1u64;
-                }
-                tmp.free();
-                self.pos_d = pos + blen;
-                blen as i64
-            } else {
+            let s = self.row_of(fd);
+            if s < 0i64 {
                 -1i64
+            } else {
+                let i = s as u64;
+                if !self.open_at(i) || !self.w_at(i) || self.is_dir_at(i) {
+                    -1i64
+                } else {
+                    let pos = self.pos_at(i);
+                    let base = self.off_at(i);
+                    let elen = self.len_at(i);
+                    let blen = buf.len();
+                    let end = pos + blen;
+                    let new_len = if end > elen { end } else { elen };
+                    // Append-only: the entry's next image is written past
+                    // the store's current end — the kept prefix, a zero
+                    // gap up to the position, then the new bytes — and
+                    // the row is pointed at it. Reads below the old water
+                    // line only touch indices < `fresh`, which the pushes
+                    // never move, and the superseded bytes stay as dead
+                    // space no row reads (`lens` bounds every read).
+                    let fresh = self.data.len();
+                    let keep = if pos < elen { pos } else { elen };
+                    let mut k: u64 = 0u64;
+                    while k < keep {
+                        match self.data.get(base + k) {
+                            Option::Some(b) => { self.data.push(b); }
+                            Option::None => { self.data.push(0u8); }
+                        }
+                        k = k + 1u64;
+                    }
+                    while self.data.len() < fresh + pos {
+                        self.data.push(0u8);
+                    }
+                    while self.data.len() < fresh + end {
+                        let idx = self.data.len() - fresh - pos;
+                        let byte: u8 = if idx < buf.len() { buf[idx] } else { 0u8 };
+                        self.data.push(byte);
+                    }
+                    self.set_off(i, fresh);
+                    self.set_len(i, new_len);
+                    self.set_pos(i, end);
+                    blen as i64
+                }
             }
         }
 
         fn close_fd(&mut self, fd: i32) -> i32
-            eff() cost(time <= 32, work <= 32, mem <= 32)
+            eff() cost(time <= 8, work <= 8, mem = 0)
         {
-            if fd == 0i32 && self.open_a {
-                self.open_a = false;
-                self.w_a = false;
-                self.pos_a = 0u64;
-                0i32
-            } else if fd == 1i32 && self.open_b {
-                self.open_b = false;
-                self.w_b = false;
-                self.pos_b = 0u64;
-                0i32
-            } else if fd == 2i32 && self.open_c {
-                self.open_c = false;
-                self.w_c = false;
-                self.pos_c = 0u64;
-                0i32
-            } else if fd == 3i32 && self.open_d {
-                self.open_d = false;
-                self.w_d = false;
-                self.pos_d = 0u64;
-                0i32
-            } else {
+            let s = self.row_of(fd);
+            if s < 0i64 {
                 -1i32
+            } else {
+                let i = s as u64;
+                if self.open_at(i) {
+                    self.set_open(i, false);
+                    self.set_w(i, false);
+                    self.set_pos(i, 0u64);
+                    0i32
+                } else {
+                    -1i32
+                }
             }
         }
 
         fn seek_to(&mut self, fd: i32, offset: i64, whence: i32) -> i64
-            eff() cost(time <= 32, work <= 32, mem <= 32)
+            eff() cost(time <= 16, work <= 16, mem = 0)
         {
-            if fd == 0i32 && self.open_a {
-                let cur = self.pos_a as i64;
-                let elen = self.a.bytes.len() as i64;
-                let target = if whence == 0i32 { offset } else if whence == 1i32 { cur + offset } else if whence == 2i32 { elen + offset } else { -1i64 };
-                let backed = if target >= 0i64 { target as u64 } else { self.pos_a };
-                let answer = if target >= 0i64 { target } else { -1i64 };
-                self.pos_a = backed;
-                answer
-            } else if fd == 1i32 && self.open_b {
-                let cur = self.pos_b as i64;
-                let elen = self.b.bytes.len() as i64;
-                let target = if whence == 0i32 { offset } else if whence == 1i32 { cur + offset } else if whence == 2i32 { elen + offset } else { -1i64 };
-                let backed = if target >= 0i64 { target as u64 } else { self.pos_b };
-                let answer = if target >= 0i64 { target } else { -1i64 };
-                self.pos_b = backed;
-                answer
-            } else if fd == 2i32 && self.open_c {
-                let cur = self.pos_c as i64;
-                let elen = self.c.bytes.len() as i64;
-                let target = if whence == 0i32 { offset } else if whence == 1i32 { cur + offset } else if whence == 2i32 { elen + offset } else { -1i64 };
-                let backed = if target >= 0i64 { target as u64 } else { self.pos_c };
-                let answer = if target >= 0i64 { target } else { -1i64 };
-                self.pos_c = backed;
-                answer
-            } else if fd == 3i32 && self.open_d {
-                let cur = self.pos_d as i64;
-                let elen = self.d.bytes.len() as i64;
-                let target = if whence == 0i32 { offset } else if whence == 1i32 { cur + offset } else if whence == 2i32 { elen + offset } else { -1i64 };
-                let backed = if target >= 0i64 { target as u64 } else { self.pos_d };
-                let answer = if target >= 0i64 { target } else { -1i64 };
-                self.pos_d = backed;
-                answer
-            } else {
+            let s = self.row_of(fd);
+            if s < 0i64 {
                 -1i64
+            } else {
+                let i = s as u64;
+                if self.open_at(i) {
+                    let cur = self.pos_at(i) as i64;
+                    let elen = self.len_at(i) as i64;
+                    let target = if whence == 0i32 { offset } else if whence == 1i32 { cur + offset } else if whence == 2i32 { elen + offset } else { -1i64 };
+                    let answer = if target >= 0i64 { target } else { -1i64 };
+                    if target >= 0i64 {
+                        self.set_pos(i, target as u64);
+                    }
+                    answer
+                } else {
+                    -1i64
+                }
             }
         }
 
         fn sync_fd(&mut self, fd: i32) -> i32
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let s = self.row_of(fd);
+            if s >= 0i64 && self.open_at(s as u64) { 0i32 } else { -1i32 }
+        }
+    }
+
+    /// A `Mem` table with a scratch-name supply: `fresh_name` hands out
+    /// `tmp0`, `tmp1`, … — names the table does not have yet — so a test can
+    /// create files under names it invents at run time, the way a real
+    /// scratch directory allows. The names are the whole trick: nothing
+    /// here touches a real directory, and two fresh names from one `TmpDir`
+    /// never collide. Everything else is `Mem`'s, delegated whole.
+    #[derive(Free)]
+    pub struct TmpDir {
+        /// The table the names refer to.
+        pub inner: Mem,
+        /// How many fresh names have been handed out so far.
+        pub counter: u64,
+    }
+
+    impl TmpDir {
+        /// A scratch name that does not exist in the table yet: `tmp0`,
+        /// `tmp1`, in order. The name is only a name until someone creates
+        /// it — `open_create` (or the `std::fs` facade) on a fresh name
+        /// mints the row.
+        fn fresh_name(&mut self) -> own String
             eff() cost(time <= 32, work <= 32, mem <= 32)
         {
-            if fd == 0i32 && self.open_a {
-                0i32
-            } else if fd == 1i32 && self.open_b {
-                0i32
-            } else if fd == 2i32 && self.open_c {
-                0i32
-            } else if fd == 3i32 && self.open_d {
-                0i32
-            } else {
-                -1i32
-            }
+            let s = format!("tmp{}", self.counter);
+            self.counter = self.counter + 1u64;
+            s
+        }
+    }
+
+    /// An empty `TmpDir`: a table with no rows and the name counter at
+    /// zero.
+    #[example(r#"use std::sim::fs::drop_tmpdir;
+use std::sim::fs::tmpdir;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem <= 32)
+{
+  let d = tmpdir();
+  drop_tmpdir(d);
+  0
+}
+"#)]
+    pub fn tmpdir() -> TmpDir
+        requires true
+        ensures true
+        eff() cost(time <= 32, work <= 32, mem <= 32)
+    {
+        TmpDir { inner: mem(), counter: 0u64 }
+    }
+
+    /// Give back a `TmpDir` table.
+    ///
+    /// Like `Mem`, a `TmpDir` owns its columns, so it is a one-shot value:
+    /// a caller that is done with it releases it, and this is the name to
+    /// call.
+    #[example(r#"use std::sim::fs::drop_tmpdir;
+use std::sim::fs::tmpdir;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem <= 32)
+{
+  let d = tmpdir();
+  drop_tmpdir(d);
+  0
+}
+"#)]
+    pub fn drop_tmpdir(d: own TmpDir)
+        requires true
+        ensures true
+        eff() cost(time <= 8, work <= 8, mem = 0)
+    {
+        d.free();
+    }
+
+    impl Fs for TmpDir {
+        fn stat(&self, path: &str) -> StatResult
+            eff() cost(time <= 64 * (self.inner.nlens.len() + 1), work <= 64 * (self.inner.nlens.len() + 1), mem = 0)
+        {
+            self.inner.stat(path)
+        }
+
+        fn read_at(&self, path: &str, off: u64) -> ByteResult
+            eff() cost(time <= 64 * (self.inner.nlens.len() + 1), work <= 64 * (self.inner.nlens.len() + 1), mem = 0)
+        {
+            self.inner.read_at(path, off)
+        }
+
+        fn open_ro(&mut self, path: &str) -> i32
+            eff() cost(time <= 64 * (self.inner.nlens.len() + 1), work <= 64 * (self.inner.nlens.len() + 1), mem = 0)
+        {
+            self.inner.open_ro(path)
+        }
+
+        fn open_create(&mut self, path: &str) -> i32
+            eff() cost(time <= 64 * (self.inner.data.len() + self.inner.nlens.len() + 1), work <= 64 * (self.inner.data.len() + self.inner.nlens.len() + 1), mem <= 64 * (self.inner.nlens.len() + 1))
+        {
+            self.inner.open_create(path)
+        }
+
+        fn read_into(&mut self, fd: i32, buf: &mut [u8]) -> i64
+            eff() cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem = 0)
+        {
+            self.inner.read_into(fd, buf)
+        }
+
+        fn write_from(&mut self, fd: i32, buf: &[u8]) -> i64
+            eff() cost(time <= 64 * (self.inner.data.len() + buf.len() + 1), work <= 64 * (self.inner.data.len() + buf.len() + 1), mem <= 64 * (self.inner.data.len() + buf.len() + 1))
+        {
+            self.inner.write_from(fd, buf)
+        }
+
+        fn close_fd(&mut self, fd: i32) -> i32
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            self.inner.close_fd(fd)
+        }
+
+        fn seek_to(&mut self, fd: i32, offset: i64, whence: i32) -> i64
+            eff() cost(time <= 16, work <= 16, mem = 0)
+        {
+            self.inner.seek_to(fd, offset, whence)
+        }
+
+        fn sync_fd(&mut self, fd: i32) -> i32
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            self.inner.sync_fd(fd)
         }
     }
 }
