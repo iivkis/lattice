@@ -100,6 +100,7 @@ pub const ALL: &[&str] = &[
     "MACRO_NO_RULE",
     "MAGIC_BOUND",
     "MANIFEST_FIELD",
+    "MAP",
     "MODULE_EXISTS",
     "MODULE_FILE",
     "MODULE_FILE_NOT_FOUND",

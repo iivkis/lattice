@@ -755,6 +755,10 @@ fn build_bundle(args: &Args) -> Result<i32, CliError> {
     if let Err(e) = std::fs::write(&out, &bytes) {
         return Err(io_error(&out, "write", &e));
     }
+    let map_path = instantiation_map_path(&out);
+    if let Err(e) = std::fs::write(&map_path, instantiation_map_text(&a)) {
+        return Err(io_error(&map_path, "write", &e));
+    }
     if !args.flag("json") {
         println!(
             "wrote {out} ({} bytes, core #{}, lir #{})",
@@ -762,8 +766,44 @@ fn build_bundle(args: &Args) -> Result<i32, CliError> {
             container.claim.canonical_hash,
             container.claim.lir_hash
         );
+        println!("wrote {map_path}");
     }
     Ok(OK)
+}
+
+/// The instantiation map beside an artifact (SPEC §4.4 Identity): per root,
+/// the `Cap[k]` elaboration this build was compiled under — kind ↦ resolved
+/// provider type, `sys` where the root provides nothing — under the core
+/// hash it was recorded alongside, so tooling can display which world an
+/// artifact was built against without re-deriving it from the program.
+/// Roots are sorted by qualified name; the text is deterministic for a
+/// deterministic program (the core hash is part of it).
+fn instantiation_map_text(a: &pipeline::Analyzed) -> String {
+    let mut out = String::from("lat instantiation map v1\n");
+    out.push_str(&format!("core #{}\n", core_program_hash(&a.core)));
+    if let Some(expansion) = &a.expansion {
+        let (roots, _) = lattice_expand::effects::root_elaborations(&expansion.items);
+        let mut roots: Vec<_> = roots.iter().collect();
+        roots.sort_by(|x, y| x.root.cmp(&y.root));
+        for root in roots {
+            if root.map.is_empty() {
+                out.push_str(&format!("root {}: sys\n", root.root));
+            } else {
+                let entries: Vec<String> = root
+                    .map
+                    .iter()
+                    .map(|(kind, ty)| format!("{kind}={}", lattice_expand::types::type_key(ty)))
+                    .collect();
+                out.push_str(&format!("root {}: {}\n", root.root, entries.join(", ")));
+            }
+        }
+    }
+    out
+}
+
+/// `<artifact>.latmap` — the sidecar every `lat build` target writes.
+fn instantiation_map_path(out: &str) -> String {
+    format!("{out}.latmap")
 }
 
 /// Preserve source-level `Result` layout information for the native `main`
@@ -836,11 +876,21 @@ fn build_with(
                     println!("wrote {header}");
                 }
             }
+            let map_path = instantiation_map_path(out);
+            if let Err(e) = std::fs::write(&map_path, instantiation_map_text(a)) {
+                let d = tool_diagnostic(
+                    ErrorCode::Backend,
+                    "MAP",
+                    format!("cannot write `{map_path}`: {e}"),
+                );
+                return Ok(report_one(&a.path, &a.src, &d, false));
+            }
             if !args.flag("quiet") {
                 match &artifacts.output {
                     Some(p) => println!("wrote {p}"),
                     None => print!("{}", artifacts.ir),
                 }
+                println!("wrote {map_path}");
             }
             Ok(OK)
         }

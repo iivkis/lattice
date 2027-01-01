@@ -2,3 +2,6 @@
 # IR emitted next to a fixture by the monomorphisation test; a partial run
 # must not leave the tree dirty.
 *.test.ll
+# Instantiation maps written beside every build artifact; in-tree test builds
+# must not leave the tree dirty either.
+*.latmap

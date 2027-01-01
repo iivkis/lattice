@@ -332,3 +332,93 @@ fn an_impl_on_the_token_is_sealed_to_std_sys() {
     assert!(t.contains("COHERENCE"), "{t}");
     assert!(t.contains("sealed sys handler"), "{t}");
 }
+
+/// The instantiation map beside the artifact (SPEC §4.4 Identity): `lat
+/// build` writes `<artifact>.latmap` — format line, core hash, one line per
+/// root with the elaboration it was compiled under (`sys` when the root
+/// provides nothing). Divergent roots keep their own lines; a sys-only
+/// program's map lists its root as `sys`; rebuilding reproduces the map
+/// byte for byte.
+#[test]
+fn the_instantiation_map_is_written_beside_the_artifact() {
+    let src = format!(
+        "{CLOCK}\npub struct Other {{ pub at: u64 }}\n\nimpl Clock for Other {{\n  fn now_nanos(&self) -> u64\n    eff() cost(time <= 1, work <= 1, mem = 0)\n  {{\n    self.at\n  }}\n}}\n\npub fn read(cap: &Cap[clock]) -> u64\n  eff(clock) cost(time <= 16, work <= 16, mem = 0)\n{{\n  cap.now_nanos()\n}}\n\n#[test]\npub fn first() -> bool\n  provides(clock = Fixed)\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  let f = Fixed {{ at: 1u64 }};\n  read(&f) == 1u64\n}}\n\n#[test]\npub fn second() -> bool\n  provides(clock = Other)\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  let o = Other {{ at: 2u64 }};\n  read(&o) == 2u64\n}}\n"
+    );
+    let p = program("latmap", &src);
+    let dir = p.parent().unwrap().to_path_buf();
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"latmap\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"p.lat\"\n",
+    )
+    .unwrap();
+    let manifest = dir.join("lat.toml");
+
+    let out = dir.join("prog.latb");
+    let b = lat(&[
+        "build",
+        manifest.to_str().unwrap(),
+        "--target",
+        "lbc",
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(b.status.code(), Some(0), "{}", text(&b));
+    let map_path = format!("{}.latmap", out.display());
+    let map = std::fs::read_to_string(&map_path).expect("sidecar beside the artifact");
+    assert!(map.starts_with("lat instantiation map v1\ncore #"), "{map}");
+    assert!(map.contains("root first: clock=Fixed\n"), "{map}");
+    assert!(map.contains("root second: clock=Other\n"), "{map}");
+
+    // Rebuilding reproduces the map byte for byte (the core hash inside it
+    // is the build's own, so equality is the determinism statement).
+    let out2 = dir.join("prog2.latb");
+    let b2 = lat(&[
+        "build",
+        manifest.to_str().unwrap(),
+        "--target",
+        "lbc",
+        "-o",
+        out2.to_str().unwrap(),
+    ]);
+    assert_eq!(b2.status.code(), Some(0), "{}", text(&b2));
+    let map2 = std::fs::read_to_string(format!("{}.latmap", out2.display())).unwrap();
+    assert_eq!(map, map2);
+
+    // The native-IR flavour writes the same sidecar beside its artifact.
+    let ll = dir.join("prog.ll");
+    let b3 = lat(&[
+        "build",
+        manifest.to_str().unwrap(),
+        "--target",
+        "llvm-ir",
+        "-o",
+        ll.to_str().unwrap(),
+    ]);
+    assert_eq!(b3.status.code(), Some(0), "{}", text(&b3));
+    let map3 = std::fs::read_to_string(format!("{}.latmap", ll.display())).unwrap();
+    assert_eq!(map, map3);
+
+    // A sys-only program lists its root as the sys instantiation.
+    let p2 = program(
+        "latmap-sys",
+        "pub fn main() -> i64\n  eff() cost(time <= 8, work <= 8, mem = 0)\n{\n  42i64\n}\n",
+    );
+    let dir2 = p2.parent().unwrap().to_path_buf();
+    std::fs::write(
+        dir2.join("lat.toml"),
+        "[package]\nname = \"latmapsys\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"p.lat\"\n",
+    )
+    .unwrap();
+    let out3 = dir2.join("sys.latb");
+    let b4 = lat(&[
+        "build",
+        dir2.join("lat.toml").to_str().unwrap(),
+        "--target",
+        "lbc",
+        "-o",
+        out3.to_str().unwrap(),
+    ]);
+    assert_eq!(b4.status.code(), Some(0), "{}", text(&b4));
+    let sys_map = std::fs::read_to_string(format!("{}.latmap", out3.display())).unwrap();
+    assert!(sys_map.contains("root main: sys\n"), "{sys_map}");
+}
