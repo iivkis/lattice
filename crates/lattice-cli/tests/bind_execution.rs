@@ -1476,3 +1476,96 @@ pub fn main() -> i64
     let native = Command::new(&exe).stdin(Stdio::null()).output().unwrap();
     assert_eq!(native.status.code(), Some(42), "native exit code");
 }
+
+/// Per-root instantiation (SPEC §4.4): one program, three roots, three
+/// elaborations — `main` over the sys clock token, one test over
+/// `sim::clock::Fixed`, one over `sim::fs::Mem`. The facades are written
+/// once over `&Cap[k]` and instantiated per root; the sys instantiation's
+/// handler bodies must not leak into the provider instantiations (their
+/// bare-named binds would trip the elaboration door), and the provider
+/// bodies must not flatten the sys instantiation. `main` runs to 42 and
+/// both tests pass on both executors.
+#[test]
+fn per_root_instantiations_of_different_kinds_run_side_by_side() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("per-root");
+    package(
+        &dir,
+        r#"use std::time::{Duration, Instant};
+use std::sim::clock::fixed;
+use std::fs::File;
+use std::fs::close;
+use std::sim::fs::drop_mem;
+use std::sim::fs::file_of;
+use std::sim::fs::mem;
+
+pub fn main(cap: &Cap[clock]) -> i64
+  eff(clock) cost(time <= 512, work <= 512, mem <= 64)
+{
+  let t0 = Instant::now(cap);
+  let e = t0.elapsed(cap);
+  if e.as_secs() > 3600u64 { return -4i64; }
+  let d = Duration::from_millis(1500u64);
+  if d.as_millis() != 1500u64 { return -1i64; }
+  42i64
+}
+
+#[test]
+pub fn sim_clock() -> bool
+  provides(clock = std::sim::clock::Fixed)
+  eff(clock) cost(time <= 512, work <= 512, mem <= 64)
+{
+  let c = fixed(500u64);
+  let t0 = Instant::now(&c);
+  t0.elapsed(&c).as_millis() == 0u64
+}
+
+#[test]
+pub fn sim_fs() -> bool
+  provides(fs = std::sim::fs::Mem)
+  eff(fs) cost(time <= 8192, work <= 8192, mem <= 4096)
+{
+  let mut m = mem(
+      file_of("a.txt", 0x2au8, 4u64),
+      file_of("b.txt", 1u8, 2u64),
+      file_of("c.txt", 2u8, 0u64),
+      file_of("d.txt", 3u8, 1u64)
+  );
+  let mut f: own File = match File::open("a.txt", &mut m) {
+    Ok(f0) => f0,
+    Err(_) => { drop_mem(m); return false; }
+  };
+  let mut ok = false;
+  match f.read_to_end(&mut m) {
+    Ok(v) => { ok = v.len() == 4u64; v.free(); }
+    Err(_) => { ok = false; }
+  }
+  match close(f, &mut m) {
+    Ok(_) => {}
+    Err(_) => { ok = false; }
+  }
+  drop_mem(m);
+  ok
+}
+"#,
+    );
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(&dir, &["run", manifest.to_str().unwrap()], &clang);
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "sys main over the clock token");
+
+    for backend in ["vm", "native"] {
+        let t = lat(
+            &dir,
+            &["test", manifest.to_str().unwrap(), "--backend", backend],
+            &clang,
+        );
+        assert_eq!(t.code, 0, "test {backend} stderr: {}", t.stderr);
+        assert!(
+            t.stdout.contains("2 passed"),
+            "test {backend} stdout: {}",
+            t.stdout
+        );
+    }
+}

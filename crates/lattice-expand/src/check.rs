@@ -31,7 +31,7 @@ use crate::types::TypeTable;
 use crate::visibility;
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::span::Span;
-use lattice_ast::surface::{FnDecl, ImplItem, Item, ItemKind, TraitItem};
+use lattice_ast::surface::{ExprKind, FnDecl, ImplItem, Item, ItemKind, TraitItem};
 use lattice_core::{EffectCert, FfiBoundaryCert};
 use std::collections::BTreeMap;
 
@@ -60,6 +60,16 @@ pub struct ExpandConfig {
     /// are held to "a package is its `pub` surface" — see `visibility.rs` and
     /// `DEVIATIONS.md` D-103 for why the general rule is not turned on here.
     pub externs: Vec<Vec<String>>,
+    /// Force the `Cap[k]` elaboration of every `expand_once` round instead
+    /// of collecting it from the roots' `provides` clauses. `expand_module`
+    /// uses this twice: with the empty map for the stdlib-linking probe
+    /// rounds (sys elaboration splices a superset of the handler bodies and
+    /// emits no elaboration-conflict findings to discard), and with one
+    /// root-selected map per instantiation when roots disagree (per-root
+    /// elaboration, SPEC §4.4). `None` is the whole-expansion collector,
+    /// [`effects::cap_elaborations`].
+    pub elaboration_override:
+        Option<std::collections::BTreeMap<String, lattice_ast::surface::Type>>,
 }
 
 impl Default for ExpandConfig {
@@ -73,6 +83,7 @@ impl Default for ExpandConfig {
             features: Vec::new(),
             externs: Vec::new(),
             type_budget: crate::typeform::TYPE_BUDGET,
+            elaboration_override: None,
         }
     }
 }
@@ -316,8 +327,46 @@ fn handler_keys(items: &[Item], types: &TypeTable) -> std::collections::BTreeSet
 /// standard keys the previous round consulted (`crate::stdlib_link`), which
 /// brings the bodies they name in turn. A program that names no standard item
 /// expands once, and a key is spliced at most once, so the loop terminates.
+///
+/// The roots' `provides` clauses are read per root
+/// (`effects::root_elaborations`) *before* any linking: one distinct map
+/// (or a within-root conflict, which has no map of its own) is the
+/// historical single instantiation, linking rounds and all. Genuinely
+/// different maps mean the expansion is instantiated once per map — each
+/// instantiation filters the items to its roots and runs its own linking
+/// loop under its own elaboration (`instantiate_per_root`). Linking cannot
+/// be shared across instantiations: handler-key synthesis deliberately
+/// skips the sys handler bodies of elaborated kinds, and splicing them in
+/// anyway (a sys-elaboration probe) changes what this instantiation's
+/// bare-name bind table and name resolution see.
 pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
-    let mut items = items.to_vec();
+    let (roots, conflicts) = effects::root_elaborations(items);
+    let mut maps: Vec<std::collections::BTreeMap<String, lattice_ast::surface::Type>> = Vec::new();
+    for root in &roots {
+        if !maps
+            .iter()
+            .any(|m| effects::elaboration_key(m) == effects::elaboration_key(&root.map))
+        {
+            maps.push(root.map.clone());
+        }
+    }
+    // Deterministic instantiation order: the sys (empty) map first, then by
+    // rendered key. Instantiation 0 keeps its symbols unprefixed.
+    maps.sort_by(|a, b| {
+        let (ka, kb) = (effects::elaboration_key(a), effects::elaboration_key(b));
+        kb.is_empty().cmp(&ka.is_empty()).then_with(|| ka.cmp(&kb))
+    });
+    if !conflicts.is_empty() || maps.len() <= 1 {
+        return expand_linked(items.to_vec(), config);
+    }
+    instantiate_per_root(items, config, roots, maps)
+}
+
+/// The linking fixed point over one elaboration: expand, splice the bodies
+/// the round consulted, repeat. A key with no body to link is reported once
+/// (`STDLIB_UNLINKED`, beside the findings of the round that consulted it)
+/// and linking stops there.
+fn expand_linked(mut items: Vec<Item>, config: &ExpandConfig) -> Expansion {
     let mut linked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut ex = expand_once(&items, config);
     loop {
@@ -353,6 +402,566 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
         }
         ex = expand_once(&items, config);
     }
+}
+
+/// Per-root instantiation (SPEC §4.4, `docs/TESTABILITY.md` §2 rule 4):
+/// `Cap[k]` is resolved per root, so two roots elaborating one kind to
+/// different providers are two instantiations of one expansion, not a
+/// conflict. Each distinct root map gets its own filtering + linking loop
+/// over the as-written items: filtering sees only its own roots and the
+/// free functions reachable from them (a helper that constructs a provider
+/// value type-checks only under the map that elaborates its call), and the
+/// Core programs are merged with the later instantiations' non-root
+/// symbols prefixed so monomorphisation and erasure see distinct names
+/// while entry lookup by root name is unchanged.
+fn instantiate_per_root(
+    items: &[Item],
+    config: &ExpandConfig,
+    roots: Vec<effects::RootElaboration>,
+    maps: Vec<std::collections::BTreeMap<String, lattice_ast::surface::Type>>,
+) -> Expansion {
+    let all_roots: std::collections::BTreeSet<String> =
+        roots.iter().map(|r| r.root.clone()).collect();
+    let mut insts: Vec<(Expansion, Vec<String>)> = Vec::new();
+    for map in &maps {
+        let key = effects::elaboration_key(map);
+        let inst_roots: Vec<String> = roots
+            .iter()
+            .filter(|r| effects::elaboration_key(&r.map) == key)
+            .map(|r| r.root.clone())
+            .collect();
+        let elaborated_kinds: std::collections::BTreeSet<String> = map.keys().cloned().collect();
+        let filtered = filter_for_instantiation(items, &inst_roots, &all_roots, &elaborated_kinds);
+        let mut cfg = config.clone();
+        cfg.elaboration_override = Some(map.clone());
+        let ex = expand_linked(filtered, &cfg);
+        insts.push((ex, inst_roots));
+    }
+    merge_instantiations(insts, config)
+}
+
+/// The items one instantiation is checked and lowered under: its own roots,
+/// every non-function item (types and impls are the resolution tables, kept
+/// whole), and the free functions reachable from the roots through the
+/// approximate call graph. Reachability is over-approximate in the safe
+/// direction (a method call edges to every same-named method); where the
+/// graph cannot see a call — a macro invocation body, a trait default body
+/// — pruning is abandoned and only the other roots are removed, which is
+/// the part that must hold for the elaboration to be meaningful at all. A
+/// root of another instantiation called as an ordinary function is removed
+/// with its map and resolves to nothing here: roots calling roots across
+/// instantiations is not a shape the per-root model admits.
+/// Whether `imp` is the sys handler impl on the token (`impl Trait for
+/// Cap[k]`) for a kind this instantiation elaborates to a provider: there
+/// the sys borrowing of the kind does not exist, the handler's bodies are
+/// written against the sealed substrate beside them, and keeping the impl
+/// would re-check that substrate under the provider's map (bind calls
+/// becoming `CAP_MISSING`, substrate calls becoming unknown names).
+fn is_cap_impl_for(
+    imp: &lattice_ast::surface::ImplDecl,
+    kinds: &std::collections::BTreeSet<String>,
+) -> bool {
+    use lattice_ast::surface::{TypeArg, TypeKind};
+    let ty = match &imp.self_ty.kind {
+        TypeKind::Own(inner) | TypeKind::Borrow { inner, .. } => inner,
+        _ => &imp.self_ty,
+    };
+    if let TypeKind::Path { path, args } = &ty.kind {
+        if path.segments.last().map(|s| s.name.as_str()) == Some("Cap") {
+            if let Some(TypeArg::Type(arg)) = args.first() {
+                return kinds.contains(&crate::types::head_name(arg));
+            }
+        }
+    }
+    false
+}
+
+fn filter_for_instantiation(
+    items: &[Item],
+    inst_roots: &[String],
+    all_roots: &std::collections::BTreeSet<String>,
+    elaborated_kinds: &std::collections::BTreeSet<String>,
+) -> Vec<Item> {
+    let graph = build_call_graph(items, elaborated_kinds);
+    let keep: std::collections::BTreeSet<String> = if graph.saw_macro {
+        all_roots
+            .iter()
+            .filter(|r| !inst_roots.contains(r))
+            .cloned()
+            .collect()
+    } else {
+        let mut reach = std::collections::BTreeSet::new();
+        let mut stack: Vec<usize> = inst_roots
+            .iter()
+            .filter_map(|r| graph.free.get(r).copied())
+            .chain(graph.seeds.iter().copied())
+            .collect();
+        while let Some(node) = stack.pop() {
+            if reach.insert(node) {
+                stack.extend(graph.edges[node].iter().copied());
+            }
+        }
+        reach
+            .iter()
+            .filter_map(|&n| graph.symbols.get(n).cloned().flatten())
+            .collect()
+    };
+    fn qualified(module: &[String], name: &str) -> String {
+        if module.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}::{name}", module.join("::"))
+        }
+    }
+    struct InstFilter<'a> {
+        /// Free functions to drop when `keep_all_but` (the other roots).
+        drop: &'a std::collections::BTreeSet<String>,
+        keep_all_but: bool,
+        /// Free functions to keep when not `keep_all_but` (the reachable set).
+        keep: &'a std::collections::BTreeSet<String>,
+        elaborated_kinds: &'a std::collections::BTreeSet<String>,
+    }
+    fn rebuild(items: &[Item], module: &mut Vec<String>, filter: &InstFilter) -> Vec<Item> {
+        let mut out = Vec::new();
+        for item in items {
+            match &item.kind {
+                ItemKind::Fn(decl) => {
+                    let q = qualified(module, &decl.name.name);
+                    let keep_it = if filter.keep_all_but {
+                        !filter.drop.contains(&q)
+                    } else {
+                        filter.keep.contains(&q)
+                    };
+                    if keep_it {
+                        out.push(item.clone());
+                    }
+                }
+                ItemKind::Impl(imp) => {
+                    if !is_cap_impl_for(imp, filter.elaborated_kinds) {
+                        out.push(item.clone());
+                    }
+                }
+                ItemKind::Mod(m) => {
+                    let mut it = item.clone();
+                    if let (Some(inner), ItemKind::Mod(mm)) = (&m.items, &mut it.kind) {
+                        module.push(m.name.name.clone());
+                        let inner = rebuild(inner, module, filter);
+                        module.pop();
+                        mm.items = Some(inner);
+                    }
+                    out.push(it);
+                }
+                _ => out.push(item.clone()),
+            }
+        }
+        out
+    }
+    if graph.saw_macro {
+        rebuild(
+            items,
+            &mut Vec::new(),
+            &InstFilter {
+                drop: &keep,
+                keep_all_but: true,
+                keep: &keep,
+                elaborated_kinds,
+            },
+        )
+    } else {
+        rebuild(
+            items,
+            &mut Vec::new(),
+            &InstFilter {
+                drop: &std::collections::BTreeSet::new(),
+                keep_all_but: false,
+                keep: &keep,
+                elaborated_kinds,
+            },
+        )
+    }
+}
+
+struct CallGraph {
+    edges: Vec<std::collections::BTreeSet<usize>>,
+    /// Qualified free-function symbol per node (`None` for impl methods).
+    symbols: Vec<Option<String>>,
+    /// Qualified free-function symbol → node.
+    free: BTreeMap<String, usize>,
+    /// Nodes a `const` initializer names — always reachable.
+    seeds: Vec<usize>,
+    /// A call shape the graph cannot see (macro body, trait default body):
+    /// the caller keeps every function but the other roots.
+    saw_macro: bool,
+}
+
+/// The approximate call graph of an item list: free functions and impl
+/// methods are nodes; a path expression edges to the free function it names
+/// (qualified, module-relative, or bare in its own module) and to same-named
+/// `Owner::method` impl methods; a method call edges to every impl method
+/// of that name. Over-approximation only ever keeps a function longer.
+fn build_call_graph(
+    items: &[Item],
+    elaborated_kinds: &std::collections::BTreeSet<String>,
+) -> CallGraph {
+    // (module, body) per node, in collection order.
+    struct GraphBuilder {
+        bodies: Vec<(Vec<String>, lattice_ast::surface::Block)>,
+        symbols: Vec<Option<String>>,
+        free: BTreeMap<String, usize>,
+        free_bare: BTreeMap<(Vec<String>, String), usize>,
+        methods: Vec<(String, String, usize)>,
+        const_exprs: Vec<(Vec<String>, lattice_ast::surface::Expr)>,
+        saw_macro: bool,
+        elaborated_kinds: std::collections::BTreeSet<String>,
+    }
+    impl GraphBuilder {
+        fn walk(&mut self, items: &[Item], module: &mut Vec<String>) {
+            for item in items {
+                match &item.kind {
+                    ItemKind::Fn(decl) => {
+                        let q = if module.is_empty() {
+                            decl.name.name.clone()
+                        } else {
+                            format!("{}::{}", module.join("::"), decl.name.name)
+                        };
+                        let node = self.bodies.len();
+                        self.free.insert(q.clone(), node);
+                        self.free_bare
+                            .insert((module.clone(), decl.name.name.clone()), node);
+                        self.symbols.push(Some(q));
+                        self.bodies.push((module.clone(), decl.body.clone()));
+                    }
+                    ItemKind::Impl(imp) => {
+                        if is_cap_impl_for(imp, &self.elaborated_kinds) {
+                            continue;
+                        }
+                        let owner = lattice_expand_head(&imp.self_ty);
+                        for it in &imp.items {
+                            if let ImplItem::Fn(decl) = it {
+                                let node = self.bodies.len();
+                                self.methods
+                                    .push((owner.clone(), decl.name.name.clone(), node));
+                                self.symbols.push(None);
+                                self.bodies.push((module.clone(), decl.body.clone()));
+                            }
+                        }
+                    }
+                    ItemKind::Trait(t) => {
+                        for it in &t.items {
+                            if let TraitItem::Fn(sig) = it {
+                                if sig.body.is_some() {
+                                    self.saw_macro = true;
+                                }
+                            }
+                        }
+                    }
+                    ItemKind::Const(c) => {
+                        self.const_exprs.push((module.clone(), c.value.clone()));
+                    }
+                    ItemKind::Macro(_) | ItemKind::Syntax(_) => {
+                        self.saw_macro = true;
+                    }
+                    ItemKind::Mod(m) => {
+                        if let Some(inner) = &m.items {
+                            module.push(m.name.name.clone());
+                            self.walk(inner, module);
+                            module.pop();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut builder = GraphBuilder {
+        bodies: Vec::new(),
+        symbols: Vec::new(),
+        free: BTreeMap::new(),
+        free_bare: BTreeMap::new(),
+        methods: Vec::new(),
+        const_exprs: Vec::new(),
+        saw_macro: false,
+        elaborated_kinds: elaborated_kinds.clone(),
+    };
+    builder.walk(items, &mut Vec::new());
+    let GraphBuilder {
+        bodies,
+        symbols,
+        free,
+        free_bare,
+        methods,
+        const_exprs,
+        mut saw_macro,
+        ..
+    } = builder;
+
+    fn resolve_into(
+        segs: &[String],
+        module: &[String],
+        free: &BTreeMap<String, usize>,
+        free_bare: &BTreeMap<(Vec<String>, String), usize>,
+        methods: &[(String, String, usize)],
+        out: &mut Vec<usize>,
+    ) {
+        if segs.is_empty() {
+            return;
+        }
+        if let Some(n) = free.get(&segs.join("::")) {
+            out.push(*n);
+        }
+        if !module.is_empty() {
+            let mut cand = module.to_vec();
+            cand.extend(segs.iter().cloned());
+            if let Some(n) = free.get(&cand.join("::")) {
+                out.push(*n);
+            }
+        }
+        if segs.len() == 1 {
+            if let Some(n) = free_bare.get(&(module.to_vec(), segs[0].clone())) {
+                out.push(*n);
+            }
+        }
+        if segs.len() >= 2 {
+            let owner = &segs[segs.len() - 2];
+            let method = &segs[segs.len() - 1];
+            for (o, m, n) in methods {
+                if o == owner && m == method {
+                    out.push(*n);
+                }
+            }
+        }
+    }
+
+    let mut edges: Vec<std::collections::BTreeSet<usize>> =
+        vec![std::collections::BTreeSet::new(); bodies.len()];
+    let mut scan =
+        |module: &[String], block: &lattice_ast::surface::Block, out: &mut Vec<usize>| {
+            crate::walk::visit_block(block, &mut |expr| match &expr.kind {
+                ExprKind::Path { path, .. } => {
+                    let segs: Vec<String> = path.segments.iter().map(|s| s.name.clone()).collect();
+                    resolve_into(&segs, module, &free, &free_bare, &methods, out);
+                }
+                ExprKind::MethodCall { name, .. } => {
+                    for (_, m, n) in &methods {
+                        if m == &name.name {
+                            out.push(*n);
+                        }
+                    }
+                }
+                ExprKind::MacroCall { .. } => {
+                    saw_macro = true;
+                }
+                _ => {}
+            });
+        };
+    for (node, (module, body)) in bodies.iter().enumerate() {
+        let mut targets = Vec::new();
+        scan(module, body, &mut targets);
+        edges[node].extend(targets);
+    }
+    // Every kept impl block is lowered whole, so its methods' callees are
+    // reachable by construction — seeding them keeps a kept impl's bodies
+    // from calling into pruned functions. (The dropped `Cap[k]` handler
+    // impls never became nodes.)
+    let mut seeds: Vec<usize> = methods.iter().map(|m| m.2).collect();
+    for (module, expr) in &const_exprs {
+        crate::walk::visit_expr(expr, &mut |e| {
+            if let ExprKind::Path { path, .. } = &e.kind {
+                let segs: Vec<String> = path.segments.iter().map(|s| s.name.clone()).collect();
+                resolve_into(&segs, module, &free, &free_bare, &methods, &mut seeds);
+            }
+        });
+    }
+    CallGraph {
+        edges,
+        symbols,
+        free,
+        seeds,
+        saw_macro,
+    }
+}
+
+/// Merge per-instantiation expansions into one. Instantiation 0 keeps its
+/// symbols; later instantiations have every non-root function prefixed
+/// (`inst{n}$name`) — direct-call and closure targets rewritten to match,
+/// signature aliases registered under the prefixed names so
+/// monomorphisation finds them. (Hash call targets, where they occur, still
+/// match the stored pre-rename hash, which differs exactly where the
+/// elaborated signature does.) Diagnostics from the rounds are concatenated
+/// and exact duplicates dropped — the same finding in shared items is
+/// reported once, an elaboration-specific finding once per instantiation
+/// that produces it.
+fn merge_instantiations(insts: Vec<(Expansion, Vec<String>)>, config: &ExpandConfig) -> Expansion {
+    use lattice_ast::core::Op;
+    let item_lists: Vec<Vec<Item>> = insts.iter().map(|(ex, _)| ex.items.clone()).collect();
+    let mut iter = insts.into_iter();
+    let (mut base, _) = iter.next().expect("at least two instantiations");
+    for (idx, (ex, roots)) in iter.enumerate() {
+        let prefix = format!("inst{}$", idx + 1);
+        let root_set: std::collections::BTreeSet<&str> = roots.iter().map(|s| s.as_str()).collect();
+        let mut rename: BTreeMap<String, String> = BTreeMap::new();
+        for f in &ex.lowered.funcs {
+            if !root_set.contains(f.name.as_str()) {
+                rename.insert(f.name.clone(), format!("{prefix}{}", f.name));
+            }
+        }
+        let mut funcs = ex.lowered.funcs;
+        for f in &mut funcs {
+            if let Some(n) = rename.get(&f.name) {
+                f.name = n.clone();
+            }
+            for region in &mut f.regions {
+                for instr in &mut region.instrs {
+                    // Direct calls travel by name (`Builtin`), closure builds
+                    // by target name; both must follow the prefix or they
+                    // name a function this instantiation renamed away (the
+                    // VM's `no such function`). Hash targets, where they
+                    // occur, still match the stored pre-rename hash.
+                    match &mut instr.op {
+                        Op::MakeClosure { target } => {
+                            if let Some(n) = rename.get(target.as_str()) {
+                                *target = n.clone();
+                            }
+                        }
+                        Op::Call {
+                            target: lattice_ast::core::CallTarget::Builtin(name),
+                            ..
+                        } => {
+                            if let Some(n) = rename.get(name.as_str()) {
+                                *name = n.clone();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        base.lowered.funcs.extend(funcs);
+        for (name, sig) in &ex.types.functions {
+            match rename.get(name) {
+                Some(new) => {
+                    let mut s = sig.clone();
+                    s.symbol = new.clone();
+                    base.types.functions.insert(new.clone(), s);
+                }
+                None => {
+                    base.types
+                        .functions
+                        .entry(name.clone())
+                        .or_insert_with(|| sig.clone());
+                }
+            }
+        }
+        for mut req in ex.lowered.reqs {
+            if let Some(n) = rename.get(&req.function) {
+                req.function = n.clone();
+            }
+            base.lowered.reqs.push(req);
+        }
+        for (name, cert) in ex.lowered.captures {
+            let n = rename.get(&name).cloned().unwrap_or(name);
+            base.lowered.captures.push((n, cert));
+        }
+        for (name, skip) in ex.lowered.contract_skips {
+            let n = rename.get(&name).cloned().unwrap_or(name);
+            base.lowered.contract_skips.push((n, skip));
+        }
+        base.lowered.par_discards.extend(ex.lowered.par_discards);
+        for (name, eff) in ex.effects {
+            base.effects.insert(name, eff);
+        }
+        base.effect_certs.extend(ex.effect_certs);
+        for (kind, provider) in ex.types.cap_elaboration {
+            base.types.cap_elaboration.entry(kind).or_insert(provider);
+        }
+        base.diagnostics.extend(ex.diagnostics);
+        base.policy.extend(ex.policy);
+    }
+    // The merged item list is the union of the instantiations' (modules
+    // merged recursively, other items deduplicated by kind/name/span), and
+    // the name tree is rebuilt from it: consumers that walk items for roots
+    // (`lat test` case discovery) must see every instantiation's roots. The
+    // macro table stays instantiation 0's — macro definitions are kept by
+    // every instantiation's filter.
+    let merged_items = merge_item_lists(item_lists);
+    let mut tree_diags = Vec::new();
+    base.tree = name::collect(&merged_items, &[], &mut tree_diags);
+    base.items = merged_items;
+    dedup_diagnostics(&mut base.diagnostics);
+    // Policy gates run once, here, over the merged program: their
+    // reachability roots are all roots of all instantiations (a per-
+    // instantiation run flags what only another instantiation's root
+    // reaches). The per-instantiation type-form and `par` findings were
+    // concatenated above and survive deduplication.
+    if config.policy {
+        let found = gates::run(&base.items, &base.tree, &base.types, &config.shape);
+        base.policy.extend(found);
+    }
+    dedup_diagnostics(&mut base.policy);
+    base.policy.sort_by(|a, b| {
+        a.code
+            .precedence()
+            .cmp(&b.code.precedence())
+            .then(a.span.start.cmp(&b.span.start))
+            .then(a.message.cmp(&b.message))
+    });
+    base
+}
+
+fn merge_item_lists(lists: Vec<Vec<Item>>) -> Vec<Item> {
+    fn key(item: &Item) -> String {
+        format!(
+            "{:?}|{}|{}|{}",
+            std::mem::discriminant(&item.kind),
+            item.name().unwrap_or_default(),
+            item.span.start,
+            item.span.end
+        )
+    }
+    fn merge_into(out: &mut Vec<Item>, items: Vec<Item>) {
+        for item in items {
+            if let ItemKind::Mod(m) = &item.kind {
+                let existing = out
+                    .iter_mut()
+                    .find(|e| matches!(&e.kind, ItemKind::Mod(mm) if mm.name.name == m.name.name));
+                if let Some(existing) = existing {
+                    if let (Some(inner), ItemKind::Mod(mm)) = (&m.items, &mut existing.kind) {
+                        let mut children = mm.items.take().unwrap_or_default();
+                        merge_into(&mut children, inner.clone());
+                        mm.items = Some(children);
+                    }
+                    continue;
+                }
+                out.push(item);
+                continue;
+            }
+            let k = key(&item);
+            if !out.iter().any(|e| key(e) == k) {
+                out.push(item);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for list in lists {
+        merge_into(&mut out, list);
+    }
+    out
+}
+
+fn dedup_diagnostics(diags: &mut Vec<Diagnostic>) {
+    let mut seen = std::collections::BTreeSet::new();
+    diags.retain(|d| {
+        seen.insert(format!(
+            "{:?}|{:?}|{}|{}|{}|{}|{}",
+            d.code,
+            d.subcode,
+            d.file,
+            d.span.start,
+            d.span.end,
+            d.message,
+            d.goal.as_deref().unwrap_or("")
+        ))
+    });
 }
 
 fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
@@ -421,7 +1030,10 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
     // type each `Cap[k]` *is*. Computed here, before any signature, effect
     // or lowering consults the table, so checker, lowering and the content
     // hash all see the same instantiation.
-    let (elaborations, elaboration_diags) = effects::cap_elaborations(&expanded);
+    let (elaborations, elaboration_diags) = match &config.elaboration_override {
+        Some(map) => (map.clone(), Vec::new()),
+        None => effects::cap_elaborations(&expanded),
+    };
     types.cap_elaboration = elaborations;
     ex.diagnostics.extend(elaboration_diags);
     derive::validate_derived_items(&user_items, &types, &mut ex.diagnostics);
@@ -715,7 +1327,16 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
 
     // 9. Policy.
     if config.policy {
-        ex.policy = gates::run(&expanded, &tree, &types, &config.shape);
+        // Under a forced elaboration this run is one instantiation of a
+        // per-root program: the gates' reachability roots are *all* roots,
+        // so `gates::run` here would flag items only another instantiation's
+        // roots reach. The merge runs it once over the merged program; the
+        // type-form and `par` findings below are per-instantiation-local and
+        // stay. (A forced elaboration only ever comes from
+        // `instantiate_per_root`.)
+        if config.elaboration_override.is_none() {
+            ex.policy = gates::run(&expanded, &tree, &types, &config.shape);
+        }
         // `E7014` is judged on the items *as written*: `alias::expand` (step 2b)
         // has already replaced names by their expansions, and after that a
         // program that obeyed the rule would look like one that broke it.

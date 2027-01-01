@@ -268,16 +268,23 @@ fn a_bind_cannot_be_reached_through_a_provider() {
 }
 
 #[test]
-fn two_roots_elaborating_one_kind_differently_conflict() {
-    // One expansion is one instantiation: two test roots naming different
-    // providers for `clock` cannot both be elaborated here, and silently
-    // picking one would make the other root's checks a lie.
+fn two_roots_elaborating_one_kind_differently_each_get_their_instantiation() {
+    // Per-root elaboration (SPEC §4.4): two test roots naming different
+    // providers for `clock` elaborate `Cap[clock]` differently *in one
+    // expansion*. The shared helper `read` is written once over `&Cap[clock]`
+    // and instantiated per root — each root's call dispatches to its own
+    // provider, which is what makes the elaboration per root rather than
+    // per program. Both roots execute (VM), not just check.
     let src = format!(
-        "{CLOCK}\npub struct Other {{ pub at: u64 }}\n\nimpl Clock for Other {{\n  fn now_nanos(&self) -> u64\n    eff() cost(time <= 1, work <= 1, mem = 0)\n  {{\n    self.at\n  }}\n}}\n\n#[test]\npub fn first() -> bool\n  provides(clock = Fixed)\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  Fixed {{ at: 1u64 }}.now_nanos() == 1u64\n}}\n\n#[test]\npub fn second() -> bool\n  provides(clock = Other)\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  Other {{ at: 2u64 }}.now_nanos() == 2u64\n}}\n"
+        "{CLOCK}\npub struct Other {{ pub at: u64 }}\n\nimpl Clock for Other {{\n  fn now_nanos(&self) -> u64\n    eff() cost(time <= 1, work <= 1, mem = 0)\n  {{\n    self.at\n  }}\n}}\n\npub fn read(cap: &Cap[clock]) -> u64\n  eff(clock) cost(time <= 16, work <= 16, mem = 0)\n{{\n  cap.now_nanos()\n}}\n\n#[test]\npub fn first() -> bool\n  provides(clock = Fixed)\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  let f = Fixed {{ at: 1u64 }};\n  read(&f) == 1u64\n}}\n\n#[test]\npub fn second() -> bool\n  provides(clock = Other)\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  let o = Other {{ at: 2u64 }};\n  read(&o) == 2u64\n}}\n"
     );
-    let out = text(&check(&program("conflict", &src)));
-    assert!(out.contains("E3005/UNPROVIDED"), "{out}");
-    assert!(out.contains("one expansion is one instantiation"), "{out}");
+    let p = program("perroot", &src);
+    let o = check(&p);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let t = lat(&["test", p.to_str().unwrap(), "--backend", "vm"]);
+    assert_eq!(t.status.code(), Some(0), "{}", text(&t));
+    let out = text(&t);
+    assert!(out.contains("2 passed"), "{out}");
 }
 
 #[test]

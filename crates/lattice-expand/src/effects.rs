@@ -300,23 +300,26 @@ pub struct ProvideContext<'a> {
 /// `Cap[k]` *is* `P` here, and the sys token type only where no root
 /// provides the kind.
 ///
-/// One expansion is one instantiation. Roots that elaborate the same kind
-/// to different types cannot share it — per-root instantiations with
-/// genuinely different providers are a later refinement — so a conflict
-/// is `E3005/UNPROVIDED` and the kind elaborates to nothing (the sys
-/// meaning) rather than to a winner chosen by declaration order.
+/// Collecting one map for the whole expansion is only the single-
+/// instantiation path: `expand_module` reads per-root maps first
+/// ([`root_elaborations`]) and instantiates once per distinct map when
+/// roots genuinely diverge, so this collector's conflict survives only for
+/// the within-root case (one clause naming a kind twice differently),
+/// where it is `E3005/UNPROVIDED` and the kind elaborates to nothing (the
+/// sys meaning) rather than to a winner chosen by declaration order.
+fn provider_type(entry: &lattice_ast::surface::Provide) -> Type {
+    Type::new(
+        TypeKind::Path {
+            path: entry.provider.clone(),
+            args: Vec::new(),
+        },
+        entry.span,
+    )
+}
+
 pub fn cap_elaborations(
     items: &[Item],
 ) -> (std::collections::BTreeMap<String, Type>, Vec<Diagnostic>) {
-    fn provider_type(entry: &lattice_ast::surface::Provide) -> Type {
-        Type::new(
-            TypeKind::Path {
-                path: entry.provider.clone(),
-                args: Vec::new(),
-            },
-            entry.span,
-        )
-    }
     fn walk(
         items: &[Item],
         map: &mut std::collections::BTreeMap<String, Type>,
@@ -379,6 +382,100 @@ pub fn cap_elaborations(
     let mut out = Vec::new();
     walk(items, &mut map, &mut conflicted, &mut out);
     (map, out)
+}
+
+/// One root's own elaboration (`docs/TESTABILITY.md` §2 rule 4, SPEC §4.4):
+/// the qualified name of the root (`mod::name`, the name its Core function
+/// is lowered under) and the map its `provides` clause selects. A root with
+/// no clause elaborates to the empty map — the sys instantiation.
+pub struct RootElaboration {
+    pub root: String,
+    pub map: std::collections::BTreeMap<String, Type>,
+}
+
+/// The per-root elaborations of an item list. Roots that elaborate the same
+/// kind to different types are *not* a conflict here — each root keeps its
+/// own map, and the caller instantiates the expansion once per distinct map
+/// (`check.rs`). What is separated out is the within-root conflict (one
+/// clause naming a kind twice with different providers): such a root has no
+/// map of its own, and the caller falls back to [`cap_elaborations`], which
+/// reports it and elaborates the kind to nothing.
+pub fn root_elaborations(items: &[Item]) -> (Vec<RootElaboration>, Vec<Diagnostic>) {
+    fn walk(
+        items: &[Item],
+        module: &mut Vec<String>,
+        out: &mut Vec<RootElaboration>,
+        conflicts: &mut Vec<Diagnostic>,
+    ) {
+        for item in items {
+            match &item.kind {
+                ItemKind::Fn(decl) => {
+                    let root = decl.name.name == "main"
+                        || item.has_attr("test")
+                        || item.has_attr("export");
+                    if !root {
+                        continue;
+                    }
+                    let mut map = std::collections::BTreeMap::new();
+                    for entry in &decl.clauses.provides {
+                        let kind = entry.kind.name.clone();
+                        let provider = provider_type(entry);
+                        match map.get(&kind) {
+                            Some(existing)
+                                if crate::types::type_key(existing)
+                                    != crate::types::type_key(&provider) =>
+                            {
+                                conflicts.push(
+                                    Diagnostic::new(
+                                        ErrorCode::Capability,
+                                        entry.span,
+                                        format!(
+                                            "the root elaborates `Cap[{kind}]` twice, to `{}` and \
+                                             `{}`; a clause names each kind once",
+                                            crate::types::type_key(existing),
+                                            crate::types::type_key(&provider)
+                                        ),
+                                    )
+                                    .with_subcode("UNPROVIDED"),
+                                );
+                            }
+                            _ => {
+                                map.insert(kind, provider);
+                            }
+                        }
+                    }
+                    let name = if module.is_empty() {
+                        decl.name.name.clone()
+                    } else {
+                        format!("{}::{}", module.join("::"), decl.name.name)
+                    };
+                    out.push(RootElaboration { root: name, map });
+                }
+                ItemKind::Mod(m) => {
+                    if let Some(inner) = &m.items {
+                        module.push(m.name.name.clone());
+                        walk(inner, module, out, conflicts);
+                        module.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut conflicts = Vec::new();
+    walk(items, &mut Vec::new(), &mut out, &mut conflicts);
+    (out, conflicts)
+}
+
+/// A stable rendering of one instantiation map, for grouping and ordering
+/// roots by the map they select: `kind=type;kind=type`, kinds sorted (the
+/// map is a `BTreeMap`). The empty map renders empty — the sys instantiation.
+pub fn elaboration_key(map: &std::collections::BTreeMap<String, Type>) -> String {
+    map.iter()
+        .map(|(kind, provider)| format!("{kind}={}", crate::types::type_key(provider)))
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 /// A `#[bind(cap = "k")]` primitive needs a reachable `&Cap[k]` in

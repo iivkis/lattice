@@ -305,14 +305,16 @@ pub struct TypeTable {
     /// touched — and it is a `RefCell` because resolution happens behind `&self`
     /// in lowering, where the callee's type is already in hand.
     pub resolved_standard: std::cell::RefCell<BTreeSet<String>>,
-    /// `Cap[k]` elaboration for this expansion (`docs/TESTABILITY.md` §2,
-    /// SPEC §4.4): capability kind → the concrete provider type a root named
-    /// in `provides(k = P)`. Empty in the default (sys) instantiation, where
-    /// `Cap[k]` keeps its sealed token meaning. Computed from the expansion's
-    /// roots by `effects::cap_elaborations` and consulted through
-    /// [`TypeTable::elaborate`], so the checker, lowering and the content
-    /// hash all see the one concrete type the instantiation chose — never
-    /// the family name.
+    /// `Cap[k]` elaboration for this instantiation (`docs/TESTABILITY.md`
+    /// §2, SPEC §4.4): capability kind → the concrete provider type a root
+    /// named in `provides(k = P)`. Empty in the default (sys)
+    /// instantiation, where `Cap[k]` keeps its sealed token meaning. One
+    /// table per instantiation (per-root programs merge several, `check.rs`),
+    /// computed from the roots by `effects::cap_elaborations` /
+    /// `effects::root_elaborations` and consulted through
+    /// [`TypeTable::elaborate`], so the checker and lowering of that
+    /// instantiation see the one concrete type it chose — never the family
+    /// name. (The merged table's map is the union, for display consumers.)
     pub cap_elaboration: BTreeMap<String, Type>,
 }
 
