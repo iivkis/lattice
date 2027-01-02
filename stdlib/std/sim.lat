@@ -1778,13 +1778,16 @@ pub fn main() -> i64
     ///   provider serves the kind; a test that must tell the streams
     ///   apart asserts on the merged order, which is the order the
     ///   program actually wrote in.
-    /// * Capture covers the facade surface (`std::io` handles), not the
-    ///   `print!`/`println!` macros: those lower to the VM's builtin io
-    ///   write (`__lat_io_write`, the D-105 path) and bypass this trait
-    ///   in both instantiations — a program that prints only through the
-    ///   macro writes to the real stdout whatever provider it names.
-    ///   Routing the macro through the elaborated `&Cap[stdio]` is a
-    ///   separate compiler slice, recorded in D-119.
+    /// * The `print!`/`println!`/`eprint!`/`eprintln!` macros lower to
+    ///   this trait's `write_to` (descriptor 1 or 2) whenever an
+    ///   elaborated provider value is in scope — the `&Cap[stdio]`
+    ///   parameter under `provides(stdio = …)`, or a provider value held
+    ///   locally. Only a program with no reachable provider value (the
+    ///   sys instantiation's sealed token) takes the builtin write.
+    ///   A print inside a library function that holds no provider
+    ///   binding still takes the builtin — such a function cannot name
+    ///   `eff(stdio)` without a reachable `&Cap`, so in practice the
+    ///   macro's write follows the same reachability as the effect.
     #[derive(Free)]
     pub struct Capture {
         /// The scripted input, served in order from descriptor 0.

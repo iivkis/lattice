@@ -263,10 +263,30 @@ fn handler_keys(items: &[Item], types: &TypeTable) -> std::collections::BTreeSet
                 }
             }
         }
-        if receivers.is_empty() {
+        if receivers.is_empty() && !types.cap_elaboration.contains_key("stdio") {
             return;
         }
         crate::walk::visit_block(&f.body, &mut |e| {
+            // A `print!`/`println!` write lowers to the reachable
+            // elaborated provider's `Stdio::write_to` (see
+            // `lower::fmt_stdio_cap`); in the sys instantiation it stays
+            // the builtin write, which needs no handler body. The
+            // provider impl is demanded here because no method-call node
+            // names it — the macro is the only call site.
+            if let ExprKind::MacroCall { name, .. } = &e.kind {
+                if matches!(
+                    name.name.as_str(),
+                    "print" | "println" | "eprint" | "eprintln"
+                ) {
+                    if let Some(provider) = types.cap_elaboration.get("stdio") {
+                        let head = crate::types::head_name(provider);
+                        if let Some(sig) = types.impl_methods.get(&format!("{head}::write_to")) {
+                            out.insert(sig.symbol.clone());
+                        }
+                    }
+                }
+                return;
+            }
             let ExprKind::MethodCall { recv, name, .. } = &e.kind else {
                 return;
             };

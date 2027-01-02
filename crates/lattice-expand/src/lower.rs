@@ -15448,10 +15448,87 @@ impl<'a> Lowerer<'a> {
         } else {
             1
         };
-        let fd = self.const_operand(fd, path_type("i64", span));
-        self.fmt_void_call("__lat_io_write", vec![acc, fd], span);
+        // The write goes through the function's reachable `stdio`
+        // capability when there is one (a `&Cap[stdio]` parameter — the
+        // closed sys token or its elaborated provider — or a provider
+        // value held locally): the elaborated receiver's `Stdio::write_to`
+        // is the one door both instantiations share, so a program under
+        // `provides(stdio = …)` prints into its provider, not past it to
+        // the process stream (measured leak, DEVIATIONS D-119). Without a
+        // reachable provider value the builtin write stands.
+        if let Some((cap, head, cap_ty)) = self.fmt_stdio_cap() {
+            let fd = self.const_operand(fd, path_type("i32", span));
+            let bytes_ty = Type::new(
+                TypeKind::Borrow {
+                    lifetime: None,
+                    mutable: false,
+                    inner: Box::new(Type::new(
+                        TypeKind::Slice(Box::new(path_type("u8", span))),
+                        span,
+                    )),
+                },
+                span,
+            );
+            let bytes = self.emit(
+                Op::Call {
+                    target: CallTarget::Builtin("__lat_str_as_str".into()),
+                    nargs: 1,
+                },
+                vec![acc],
+                vec![],
+            );
+            self.annotate_call(bytes, vec![], vec![bytes_ty.clone()], BTreeMap::new());
+            let value = self.emit(
+                Op::Call {
+                    target: CallTarget::Builtin(head),
+                    nargs: 3,
+                },
+                vec![cap, fd, bytes],
+                vec![],
+            );
+            self.annotate_call(
+                value,
+                vec![cap_ty, path_type("i32", span), bytes_ty],
+                vec![path_type("i64", span)],
+                BTreeMap::new(),
+            );
+        } else {
+            let fd = self.const_operand(fd, path_type("i64", span));
+            self.fmt_void_call("__lat_io_write", vec![acc, fd], span);
+        }
         self.fmt_void_call("__lat_str_free", vec![acc], span);
         Ok(Typed::unit(span))
+    }
+
+    /// The reachable `stdio` capability for a `print!` write, if the
+    /// current scope holds one: a binding whose elaborated type carries a
+    /// `Stdio` trait `write_to` impl (the sealed sys token once its
+    /// handler is spliced, an elaborated `&mut Cap[stdio]` parameter, or a
+    /// provider value such as a local `Capture`). Innermost scope wins.
+    /// Returns the materialised receiver value, the impl's qualified
+    /// symbol (the call target, exactly as ordinary trait dispatch
+    /// emits it) and the elaborated receiver type for annotation.
+    fn fmt_stdio_cap(&mut self) -> Option<(ValueId, String, Type)> {
+        for scope in self.env.iter().rev() {
+            for bind in scope.values() {
+                let elaborated = self.table.elaborate(&bind.ty);
+                let head = head_name(&elaborated);
+                if head == "?" {
+                    continue;
+                }
+                if let Some(sig) = self.table.impl_methods.get(&format!("{head}::write_to")) {
+                    if sig.symbol.contains("@Stdio") {
+                        let value = self.materialise(&Typed {
+                            op: bind.op.clone(),
+                            ty: bind.ty.clone(),
+                            label: bind.label,
+                        });
+                        return Some((value, sig.symbol.clone(), elaborated));
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn fmt_new_string(&mut self, span: Span) -> ValueId {

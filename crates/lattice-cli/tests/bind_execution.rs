@@ -3694,3 +3694,129 @@ pub fn main(cap: &mut Cap[stdio]) -> i64 eff(stdio) cost(time <= 1000000, work <
     let native = Command::new(&exe).stdin(Stdio::null()).output().unwrap();
     assert_eq!(native.status.code(), Some(42), "native exit code");
 }
+
+/// D-119 print-macro slice: under `provides(stdio = …Capture)` the
+/// `println!`/`eprintln!` macros lower to the provider's
+/// `Stdio::write_to` (fd 1 and 2), so the text lands in the capture —
+/// 12 bytes of stdout line plus 10 of stderr line — and nothing reaches
+/// the host streams on either leg. Before the routing, the macros
+/// emitted the builtin io write and the capture stayed empty while the
+/// text leaked to real stdout (measured in D-119).
+#[test]
+fn print_macros_execute_over_sim_provider() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("print-macros-sim");
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"printmacrossim\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.lat"),
+        r#"use std::sim::stdio::capture_with;
+
+pub fn main() -> i64
+  provides(stdio = std::sim::stdio::Capture)
+  eff(stdio) cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let mut inp_bytes: own ByteBuf[1] = ByteBuf::new();
+  match inp_bytes.try_push(0u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  let mut cap = capture_with(inp_bytes.as_bytes());
+  inp_bytes.free();
+  println!("hello-probe");
+  eprintln!("err-probe");
+  let n = cap.written_len();
+  cap.free();
+  n as i64
+}
+"#,
+    )
+    .unwrap();
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "22", "VM leg");
+    assert!(
+        !run.stdout.contains("hello-probe"),
+        "VM leak: {}",
+        run.stdout
+    );
+
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(trace.matches("b1|").count(), 0, "trace:\n{trace}");
+
+    let exe = dir.join("printmacrossim_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(native.status.code(), Some(22), "native exit code");
+    assert!(native.stdout.is_empty(), "native leaked to stdout");
+    assert!(native.stderr.is_empty(), "native leaked to stderr");
+}
+
+/// The sys instantiation is unchanged: with only the sealed
+/// `&Cap[stdio]` token in scope there is no elaborated provider value,
+/// so the macros keep the builtin write to the process streams.
+#[test]
+fn print_macros_execute_over_sys_cap() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("print-macros-sys");
+    package(
+        &dir,
+        r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  println!("hello-probe");
+  42i64
+}
+"#,
+    );
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(&dir, &["run", manifest.to_str().unwrap()], &clang);
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert!(run.stdout.contains("hello-probe"), "VM leg: {}", run.stdout);
+    assert!(run.stdout.trim().ends_with("42"), "VM leg: {}", run.stdout);
+
+    let exe = dir.join("printmacrossys_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+    assert!(
+        String::from_utf8_lossy(&native.stdout).contains("hello-probe"),
+        "native leg lost the sys write"
+    );
+}
