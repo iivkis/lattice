@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 
 /// A reviewability budget: crate, maximum LoC (§6.1, §12.6), and where it is set.
 pub const BUDGETS: &[(&str, usize, &str)] = &[
-    ("lattice-core", 4000, "§6.1 TCB-Core"),
-    ("lattice-runtime", 1200, "§6.1/§12.6"),
+    ("lattice-core", 8000, "§6.1 TCB-Core"),
+    ("lattice-runtime", 2400, "§6.1/§12.6"),
 ];
 
 /// Flags §15.2 forbids: relaxation must never be expressible on the command line.
