@@ -40,6 +40,83 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
 
+/// Output capture for the `--serve` test daemon (see `serve` below): when a
+/// capture is installed on this thread, `outln!`/`errln!` append to it
+/// instead of writing the process streams, so a test harness can run the
+/// whole CLI in-process and read back exactly what a subprocess invocation
+/// would have printed. Inactive in normal use — the macros then write to
+/// the real streams, byte for byte as `println!` did.
+pub(crate) struct Capture {
+    pub out: Vec<u8>,
+    pub err: Vec<u8>,
+    /// The analysis-cache key for this request (`load` below), when the
+    /// harness supplied one.
+    pub cache_key: Option<String>,
+}
+
+thread_local! {
+    pub(crate) static CAPTURE: std::cell::RefCell<Option<Capture>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn emit_out(s: &str) {
+    let mut captured = false;
+    CAPTURE.with(|c| {
+        if let Some(cap) = &mut *c.borrow_mut() {
+            cap.out.extend_from_slice(s.as_bytes());
+            captured = true;
+        }
+    });
+    if !captured {
+        use std::io::Write;
+        let _ = std::io::stdout().lock().write_all(s.as_bytes());
+    }
+}
+
+pub(crate) fn emit_err(s: &str) {
+    let mut captured = false;
+    CAPTURE.with(|c| {
+        if let Some(cap) = &mut *c.borrow_mut() {
+            cap.err.extend_from_slice(s.as_bytes());
+            captured = true;
+        }
+    });
+    if !captured {
+        use std::io::Write;
+        let _ = std::io::stderr().lock().write_all(s.as_bytes());
+    }
+}
+
+macro_rules! outln {
+    () => {{
+        emit_out("\n")
+    }};
+    ($($a:tt)*) => {{
+        emit_out(&format!($($a)*));
+        emit_out("\n")
+    }};
+}
+macro_rules! errln {
+    () => {{
+        emit_err("\n")
+    }};
+    ($($a:tt)*) => {{
+        emit_err(&format!($($a)*));
+        emit_err("\n")
+    }};
+}
+macro_rules! out {
+    ($($a:tt)*) => {
+        emit_out(&format!($($a)*))
+    };
+}
+macro_rules! err {
+    ($($a:tt)*) => {
+        emit_err(&format!($($a)*))
+    };
+}
+
+
 /// Exit codes: 0 clean, 1 the program was rejected or a test failed, 2 the
 /// command line itself was wrong, 3 this build cannot answer (§15.2). The kind
 /// is carried by [`CliError`], never by a message's text.
@@ -62,26 +139,26 @@ fn run(argv: &[String]) -> i32 {
         .is_some_and(|arg| arg == "--version" || arg.starts_with("--version="))
     {
         if argv.len() == 1 && argv[0] == "--version" {
-            println!("lat {}", env!("CARGO_PKG_VERSION"));
+            outln!("lat {}", env!("CARGO_PKG_VERSION"));
             return OK;
         }
-        eprintln!("lat: --version is a meta-flag and takes no arguments");
+        errln!("lat: --version is a meta-flag and takes no arguments");
         return USAGE;
     }
     let args = match Args::parse(argv) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("{}", usage_error(&e));
+            errln!("{}", usage_error(&e));
             return USAGE;
         }
     };
     // §15.2: `lat --help --json` prints the machine inventory and exits 0.
     if args.flag("help") && args.flag("json") && args.command.is_empty() {
-        println!("{}", Args::inventory_json().compact());
+        outln!("{}", Args::inventory_json().compact());
         return OK;
     }
     if args.command.is_empty() || args.flag("help") {
-        print!("{}", Args::help_text());
+        out!("{}", Args::help_text());
         return if args.command.is_empty() && !args.flag("help") {
             USAGE
         } else {
@@ -89,7 +166,7 @@ fn run(argv: &[String]) -> i32 {
         };
     }
     if let Err(e) = args.validate() {
-        eprintln!("{e}");
+        errln!("{e}");
         return e.exit_code();
     }
     let result = match args.command.as_str() {
@@ -124,7 +201,7 @@ fn run(argv: &[String]) -> i32 {
             report_one(path, "", d, args.flag("json"))
         }
         Err(e) => {
-            eprintln!("{e}");
+            errln!("{e}");
             e.exit_code()
         }
     }
@@ -573,7 +650,7 @@ fn unverified_ffi(a: &pipeline::Analyzed) -> Option<String> {
 /// prints why and returns exit 3 (D-08).
 fn refuse_unverified_ffi(a: &pipeline::Analyzed, command: &str) -> Option<i32> {
     let why = unverified_ffi(a)?;
-    eprintln!("lat {command}: {why}; bound prototypes stay unverified (D-08)");
+    errln!("lat {command}: {why}; bound prototypes stay unverified (D-08)");
     Some(UNAVAILABLE)
 }
 
@@ -585,7 +662,7 @@ fn report(a: &pipeline::Analyzed, json: bool, first: bool) -> i32 {
             .iter()
             .map(|d| json_diagnostic(d, &a.path, &a.src))
             .collect::<Vec<_>>();
-        println!("{}", json_array(items).compact());
+        outln!("{}", json_array(items).compact());
     } else {
         let shown = if first {
             &a.diagnostics[..a.diagnostics.len().min(1)]
@@ -593,7 +670,7 @@ fn report(a: &pipeline::Analyzed, json: bool, first: bool) -> i32 {
             &a.diagnostics[..]
         };
         for d in shown {
-            println!("{}", cegss(d, &a.path, &a.src));
+            outln!("{}", cegss(d, &a.path, &a.src));
         }
     }
     if a.failed() {
@@ -626,12 +703,12 @@ fn report_diagnostic(d: &Diagnostic, json: bool) -> i32 {
 
 fn report_one(path: &str, src: &str, d: &Diagnostic, json: bool) -> i32 {
     if json {
-        println!(
+        outln!(
             "{}",
             json_array(vec![json_diagnostic(d, path, src)]).compact()
         );
     } else {
-        println!("{}", cegss(d, path, src));
+        outln!("{}", cegss(d, path, src));
     }
     REJECTED
 }
@@ -760,13 +837,13 @@ fn build_bundle(args: &Args) -> Result<i32, CliError> {
         return Err(io_error(&map_path, "write", &e));
     }
     if !args.flag("json") {
-        println!(
+        outln!(
             "wrote {out} ({} bytes, core #{}, lir #{})",
             bytes.len(),
             container.claim.canonical_hash,
             container.claim.lir_hash
         );
-        println!("wrote {map_path}");
+        outln!("wrote {map_path}");
     }
     Ok(OK)
 }
@@ -873,7 +950,7 @@ fn build_with(
                     return Ok(report_one(&a.path, &a.src, &d, false));
                 }
                 if !args.flag("quiet") {
-                    println!("wrote {header}");
+                    outln!("wrote {header}");
                 }
             }
             let map_path = instantiation_map_path(out);
@@ -887,10 +964,10 @@ fn build_with(
             }
             if !args.flag("quiet") {
                 match &artifacts.output {
-                    Some(p) => println!("wrote {p}"),
-                    None => print!("{}", artifacts.ir),
+                    Some(p) => outln!("wrote {p}"),
+                    None => out!("{}", artifacts.ir),
                 }
-                println!("wrote {map_path}");
+                outln!("wrote {map_path}");
             }
             Ok(OK)
         }
@@ -1152,12 +1229,12 @@ fn cmd_run(args: &Args) -> Result<i32, CliError> {
     if stats.is_some() {
         machine.finish_stats(started.elapsed());
         if let Some(stats) = machine.stats() {
-            eprint!("{}", stats.report());
+            err!("{}", stats.report());
         }
     }
     machine.finish_jit_stats();
     if let Some(stats) = machine.jit_stats() {
-        eprint!("{}", stats.report());
+        err!("{}", stats.report());
     }
     if let (Some(path), Some(recorder)) = (trace_path, &trace) {
         recorder.close();
@@ -1171,7 +1248,7 @@ fn cmd_run(args: &Args) -> Result<i32, CliError> {
             return Ok(report_one(&a.path, &a.src, &d, args.flag("json")));
         }
     }
-    // §12.2: the bytes a program wrote with `print!`/`println!`/`eprint!`
+    // §12.2: the bytes a program wrote with `out!`/`outln!`/`err!`
     // go to the real streams, in the order the program wrote them and before the
     // entry result line. Under `--json` stdout carries the report, so the
     // program's own stdout goes to stderr rather than corrupting it.
@@ -1208,10 +1285,10 @@ fn cmd_run(args: &Args) -> Result<i32, CliError> {
                 .collect::<Vec<_>>()
                 .join(", ");
             if !text.is_empty() {
-                println!("{text}");
+                outln!("{text}");
             }
             if let Some(tag) = outcome.pending {
-                println!("pending @{tag}");
+                outln!("pending @{tag}");
             }
             Ok(OK)
         }
@@ -1507,7 +1584,7 @@ fn cmd_test_acceptance(suite: &str, numbers: &[usize], json: bool) -> Result<i32
     for result in &results {
         if result.passed {
             if !json {
-                println!("ok      suite {:02}  {}", result.number, result.area);
+                outln!("ok      suite {:02}  {}", result.number, result.area);
             }
             continue;
         }
@@ -1519,19 +1596,19 @@ fn cmd_test_acceptance(suite: &str, numbers: &[usize], json: bool) -> Result<i32
             .with_subcode("SUITE_FAILED");
         failures.push(test_failure_json(&diagnostic, "acceptance", ""));
         if !json {
-            println!("FAILED  suite {:02}  {}", result.number, result.area);
-            eprint!("{}", result.output);
+            outln!("FAILED  suite {:02}  {}", result.number, result.area);
+            err!("{}", result.output);
         }
     }
     if json {
-        println!(
+        outln!(
             "{}",
             test_suite_json(suite, "acceptance", passed, failed, failures).compact()
         );
     } else if numbers.len() == 33 {
-        println!("\n{passed}/33 semantic suites passed, {failed} failed");
+        outln!("\n{passed}/33 semantic suites passed, {failed} failed");
     } else {
-        println!("\n{passed} passed, {failed} failed (suite {suite})");
+        outln!("\n{passed} passed, {failed} failed (suite {suite})");
     }
     Ok(if failed == 0 { OK } else { REJECTED })
 }
@@ -1937,7 +2014,7 @@ fn printed(bytes: &[u8]) -> String {
 /// Both executors: agreement is the verdict, disagreement is the diagnostic.
 ///
 /// Agreement covers the printed bytes, not only the returned value. The
-/// `print!` family is an assembly followed by one write (§12.2), so a runtime
+/// `out!` family is an assembly followed by one write (§12.2), so a runtime
 /// that rendered a number, a quote or an escape differently would otherwise be
 /// invisible: every test would pass in both executors while producing different
 /// output.
@@ -2052,7 +2129,7 @@ enum NativeRun {
         passed: bool,
         /// What the process returned — `exit 0`, `exit 1`, or that a signal ended it.
         detail: String,
-        /// Bytes the test wrote to its streams. The `print!` family is an
+        /// Bytes the test wrote to its streams. The `out!` family is an
         /// assembly plus one write (§12.2), so *what was printed* is part of what
         /// the two executors have to agree on, not an invisible side channel.
         stdout: Vec<u8>,
@@ -2402,7 +2479,7 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
                 .iter()
                 .map(|d| test_failure_json(d, &a.path, &a.src))
                 .collect();
-            println!(
+            outln!(
                 "{}",
                 test_suite_json(suite, backend.label(), 0, a.diagnostics.len(), failures).compact()
             );
@@ -2418,7 +2495,7 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
         Ok(st) => st,
         Err(d) => {
             if json {
-                println!(
+                outln!(
                     "{}",
                     test_suite_json(
                         suite,
@@ -2438,7 +2515,7 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
         Ok(rs) => rs,
         Err(d) => {
             if json {
-                println!(
+                outln!(
                     "{}",
                     test_suite_json(
                         suite,
@@ -2466,7 +2543,7 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
             a.path
         );
         if json {
-            println!(
+            outln!(
                 "{}",
                 test_suite_json(
                     suite,
@@ -2482,7 +2559,7 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
                 .compact()
             );
         }
-        eprintln!("lat test: {why}");
+        errln!("lat test: {why}");
         return Ok(UNAVAILABLE);
     }
     let selected: Vec<(usize, String)> = cases
@@ -2498,7 +2575,7 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
         Ok(value) => value,
         Err(d) => {
             if json {
-                println!(
+                outln!(
                     "{}",
                     test_suite_json(
                         suite,
@@ -2523,7 +2600,7 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
     };
     if let Some(note) = &native_note {
         if !json {
-            println!("native: {note}");
+            outln!("native: {note}");
         }
     }
     // `--backend native` asked for the native executor specifically, so its absence
@@ -2537,7 +2614,7 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
         )
         .with_subcode("NATIVE");
         if json {
-            println!(
+            outln!(
                 "{}",
                 test_suite_json(
                     suite,
@@ -2549,7 +2626,7 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
                 .compact()
             );
         } else {
-            println!("FAILED  ({} {})", d.code.code(), d.message);
+            outln!("FAILED  ({} {})", d.code.code(), d.message);
         }
         return Ok(REJECTED);
     }
@@ -2644,14 +2721,14 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
             Verdict::Pass { note } => {
                 passed += 1;
                 if !json {
-                    println!("ok      {name}{note}");
+                    outln!("ok      {name}{note}");
                 }
             }
             Verdict::Fail { diagnostic, line } => {
                 failed += 1;
                 failures.push(test_failure_json(&diagnostic, &a.path, &a.src));
                 if !json {
-                    println!("{line}");
+                    outln!("{line}");
                 }
             }
         }
@@ -2662,12 +2739,12 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
         other => other.label(),
     };
     if json {
-        println!(
+        outln!(
             "{}",
             test_suite_json(suite, effective, passed, failed, failures).compact()
         );
     } else {
-        println!(
+        outln!(
             "\n{} passed, {} failed, {} not selected (suite {suite}, backend {effective})",
             passed,
             failed,
@@ -2690,7 +2767,7 @@ fn cmd_view(args: &Args) -> Result<i32, CliError> {
         // Core is a distinct layer, not just the human signature summary. SSMF
         // rendering exposes its regions, operations and terminators while
         // keeping internal SSA ids stable and readable.
-        print!("{}", ssmf_view(&a.core));
+        out!("{}", ssmf_view(&a.core));
         return Ok(OK);
     }
     if args.flag("lir") {
@@ -2710,7 +2787,7 @@ fn cmd_view(args: &Args) -> Result<i32, CliError> {
                 .collect::<Vec<_>>()
                 .join(", ");
             let rs = f.rets.iter().map(lir_text).collect::<Vec<_>>().join(", ");
-            println!(
+            outln!(
                 "fn {}({}) -> {}  [{} regions]",
                 f.name,
                 ps,
@@ -2731,26 +2808,26 @@ fn cmd_view(args: &Args) -> Result<i32, CliError> {
                     .map(|(v, t)| format!("v{v}: {}", lir_text(t)))
                     .collect::<Vec<_>>()
                     .join(", ");
-                println!("  y{}({rp}):", region.id);
+                outln!("  y{}({rp}):", region.id);
                 for (index, instr) in region.instrs.iter().enumerate() {
                     match region.results.get(index).copied().flatten() {
-                        Some(dst) => println!("    v{dst} = {instr:?}"),
-                        None => println!("    {instr:?}"),
+                        Some(dst) => outln!("    v{dst} = {instr:?}"),
+                        None => outln!("    {instr:?}"),
                     }
                 }
-                println!("    -> {:?}", region.term);
+                outln!("    -> {:?}", region.term);
             }
         }
         // A template that nothing reached: there is no erased body to show, so
         // its declared signature is the honest answer (D-81). A template *with*
         // instances is already visible above, one line per instance.
         for line in &templates {
-            println!("{line}");
+            outln!("{line}");
         }
         return Ok(OK);
     }
     if args.flag("skel") {
-        print!("{}", ssmf_view(&a.core));
+        out!("{}", ssmf_view(&a.core));
         return Ok(OK);
     }
     // The human view: one line per function with its parameter and result
@@ -2763,7 +2840,7 @@ fn cmd_view(args: &Args) -> Result<i32, CliError> {
             .collect::<Vec<_>>()
             .join(", ");
         let rets = f.rets.iter().map(type_text).collect::<Vec<_>>().join(", ");
-        println!(
+        outln!(
             "fn {}({}) -> {}  [{} regions, kind {}]",
             f.name,
             params,
@@ -2817,9 +2894,9 @@ fn cmd_stats(args: &Args) -> Result<i32, CliError> {
         None => Stats::of_program(&a.core),
     };
     if args.flag("json") {
-        println!("{}", s.to_json().compact());
+        outln!("{}", s.to_json().compact());
     } else {
-        print!("{}", s.report());
+        out!("{}", s.report());
     }
     Ok(OK)
 }
@@ -2872,9 +2949,9 @@ fn cmd_mask(args: &Args) -> Result<i32, CliError> {
                 ),
             ),
         ]);
-        println!("{}", obj.compact());
+        outln!("{}", obj.compact());
     } else {
-        println!("{}", m.names().join(","));
+        outln!("{}", m.names().join(","));
     }
     Ok(OK)
 }
@@ -2890,7 +2967,7 @@ fn cmd_doc(args: &Args) -> Result<i32, CliError> {
     let entries = doc::extract(&ex.items, &a.src);
     let md = doc::to_markdown(&entries);
     match args.value("o") {
-        None => print!("{md}"),
+        None => out!("{md}"),
         Some(dir) => {
             std::fs::create_dir_all(dir).map_err(|e| format!("lat: cannot create `{dir}`: {e}"))?;
             let stem = std::path::Path::new(&a.path)
@@ -2900,7 +2977,7 @@ fn cmd_doc(args: &Args) -> Result<i32, CliError> {
             let out = std::path::Path::new(dir).join(format!("{stem}.md"));
             std::fs::write(&out, &md)
                 .map_err(|e| format!("lat: cannot write {}: {e}", out.display()))?;
-            println!("wrote {}", out.display());
+            outln!("wrote {}", out.display());
         }
     }
     Ok(OK)
@@ -3015,7 +3092,7 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
             // would change: "we did nothing" has a reason, and silence would
             // read as "the form is canonical".
             if !report.is_empty() {
-                print!("{report}");
+                out!("{report}");
             }
             // Only a change the mode is willing to make is a rejection: a
             // finding it has already refused to name (``blocked``) is reported
@@ -3045,10 +3122,10 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
             // A refusal is printed even though nothing was written: "we did not
             // touch it" has a reason, and silence would read as "it was already
             // in normal form".
-            print!("{report}");
+            out!("{report}");
             return Ok(OK);
         }
-        print!("{}", outcome.text);
+        out!("{}", outcome.text);
         return Ok(OK);
     }
     let formatted = format::format_source(&src);
@@ -3066,11 +3143,11 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
     if args.flag("write") {
         if formatted.text != src {
             std::fs::write(&path, &formatted.text).map_err(|e| io_error(&path, "write", &e))?;
-            println!("formatted {path}");
+            outln!("formatted {path}");
         }
         return Ok(OK);
     }
-    print!("{}", formatted.text);
+    out!("{}", formatted.text);
     Ok(OK)
 }
 
@@ -3087,7 +3164,7 @@ fn cmd_hash(args: &Args) -> Result<i32, CliError> {
             )));
         }
         for (name, value) in lattice_tool::audit::constants_table() {
-            println!("{name} = {value}");
+            outln!("{name} = {value}");
         }
         return Ok(OK);
     }
@@ -3103,7 +3180,7 @@ fn cmd_hash(args: &Args) -> Result<i32, CliError> {
         .collect();
     let Some(prev) = args.value("regression") else {
         for (name, hex) in &current {
-            println!("{name} #{hex}");
+            outln!("{name} #{hex}");
         }
         return Ok(OK);
     };
@@ -3128,21 +3205,21 @@ fn cmd_hash(args: &Args) -> Result<i32, CliError> {
         match want.get(name) {
             Some(w) if w == hex => {}
             Some(w) => {
-                println!("HASH_REGRESSION {name} #{w} -> #{hex}");
+                outln!("HASH_REGRESSION {name} #{w} -> #{hex}");
                 changed += 1;
             }
             None => {
-                println!("HASH_NEW {name} #{hex}");
+                outln!("HASH_NEW {name} #{hex}");
                 changed += 1;
             }
         }
     }
     for name in want.keys().filter(|n| !current.contains_key(*n)) {
-        println!("HASH_REMOVED {name}");
+        outln!("HASH_REMOVED {name}");
         changed += 1;
     }
     if changed == 0 {
-        println!("hashes stable: {} items", current.len());
+        outln!("hashes stable: {} items", current.len());
         Ok(OK)
     } else {
         Ok(REJECTED)
@@ -3238,30 +3315,30 @@ fn cmd_conformance(args: &Args) -> Result<i32, CliError> {
                 ),
             ),
         ]);
-        println!("{}", doc.compact());
+        outln!("{}", doc.compact());
     } else {
-        println!(
+        outln!(
             "conformance --op-matrix {matrix} --fp-mode {}: {} passed, {} failed",
             report.mode,
             report.passed(),
             report.failed()
         );
         if report.native_skipped.is_none() {
-            println!("LLVM: {} native cases compared", report.native_checked);
+            outln!("LLVM: {} native cases compared", report.native_checked);
         }
         for c in failures.iter().take(20) {
-            println!(
+            outln!(
                 "  FAIL {} {} {:?}: expected {}, got {}",
                 c.family, c.ty, c.operands, c.expected, c.actual
             );
         }
         for u in &unchecked {
-            println!("  unchecked: {u}");
+            outln!("  unchecked: {u}");
         }
-        println!("status: {status}");
+        outln!("status: {status}");
     }
     if code == UNAVAILABLE {
-        eprintln!(
+        errln!(
             "lat conformance: gate not claimed green; unchecked: {}",
             unchecked.join("; ")
         );
@@ -3331,20 +3408,20 @@ fn cmd_replay(args: &Args) -> Result<i32, CliError> {
     };
     match verdict {
         ReplayVerdict::Identical { records } => {
-            println!("replay identical over {records} records");
+            outln!("replay identical over {records} records");
             Ok(OK)
         }
         ReplayVerdict::VerifiedWithoutClaim { records } => {
-            eprintln!(
+            errln!(
                 "warning[E8003/LATR_TOO_OLD]: trace is version {}; version {LATR_VERSION} is required for a determinism claim",
                 recorded.declared_version
             );
-            println!("trace verified over {records} records; no determinism claim");
+            outln!("trace verified over {records} records; no determinism claim");
             Ok(OK)
         }
         ReplayVerdict::Diverged(d) => Ok(report_diagnostic(&d.diagnostic(), false)),
         ReplayVerdict::LengthMismatch { recorded, replayed } => {
-            eprintln!("replay length differs: {recorded} recorded, {replayed} replayed");
+            errln!("replay length differs: {recorded} recorded, {replayed} replayed");
             Ok(REJECTED)
         }
     }
@@ -3370,7 +3447,7 @@ fn cmd_verify_bundle(args: &Args) -> Result<i32, CliError> {
     };
     match lattice_vm::container::establish_trust(&container, trust) {
         Ok(by) => {
-            println!("{path}: bundle trust established ({by:?})");
+            outln!("{path}: bundle trust established ({by:?})");
             Ok(OK)
         }
         Err(d) => Ok(report_diagnostic(&d, false)),
@@ -3395,11 +3472,11 @@ fn cmd_mcp(args: &Args) -> Result<i32, CliError> {
             .positional
             .first()
             .ok_or_else(|| usage_error("`mcp --stats` needs a source file"))?;
-        println!("{}", mcp::stats_json(path)?.compact());
+        outln!("{}", mcp::stats_json(path)?.compact());
         return Ok(OK);
     }
     if let Some(src) = args.value("mask") {
-        println!("{}", mcp::mask_json(src)?.compact());
+        outln!("{}", mcp::mask_json(src)?.compact());
         return Ok(OK);
     }
     let stdin = std::io::stdin();
@@ -3472,9 +3549,9 @@ fn cmd_audit(args: &Args) -> Result<i32, CliError> {
         }
     }
     if args.flag("json") {
-        println!("{}", report.to_json().compact());
+        outln!("{}", report.to_json().compact());
     } else {
-        print!("{}", report.report());
+        out!("{}", report.report());
     }
     Ok(if report.passed() { OK } else { REJECTED })
 }
@@ -3569,7 +3646,7 @@ mod tests {
         }
     }
 
-    /// Same verdict, different bytes: the `print!` family (§12.2) makes output a
+    /// Same verdict, different bytes: the `out!` family (§12.2) makes output a
     /// first-class part of the answer, so two executors that both return `true`
     /// while printing different text are a divergence, not a pass.
     #[test]
