@@ -379,3 +379,158 @@ pub fn drop_mem_par(m: own Mem) -> i64
         .expect("lat check");
     assert_eq!(o.status.code(), Some(0), "check: {}", output_text(&o));
 }
+
+/// A trait method called on a generic library type (`BufReader[Stdin]`
+/// reached only through its inherent `new`/`into_inner` keys) must link
+/// the trait impl that supplies it. Before the fix the impl block was
+/// never spliced: trait dispatch resolved against the signature table,
+/// the call named `BufReader::read` with no body behind it, and erasure
+/// met the uninstantiated generic `fill` (`E5006` enum constructor with
+/// no closed layout) on both legs. The inherent-method landing now
+/// chases the owner's declaration, whose `impls_for` sweep brings the
+/// trait impls with it.
+#[test]
+fn a_trait_impl_on_a_generic_library_type_is_linked() {
+    let src = r#"use std::io::BufReader;
+use std::io::StdioErr;
+use std::io::stdin;
+use std::sim::stdio::capture_with;
+
+pub fn main() -> i64
+  provides(stdio = std::sim::stdio::Capture)
+  eff(stdio) cost(time <= 1000000, work <= 1000000, mem <= 1000000)
+{
+  let mut inp_bytes: own ByteBuf[3] = ByteBuf::new();
+  match inp_bytes.try_push(97u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  match inp_bytes.try_push(98u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  match inp_bytes.try_push(99u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  let mut cap = capture_with(inp_bytes.as_bytes());
+  inp_bytes.free();
+  let inp = stdin();
+  let mut br: own BufReader[Stdin] = BufReader::new(inp);
+  let mut dst: own ByteBuf[4] = ByteBuf::new();
+  match dst.try_push(0u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  match dst.try_push(0u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  match dst.try_push(0u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  match dst.try_push(0u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  let view = dst.as_mut_bytes();
+  let mut br_view = &mut br;
+  let mut n: u64 = 0u64;
+  match br_view.read(view, &mut cap) {
+    Result::Ok(c) => { n = c; }
+    Result::Err(_) => { n = 98u64; }
+    _ => { n = 96u64; }
+  }
+  dst.free();
+  let back = br.into_inner();
+  back.free();
+  cap.free();
+  if n == 3u64 { 42i64 } else { -1i64 }
+}
+"#;
+    assert_eq!(returned("bufreader_trait_read", src), 42);
+    assert_eq!(
+        native("bufreader_trait_read", src),
+        42,
+        "VM and native must agree on the trait-dispatched read"
+    );
+}
+
+/// The buffered readers and writers over a simulated stdio provider:
+/// `read_line` and the `Lines` iterator on the way in (the second line
+/// is the tell — it only arrives if the reader's position survives the
+/// `&mut` projection call inside `next_line` on the VM), and the
+/// trait `Write` + `flush` + `close` on the way out (`close` lives in
+/// the `W: Write + Free` impl block, which a bounds-blind impl dedupe
+/// used to collapse into the `W: Write` block).
+#[test]
+fn buffered_streams_execute_on_both_legs() {
+    let src = r#"use std::io::BufReader;
+use std::io::BufWriter;
+use std::io::stdin;
+use std::io::stdout;
+use std::sim::stdio::capture_with;
+
+pub fn main() -> i64
+  provides(stdio = std::sim::stdio::Capture)
+  eff(stdio) cost(time <= 1000000, work <= 1000000, mem <= 1000000)
+{
+  let mut inp_bytes: own ByteBuf[6] = ByteBuf::new();
+  match inp_bytes.try_push(97u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  match inp_bytes.try_push(98u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  match inp_bytes.try_push(10u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  match inp_bytes.try_push(99u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  match inp_bytes.try_push(100u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  match inp_bytes.try_push(10u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  let mut cap = capture_with(inp_bytes.as_bytes());
+  inp_bytes.free();
+  let mut ok: bool = true;
+  let inp = stdin();
+  let mut br: own BufReader[Stdin] = BufReader::new(inp);
+  let mut s1 = String::new();
+  let mut br_view = &mut br;
+  match br_view.read_line(&mut s1, &mut cap) {
+    Result::Ok(n) => { if n != 3u64 { ok = false; } }
+    Result::Err(_) => { ok = false; }
+    _ => { ok = false; }
+  }
+  if s1.len() != 3u64 { ok = false; }
+  s1.free();
+  let mut ls = br.lines();
+  match ls.next_line(&mut cap) {
+    Option::Some(Result::Ok(s2)) => {
+      if s2.len() != 3u64 { ok = false; }
+      s2.free();
+    }
+    Option::Some(Result::Err(_)) => { ok = false; }
+    Option::None => { ok = false; }
+    _ => { ok = false; }
+  }
+  match ls.next_line(&mut cap) {
+    Option::Some(Result::Ok(s3)) => {
+      if s3.len() != 0u64 { ok = false; }
+      s3.free();
+    }
+    Option::Some(Result::Err(_)) => { ok = false; }
+    Option::None => {}
+    _ => { ok = false; }
+  }
+  let br2 = ls.into_reader();
+  let back = br2.into_inner();
+  back.free();
+  let mut bw: own BufWriter[Stdout] = BufWriter::new(stdout());
+  let mut msg: own ByteBuf[2] = ByteBuf::new();
+  match msg.try_push(104u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  match msg.try_push(105u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  let mut bw_view = &mut bw;
+  match bw_view.write(msg.as_bytes(), &mut cap) {
+    Result::Ok(n) => { if n != 2u64 { ok = false; } }
+    Result::Err(_) => { ok = false; }
+    _ => { ok = false; }
+  }
+  if cap.written_len() != 0u64 { ok = false; }
+  match bw.flush(&mut cap) {
+    Result::Ok(_) => {}
+    Result::Err(_) => { ok = false; }
+    _ => { ok = false; }
+  }
+  if cap.written_len() != 2u64 { ok = false; }
+  if cap.written_byte(0u64) != 104u8 { ok = false; }
+  if cap.written_byte(1u64) != 105u8 { ok = false; }
+  msg.free();
+  match bw.close(&mut cap) {
+    Result::Ok(_) => {}
+    Result::Err(_) => { ok = false; }
+    _ => { ok = false; }
+  }
+  cap.free();
+  if ok { 42i64 } else { -1i64 }
+}
+"#;
+    assert_eq!(returned("buffered_streams", src), 42);
+    assert_eq!(
+        native("buffered_streams", src),
+        42,
+        "VM and native must agree on the buffered streams"
+    );
+}

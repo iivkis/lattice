@@ -1300,15 +1300,19 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
                 // lowered under that qualified name (D-45).
                 let owner = lattice_expand_head(&imp.self_ty);
                 // `impl Trait[Arg] for T` may repeat a method name per `Arg`
-                // (`From[E]`), so the symbol carries the argument head.
-                let arg = imp
-                    .trait_ref
-                    .as_ref()
-                    .and_then(|(_, args, _)| args.first())
-                    .and_then(|a| match a {
-                        lattice_ast::surface::TypeArg::Type(t) => Some(lattice_expand_head(t)),
-                        _ => None,
-                    });
+                // (`From[E]`), so the symbol carries the argument head; a
+                // non-generic trait has no argument, so the trait name
+                // itself is the suffix (types.rs keeps the same rule) —
+                // otherwise a trait method and an inherent method of the
+                // same name lower to one symbol and collide.
+                let arg = imp.trait_ref.as_ref().and_then(|(path, args, _)| {
+                    args.first()
+                        .and_then(|a| match a {
+                            lattice_ast::surface::TypeArg::Type(t) => Some(lattice_expand_head(t)),
+                            _ => None,
+                        })
+                        .or_else(|| path.segments.last().map(|s| s.name.clone()))
+                });
                 for it in &imp.items {
                     if let lattice_ast::surface::ImplItem::Fn(decl) = it {
                         let qualified = match &arg {

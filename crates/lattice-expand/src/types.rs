@@ -948,14 +948,22 @@ impl TypeTable {
                             }
                         }
                     }
-                    let arg = imp
-                        .trait_ref
-                        .as_ref()
-                        .and_then(|(_, args, _)| args.first())
-                        .and_then(|a| match a {
-                            TypeArg::Type(t) => Some(head_name(t)),
-                            _ => None,
-                        });
+                    let arg = imp.trait_ref.as_ref().and_then(|(path, args, _)| {
+                        // `impl Trait[Arg] for T` methods carry the argument
+                        // head as a symbol suffix (`From[E]`); a non-generic
+                        // trait has no argument, so the trait name itself is
+                        // the suffix — otherwise a trait method and an
+                        // inherent method of the same name on the same type
+                        // (`Stdin::read` inherent and `Read::read` for
+                        // `Stdin`) lower to one symbol and collide as
+                        // duplicate definitions.
+                        args.first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(head_name(t)),
+                                _ => None,
+                            })
+                            .or_else(|| path.segments.last().map(|s| s.name.clone()))
+                    });
                     for item in &imp.items {
                         if let ImplItem::Fn(f) = item {
                             let mut generics = imp.generics.clone();
@@ -1164,10 +1172,42 @@ impl TypeTable {
         let elaborated = self.elaborate(recv);
         let owner = head_name(&elaborated);
         let key = format!("{owner}::{name}");
-        self.functions
+        let sig = self
+            .functions
             .get(&qualified(module, &key))
             .or_else(|| self.functions.get(&key))
-            .or_else(|| self.impl_methods.get(&key))
+            .or_else(|| self.impl_methods.get(&key));
+        // A resolved standard method is a body the caller's program needs
+        // to run, exactly as a consulted free function is (`standard_key`):
+        // record its symbol so the linking pass splices the impl that
+        // supplies it. Without this a trait-method call on a library type
+        // (`br.read(..)` on `std::io::BufReader`) checked against the
+        // signature table but the impl block was never linked — the call
+        // named a function no executor had. Trait symbols carry their
+        // `@Trait` suffix; the splice strips it when matching impl items.
+        // A derived method (`free` from `#[derive(Free)]`) is exempt: its
+        // body is generated from the type's own declaration once that
+        // splices, and recording it would demand a body no item holds.
+        if let Some(sig) = sig {
+            let derived = sig
+                .symbol
+                .rsplit('@')
+                .next()
+                .filter(|_| sig.symbol.contains('@'))
+                .is_some_and(|trait_name| {
+                    self.has_derived_impl(trait_name, &elaborated, module)
+                        || self.derived_impls.iter().any(|(t, k)| {
+                            t == trait_name
+                                && (k == &owner || k.rsplit("::").next() == Some(owner.as_str()))
+                        })
+                });
+            if !derived && (sig.symbol.starts_with("std::") || sig.symbol.starts_with("core::")) {
+                self.resolved_standard
+                    .borrow_mut()
+                    .insert(sig.symbol.clone());
+            }
+        }
+        sig
     }
 
     /// `ty` with every elaborated `Cap[k]` replaced by the provider type

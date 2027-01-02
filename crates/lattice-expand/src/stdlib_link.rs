@@ -207,6 +207,12 @@ fn find_impl_method(
 ) -> Option<(Vec<String>, Item)> {
     use lattice_ast::surface::ImplItem;
     let (method, owner_path) = path.split_last()?;
+    // A trait method's demand key is its qualified symbol, which carries
+    // the `@Trait` suffix since trait and inherent methods of one name
+    // must not share a symbol (`Stdin::read` vs `Read::read` for
+    // `Stdin`); the source method name never contains `@`, so the
+    // suffix is stripped before matching impl items.
+    let method = method.split('@').next().unwrap_or(method.as_str());
     let (type_name, dirs) = owner_path.split_last()?;
     let mut scope = items;
     for step in dirs {
@@ -404,6 +410,27 @@ pub fn splice(items: &mut Vec<Item>, keys: &BTreeSet<String>) -> Vec<String> {
                             decl.kind,
                             ItemKind::TypeAlias(_) | ItemKind::Struct(_) | ItemKind::Enum(_)
                         ) {
+                            pending.push((found, decl));
+                        }
+                    }
+                }
+                // The owner's own declaration is a dependency of the same
+                // kind: `named_type_paths` walks method signatures, which
+                // spell `Self`, never the owner by name, so a type reached
+                // only through a method key (`BufReader::new`) never chased
+                // its declaration — and with it the `impls_for` chase in
+                // `splice_pending` never landed the owner's *trait* impls.
+                // A trait-dispatch call on the type (`br.read(..)`) then
+                // named a function no spliced body supplied, the generic
+                // inherent bodies that called it were never instantiated,
+                // and erasure met them uninstantiated (E5006 in `fill`).
+                // Landing the declaration next to its impl puts method-key
+                // and type-name arrivals on the same footing.
+                if let Some(type_name) = type_at.last() {
+                    if let Some((found, decl)) =
+                        find_scoped(file, &scope, std::slice::from_ref(type_name))
+                    {
+                        if matches!(decl.kind, ItemKind::Struct(_) | ItemKind::Enum(_)) {
                             pending.push((found, decl));
                         }
                     }
@@ -616,7 +643,15 @@ fn same_bind_block(a: &Item, b: &Item) -> bool {
 fn same_impl(a: &Item, b: &Item) -> bool {
     match (&a.kind, &b.kind) {
         (ItemKind::Impl(x), ItemKind::Impl(y)) => {
+            // The generics are part of the identity: `impl[W: Write]
+            // BufWriter[W]` and `impl[W: Write + Free] BufWriter[W]` share
+            // self type and (absent) trait, but they are different blocks
+            // carrying different methods (`close`/`free` live in the
+            // bounded one) — collapsing them stranded those methods
+            // downstream (`BufWriter::close` unknown, `BufReader::free`
+            // likewise).
             x.self_ty.describe() == y.self_ty.describe()
+                && x.generics == y.generics
                 && x.trait_ref.as_ref().map(|(p, _, _)| p.text())
                     == y.trait_ref.as_ref().map(|(p, _, _)| p.text())
         }

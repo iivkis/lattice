@@ -7799,3 +7799,67 @@ native −11 → 42. Регрессии — оба `read_dir`-теста в
 derive у `PathBuf` записан в заголовке `fs.lat` и здесь не
 дублируется: `Clone` ждёт `String::clone`, `Serialize` — traversal
 на String-полях (отдельные дыры, не splice).
+
+## D-128 — trait-impl generic-владельца не пересекал splice при приходе по inherent-ключу — **закрыто** (2027-01-02: измерено при посадке generic-слоя `std::io`)
+
+`br.read(..)` на downstream-`BufReader[Stdin]` проходил проверку по
+таблице сигнатур, но тело `impl Read for BufReader[R]` в программу не
+попадало: тип приходил только inherent-ключами (`new`/`into_inner`),
+а ветка inherent-ключа в `stdlib_link::splice` приземляла один
+impl-блок и гнала чєйз только по его прямым вызовам и именованным
+типам из тел методов — `Self` в чєйзе не фигурировал, декларация
+структуры не splice'илась, а с ней и проход `impls_for`, который
+приземляет impl'ы типа целиком. Диспетчеризация по трейту понижалась
+в голый вызов `BufReader::read` без тела; моно не инстанцировала
+generic `fill`, и erasure встречал его неинстанцированным
+(`E5006`, enum constructor без закрытого layout, обе ноги).
+Лечение с обеих сторон чєйна: inherent/trait-ветка splice теперь
+кладёт декларацию владельца в pending — `splice_pending` приземляет
+структуру тем же путём, что и приход по имени типа, и её
+`impls_for`-проход приносит trait-impl'ы; консультирование
+стандартного метода записывает спрос (`types::method` и
+fallthrough в `lower::method_signature`, с освобождением derived).
+Регрессия — `stdlib_link::a_trait_impl_on_a_generic_library_type_is_linked`
+(VM+native; до фикса обе ноги `E5006` в `fill`).
+
+## D-129 — `&mut`-метод на проекции поля терял запись на VM — **закрыто** (2027-01-02: измерено при посадке `std::io::Lines`)
+
+`w.c.bump()` дважды подряд возвращал 1 вместо 2 на VM: вторая
+вызов читал поле так, будто первого не было, а native печатал 42.
+Проекция поля — копия агрегата; writeback'и калибруемого обновляли
+слот приёмника, но родительский агрегат держал старые байты поля —
+мутация испарялась ровно между ногами (родственник D-122, но через
+проекцию, а не через регион). В `std::io` та же форма — позиция
+`BufReader` сквозь `self.reader.read_line(..)` в `Lines::next_line`:
+вторая строка отдавала `None`. Лечение в понижении: после вызова
+`&mut`-метода на цепочке полей приёмник уезжает обратно в своё
+место (`Op::FieldSet`-пересборка наружу + rebind корня — та же форма,
+что у place-assign) — `store_back_borrowed_receiver` в `lower.rs`,
+вызывается из сигнатурного пути и из trait-fallthrough. Регрессии —
+`places::mut_method_on_a_field_projection_writes_back` и
+`..._mut_method_through_a_field_of_self_writes_back` (VM+native;
+до фикса VM печатала 1).
+
+## D-130 — дедуп splice'а считал impl-блоки с разными bounds одним — **закрыто** (2027-01-02: измерено при посадке `BufWriter::close`)
+
+`impl[W: Write] BufWriter[W]` и `impl[W: Write + Free] BufWriter[W]`
+делят self-тип и отсутствие трейта, и `same_impl` в `stdlib_link.rs`
+сравнивал только их: второй блок (а с ним `close`/`free`) молча
+отбрасывался как «уже залинковано». Downstream `bw.close(..)` не
+находил метода вовсе (та же причина, почему `BufReader::free` был
+невидим вызывающему). Лечение: generics, включая bounds, — часть
+идентичности impl-блока. Регрессия — в составе
+`stdlib_link::buffered_streams_execute_on_both_legs` (close на
+обеих ногах) и `bind_execution::stdio_buffers_execute_over_sys`.
+
+## D-131 — номинальный `close` уходил в intrinsic `Free` агрегата — **закрыто** (2027-01-02: измерено при посадке `BufWriter::close`)
+
+Сигнатурная диспетчеризация пропускала имена `free|close|drop`
+целиком (с освобождением только для `free` через `custom_free`):
+свой `close` номинального типа понижался в голый `Op::Free` по
+агрегату — VM трапилась `free of a non-pointer`, native получал
+невалидный IR (`getelementptr` по `i8` вместо `ptr`). Intrinsic
+нужен только указательным контейнерам (`String`/`Vec`/буферы
+отвечают своими понижениями ниже); лечение — `custom_close` по
+образцу `custom_free`: номинальный struct-приёмник с сигнатурой
+идёт обычным методом. Регрессии — те же два теста, что у D-130.

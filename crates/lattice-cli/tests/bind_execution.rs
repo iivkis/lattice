@@ -3595,3 +3595,102 @@ pub fn main(cap: &mut Cap[fs]) -> i64
     let native = Command::new(&exe).output().unwrap();
     assert_eq!(native.status.code(), Some(42), "native exit code");
 }
+
+/// The buffered layer over the sealed sys handler: a `BufReader` over
+/// `Stdin` answers EOF (`Ok(0)`) through the trait `read`, and a
+/// `BufWriter` over `Stderr` holds its bytes until `flush` crosses the
+/// write bind once, after which `close` flushes nothing more. The VM
+/// leg runs with null stdin, so the read is EOF by construction; the
+/// trace must show exactly the fill read and the flush write crossing.
+#[test]
+fn stdio_buffers_execute_over_sys() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("stdio-buffers-sys");
+    package(
+        &dir,
+        r#"use std::io::BufReader;
+use std::io::BufWriter;
+use std::io::stderr;
+use std::io::stdin;
+
+pub fn main(cap: &mut Cap[stdio]) -> i64 eff(stdio) cost(time <= 1000000, work <= 1000000, mem <= 1000000) {
+    let mut ok: bool = true;
+    let inp = stdin();
+    let mut br: own BufReader[Stdin] = BufReader::new(inp);
+    let mut dst: own ByteBuf[4] = ByteBuf::new();
+    match dst.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+    match dst.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+    match dst.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+    match dst.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+    let view = dst.as_mut_bytes();
+    let mut br_view = &mut br;
+    match br_view.read(view, cap) {
+        Ok(n) => { if n != 0u64 { ok = false; } }
+        Err(_) => { ok = false; }
+        _ => { ok = false; }
+    }
+    dst.free();
+    let back = br.into_inner();
+    back.free();
+    let mut bw: own BufWriter[Stderr] = BufWriter::new(stderr());
+    let mut msg: own ByteBuf[2] = ByteBuf::new();
+    match msg.try_push(111u8) { Ok(_) => {} Err(_) => {} }
+    match msg.try_push(107u8) { Ok(_) => {} Err(_) => {} }
+    let mut bw_view = &mut bw;
+    match bw_view.write(msg.as_bytes(), cap) {
+        Ok(n) => { if n != 2u64 { ok = false; } }
+        Err(_) => { ok = false; }
+        _ => { ok = false; }
+    }
+    match bw.flush(cap) {
+        Ok(_) => {}
+        Err(_) => { ok = false; }
+        _ => { ok = false; }
+    }
+    msg.free();
+    match bw.close(cap) {
+        Ok(_) => {}
+        Err(_) => { ok = false; }
+        _ => { ok = false; }
+    }
+    if ok { 42i64 } else { -1i64 }
+}
+"#,
+    );
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(trace.matches("b1|").count(), 2, "trace:\n{trace}");
+    assert!(trace.contains("b1|stdio_read|"), "trace:\n{trace}");
+    assert!(trace.contains("b1|stdio_write|"), "trace:\n{trace}");
+
+    let exe = dir.join("stdiobuffers_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}

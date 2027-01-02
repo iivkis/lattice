@@ -2969,14 +2969,26 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             // multi-return calls already use this path; the aggregate flag is
             // what makes the reduced case explicit instead of guessing from a
             // scalar LIR type.
-            let internal_aggregate = export_name.is_none()
-                && e.internal_returns.get(target).is_some_and(|signature| {
-                    matches!(signature.as_slice(), [LirTy::Struct { .. }])
-                });
-            let flattened_aggregate =
-                export_return.is_none() && (internal_aggregate || *aggregate || rets.len() > 1);
+            let sig_rets = e.internal_returns.get(target).cloned().unwrap_or_default();
+            let internal_aggregate =
+                export_name.is_none() && matches!(sig_rets.as_slice(), [LirTy::Struct { .. }]);
+            // Erasure drops an aggregate return from the call's own `rets`
+            // (it travels through the hidden result pointer), so a call to a
+            // struct-returning generic instance — a constructor rewritten
+            // at instantiation, whose call-site annotation still names the
+            // template type — arrives with `rets` empty while the callee
+            // signature is `[Struct]`. The signature is then the only place
+            // the aggregate survives; use it for the result layout and the
+            // slot typing below (which indexes the first return type).
+            let effective_rets: &[LirTy] = if rets.is_empty() && internal_aggregate {
+                &sig_rets
+            } else {
+                rets
+            };
+            let flattened_aggregate = export_return.is_none()
+                && (internal_aggregate || *aggregate || effective_rets.len() > 1);
             let result_slots = if flattened_aggregate {
-                let Some(layout) = multi_return_layout(rets) else {
+                let Some(layout) = multi_return_layout(effective_rets) else {
                     e.fail("aggregate call has no computable result layout");
                     return;
                 };
@@ -3099,7 +3111,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 ));
                 if let Some(dst) = dst {
                     if internal_aggregate {
-                        e.types.insert(dst, rets[0].clone());
+                        e.types.insert(dst, effective_rets[0].clone());
                     } else {
                         e.types.insert(
                             dst,

@@ -520,6 +520,38 @@ fn complete_args(
         }
         actual_index += 1;
     }
+    // A method's receiver is the one formal the FnSignature spells as a
+    // bare `self` (no type to infer from), yet it is where the impl's
+    // generics live: `impl[R] Read for BR[R]` records a trait call's
+    // receiver argument under "Self", never under `R`, and the call
+    // signature's receiver actual is the unresolved `?` — so the call
+    // (`r.read(..)` with `r: &mut BR[Stdin]`) stayed an uninstantiated
+    // template (the VM reached an unreachable, native emitted the
+    // template into the caller). The template CoreFn's own params carry
+    // the self type (`&mut BR[R]`); infer the impl generics from it
+    // against the call's actual receiver — the recorded "Self" argument
+    // when the actual is `?` (insert-only, so a call-site argument
+    // already recorded always wins).
+    for (param, actual) in template.function.params.iter().zip(&signature.params) {
+        let unresolved = matches!(
+            &actual.kind,
+            TypeKind::Path { path, args } if args.is_empty()
+                && path.segments.len() == 1
+                && path.segments[0].name == "?"
+        );
+        let self_actual = if unresolved {
+            match args.get("Self") {
+                Some(TypeArg::Type(t)) => Some(t.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match &self_actual {
+            Some(t) => infer_types(&param.ty, t, &names, args),
+            None => infer_types(&param.ty, actual, &names, args),
+        }
+    }
     if signature.params.is_empty() {
         for (formal, actual) in template.signature.params.iter().zip(&signature.rets) {
             if let Some(formal) = formal.ty() {

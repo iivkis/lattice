@@ -1061,3 +1061,64 @@ pub fn main(cap: &Cap[stdio]) -> i64
 "#;
     vm_and_native("wb_in_arm", src, "42\n");
 }
+
+/// A `&mut` method called on a field projection mutated a *copy* of the
+/// aggregate on the VM: the callee's writebacks updated the receiver slot,
+/// but the parent still held the old field bytes, so the next call read the
+/// pre-call value again (printed `1` on the VM, `42` native). Lowering now
+/// stores the updated receiver back into its place (`Op::FieldSet` rebuild
+/// + root rebind, the place-assign shape), so both legs agree.
+#[test]
+fn mut_method_on_a_field_projection_writes_back() {
+    let src = r#"pub struct Counter { n: u64 }
+impl Counter {
+  fn bump(&mut self) -> u64 eff() cost(time <= 8, work <= 8, mem = 0) {
+    self.n = self.n + 1u64;
+    self.n
+  }
+}
+pub struct Wrap { c: own Counter }
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 256, work <= 256, mem <= 256)
+{
+  let mut w = Wrap { c: Counter { n: 0u64 } };
+  let a = w.c.bump();
+  let b = w.c.bump();
+  println!("{}", if a == 1u64 && b == 2u64 { 42i64 } else { b as i64 });
+  0
+}
+"#;
+    vm_and_native("wb_projection_direct", src, "42\n");
+}
+
+/// The same shape one level in: a `&mut self` method whose body calls a
+/// `&mut` method on a field (`self.c.bump()`). This is the form
+/// `Lines::next_line` takes over its reader in `std::io` — without the
+/// write-back the reader's position reset between lines on the VM.
+#[test]
+fn mut_method_through_a_field_of_self_writes_back() {
+    let src = r#"pub struct Counter { n: u64 }
+impl Counter {
+  fn bump(&mut self) -> u64 eff() cost(time <= 8, work <= 8, mem = 0) {
+    self.n = self.n + 1u64;
+    self.n
+  }
+}
+pub struct Wrap { c: own Counter }
+impl Wrap {
+  fn bump(&mut self) -> u64 eff() cost(time <= 16, work <= 16, mem = 0) {
+    self.c.bump()
+  }
+}
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 256, work <= 256, mem <= 256)
+{
+  let mut w = Wrap { c: Counter { n: 0u64 } };
+  let a = w.bump();
+  let b = w.bump();
+  println!("{}", if a == 1u64 && b == 2u64 { 42i64 } else { b as i64 });
+  0
+}
+"#;
+    vm_and_native("wb_projection_self", src, "42\n");
+}

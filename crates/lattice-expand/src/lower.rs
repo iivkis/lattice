@@ -17884,6 +17884,35 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+        // Trait dispatch resolved through the trait declaration names no
+        // impl body: a concrete receiver (`br.read(..)` on a
+        // `BufReader[Stdin]`) executes the impl's own function, whose
+        // block the linking pass must splice — record its symbol as a
+        // demand, as `types::method` does for inherent calls (trait
+        // dispatch bypasses that funnel). A generic receiver (`R::read`
+        // inside `read_to_end[R]`) has no entry and records nothing; a
+        // derived impl's body is generated from the type's declaration
+        // and its `@Trait` demand would name no item, so it is skipped
+        // by the same suffix check `types::method` applies.
+        if let Some(sig) = self.table.impl_methods.get(&format!("{head}::{name}")) {
+            let derived = sig
+                .symbol
+                .rsplit('@')
+                .next()
+                .filter(|_| sig.symbol.contains('@'))
+                .is_some_and(|trait_name| {
+                    self.table.derived_impls.iter().any(|(t, k)| {
+                        t == trait_name
+                            && (k == &head || k.rsplit("::").next() == Some(head.as_str()))
+                    })
+                });
+            if !derived && (sig.symbol.starts_with("std::") || sig.symbol.starts_with("core::")) {
+                self.table
+                    .resolved_standard
+                    .borrow_mut()
+                    .insert(sig.symbol.clone());
+            }
+        }
         None
     }
 
@@ -17930,6 +17959,131 @@ impl<'a> Lowerer<'a> {
             }
             _ => None,
         }
+    }
+
+    /// Store a mutated `&mut` receiver back into the place it was borrowed
+    /// from (`w.c.bump()`, `self.reader.read_line(..)`).
+    ///
+    /// A field projection is a *copy* of the aggregate on the VM (and a
+    /// materialised slot at LIR): the callee's `&mut` writebacks update the
+    /// receiver slot, but the parent aggregate still holds the old field
+    /// bytes, so the mutation vanished between the two executors — the
+    /// native leg, which passes an interior address, kept it. Rebuilding
+    /// the place outwards with `Op::FieldSet` — the same reassembly
+    /// `lower_place_assign` performs for `p.f = e` — and rebinding the root
+    /// makes the updated receiver the place's value on both legs. Only a
+    /// field chain over a mutable (or `&mut`-borrowed) binding qualifies;
+    /// anything else keeps the pre-existing behaviour.
+    fn store_back_borrowed_receiver(
+        &mut self,
+        recv: &Expr,
+        updated: ValueId,
+        receiver_ty: &Type,
+        label: Label,
+        span: Span,
+    ) {
+        // Collect the field chain, outermost first, over a path root.
+        let mut fields: Vec<String> = Vec::new();
+        let mut cur = recv;
+        let root_name = loop {
+            match &cur.kind {
+                ExprKind::Field { recv: inner, name } => {
+                    fields.push(name.name.clone());
+                    cur = inner;
+                }
+                ExprKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
+                    break path.segments[0].name.clone();
+                }
+                _ => return,
+            }
+        };
+        if self.fixed.contains(&root_name) {
+            return;
+        }
+        let Some(binding) = self.lookup(&root_name).cloned() else {
+            return;
+        };
+        let root_writable =
+            binding.mutable || matches!(binding.ty.kind, TypeKind::Borrow { mutable: true, .. });
+        if !root_writable {
+            return;
+        }
+        fields.reverse();
+        // Walk the chain once, remembering each level's base value, field
+        // index and type. Intermediate values are re-read with `Op::Field`
+        // (a pure read) purely to name the `FieldSet` bases below.
+        let root_ty = binding.ty.strip_mode().clone();
+        let mut chain: Vec<(ValueId, u32, Type)> = Vec::new();
+        let mut cur_ty = root_ty.clone();
+        let mut cur_val = self.materialise(&Typed {
+            op: binding.op.clone(),
+            ty: binding.ty.clone(),
+            label: binding.label,
+        });
+        let mut leaf_ty: Option<Type> = None;
+        for (level, field) in fields.iter().enumerate() {
+            let Some(info) = self.table.struct_for(&cur_ty, &self.module).cloned() else {
+                return;
+            };
+            let Some(index) = info.fields.iter().position(|(n, _)| n == field) else {
+                return;
+            };
+            let field_ty = {
+                let subs = info
+                    .generic_arities
+                    .iter()
+                    .zip(type_args(&cur_ty))
+                    .map(|(n, a)| (n.clone(), a.clone()))
+                    .collect();
+                substitute(&info.fields[index].1, &subs)
+            };
+            let last = level + 1 == fields.len();
+            chain.push((cur_val, index as u32, cur_ty.clone()));
+            if last {
+                leaf_ty = Some(field_ty);
+            } else {
+                cur_val = self.emit_typed(
+                    Op::Field {
+                        index: index as u32,
+                        ty: head_name(&cur_ty),
+                    },
+                    vec![cur_val],
+                    vec![LitVal::Sym(field.clone())],
+                    field_ty.clone(),
+                );
+                cur_ty = field_ty.strip_mode().clone();
+            }
+        }
+        // The chain must land exactly on the receiver that was borrowed.
+        if leaf_ty.as_ref().map(head_name) != Some(head_name(receiver_ty)) {
+            return;
+        }
+        let mut rebuilt = updated;
+        for (base_val, index, base_ty) in chain.iter().rev() {
+            rebuilt = self.emit_typed(
+                Op::FieldSet {
+                    index: *index,
+                    ty: head_name(base_ty),
+                },
+                vec![*base_val, rebuilt],
+                vec![],
+                base_ty.clone(),
+            );
+        }
+        // The root now denotes the rebuilt aggregate (the rebind
+        // `lower_place_assign` performs for a place store).
+        self.next_binding_generation += 1;
+        let generation = self.next_binding_generation;
+        for scope in self.env.iter_mut().rev() {
+            if let Some(entry) = scope.get_mut(&root_name) {
+                entry.op = Operand::Value(rebuilt);
+                entry.generation = generation;
+                entry.label = label;
+                break;
+            }
+        }
+        self.invalidate_value_facts(&root_name);
+        let _ = span;
     }
 
     fn lower_borrowed_receiver(&mut self, recv: &Expr) -> Result<Typed, Diagnostic> {
@@ -18521,7 +18675,15 @@ impl<'a> Lowerer<'a> {
             // Keeping the intrinsic unconditional here made `h.free()` try to
             // free the aggregate itself instead of running `H::free`.
             let custom_free = name == "free" && !free_intrinsic;
-            if !matches!(name, "free" | "close" | "drop") || custom_free {
+            // `close` is intrinsic for the pointer containers (`String`,
+            // `Vec`, buffers — answered by their lowers below), but a
+            // nominal type's own `close` (a buffered writer flushing then
+            // freeing its inner) is an ordinary method: dispatching it to
+            // the intrinsic emitted a bare `Free` of the aggregate, which
+            // traps on the VM and mistypes in native code.
+            let custom_close =
+                name == "close" && self.table.struct_for_name(&head, &self.module).is_some();
+            if !matches!(name, "free" | "close" | "drop") || custom_free || custom_close {
                 let (ret, instantiated) = self.instantiate(sig, type_args, &actual, Some(&r.ty));
                 // A trait method reached through a type parameter is not a
                 // runtime symbol: the trait declares a signature, and the body
@@ -18572,6 +18734,23 @@ impl<'a> Lowerer<'a> {
                     vec![],
                 );
                 self.annotate_call(v, call_params, vec![ret.clone()], generic_args);
+                // A `&mut` method on a field projection mutates a copy of
+                // the aggregate: store the receiver the call's writebacks
+                // updated back into its place (see
+                // `store_back_borrowed_receiver`).
+                if borrows {
+                    let mut_self = match sig.params.first().map(|p| &p.kind) {
+                        Some(ParamKind::SelfRef { mutable: true }) => true,
+                        Some(ParamKind::Named { name, ty, .. }) => {
+                            name.name == "self"
+                                && matches!(&ty.kind, TypeKind::Borrow { mutable: true, .. })
+                        }
+                        _ => false,
+                    };
+                    if mut_self {
+                        self.store_back_borrowed_receiver(recv, base, &r.ty, label, span);
+                    }
+                }
                 return Ok(Typed {
                     op: Operand::Value(v),
                     ty: ret,
@@ -18877,6 +19056,9 @@ impl<'a> Lowerer<'a> {
                     vec![],
                 );
                 self.annotate_method_call(v, &r.ty, &actual, result_ty.clone());
+                if borrows {
+                    self.store_back_borrowed_receiver(recv, base, &r.ty, label, span);
+                }
                 Ok(Typed {
                     op: Operand::Value(v),
                     ty: result_ty,
