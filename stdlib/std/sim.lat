@@ -20,12 +20,14 @@
 //! providers over scalars (`clock`, `rand`), a filesystem (`fs::Mem` — size,
 //! directory-ness, "no such file", the bytes at an offset, and the whole
 //! descriptor surface: opens mint slot descriptors, positions advance,
-//! writes splice, create truncates) and the standard streams
-//! (`stdio::Sink` — writes count and vanish, reads end).
+//! writes splice, create truncates), the standard streams
+//! (`stdio::Sink` — writes count and vanish, reads end; `stdio::Capture`
+//! — scripted input, output kept for assertions) and datagrams
+//! (`net::Loopback` — bound sockets and queued datagrams, delivery by
+//! address match, nothing blocks).
 //! A file's content is an `own Vec[u8]`, so a test declares it and a program
-//! reads and writes it. Creating names beyond `Mem`'s four slots, `net` and
-//! a recording `stdio` are not here yet; that is `DEVIATIONS.md` D-119, not
-//! a silent omission.
+//! reads and writes it. What is not here yet is recorded in
+//! `DEVIATIONS.md` D-119, not left as a silent omission.
 //!
 //! Three limits are worth knowing before reading `fs`: a provider value is
 //! built through a constructor (`mem`, `fixed`, `seeded`) and, under a
@@ -1762,5 +1764,431 @@ pub fn main() -> i64
             }
         };
         c
+    }
+}
+
+/// Deterministic datagrams (SPEC §12.2 `std::net`): a network a test can
+/// name. The fifth provider kind (clock, rand, fs, stdio, net): the
+/// trait `Net` below is the surface the `std::net` facade crosses in
+/// both instantiations, the sys handler of `std::sys::net` implements
+/// it over POSIX datagram binds in the default one, and `Loopback`
+/// answers here from flat tables — bound sockets as rows, datagrams as
+/// rows in a byte store, delivery by address match. Nothing here can
+/// block: a receive with nothing queued refuses (script the arrival
+/// with `add_datagram`, or send first and receive after — single
+/// thread, in order, the way a test reads), which is the deterministic
+/// shape a test wants and the one place the sim honestly differs from
+/// the kernel.
+pub mod net {
+    /// The datagram surface of the kind: descriptor numbers and byte
+    /// counts, `-1` on refusal — the `fs` substrate's shape, for the
+    /// same reason (numbers cross both instantiations unchanged).
+    /// IPv4 only: `ip` travels packed `a<<24 | b<<16 | c<<8 | d`, the
+    /// port in host order; IPv6 addresses are the facade's `Failed`
+    /// before the trait is ever asked (the adapter's capability table
+    /// in `std::net` says so). The receiver is `&mut self`: queues
+    /// advance when datagrams move, so the facade carries
+    /// `&mut Cap[net]` — the `fs`/`rand` precedent.
+    #[provider(net)]
+    pub trait Net {
+        /// Bind a UDP socket to `(ip, port)`: a descriptor, or `-1`.
+        fn udp_bind(&mut self, ip: u32, port: u16) -> i32
+            eff(net) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// Send `data` from socket `fd` to `(ip, port)`: the count sent
+        /// (possibly short), or `-1`.
+        fn udp_send(&mut self, fd: i32, ip: u32, port: u16, data: &[u8]) -> i64
+            eff(net) cost(time <= 64 * (data.len() + 1), work <= 64 * (data.len() + 1), mem <= 64 * (data.len() + 1));
+
+        /// Receive one datagram on socket `fd` into `buf`:
+        /// `(count, src_ip, src_port)`; count `-1` refuses (no datagram
+        /// queued for this socket, or it is not open). A datagram longer
+        /// than `buf` is truncated to `buf` and the rest is lost —
+        /// `recvfrom`'s behaviour, and the facade's `RecvMeta` says so.
+        fn udp_recv(&mut self, fd: i32, buf: &mut [u8]) -> (i64, u32, u16)
+            eff(net) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1));
+
+        /// Close socket `fd`: `0`, or `-1`.
+        fn udp_close(&mut self, fd: i32) -> i32
+            eff(net) cost(time <= 32, work <= 32, mem <= 32);
+    }
+
+    /// An in-memory datagram network.
+    ///
+    /// Bound sockets are rows (`sips`/`sports`/`sopen`); datagrams are
+    /// rows in the flat byte store (`data` with per-row `offs`/`lens`
+    /// and the destination/source addresses they were sent between),
+    /// consumed oldest-first per destination address. The stated
+    /// simplifications, against the kernel: a second bind of the same
+    /// address is allowed here and refused there (`EADDRINUSE`) — a
+    /// test must not lean on either; a datagram sent to an address
+    /// nobody bound is recorded and dropped, and the send still
+    /// answers its length, as a send into an unbound loopback port
+    /// does; and nothing blocks (see the module note).
+    ///
+    /// No `#[example]` on the type: the executing forms are the
+    /// `loopback()`/`drop_loopback()` examples below and the
+    /// `bind_execution` regressions over `std::net`.
+    #[derive(Free)]
+    pub struct Loopback {
+        /// Per bound socket: its IPv4 address, packed.
+        pub sips: own Vec[u32],
+        /// Per bound socket: its port.
+        pub sports: own Vec[u16],
+        /// Per bound socket: whether it is still open.
+        pub sopen: own Vec[bool],
+        /// The byte store: datagram `i` is
+        /// `data[offs[i] .. offs[i] + lens[i]]`.
+        pub data: own Vec[u8],
+        /// Per datagram: the destination IPv4 address it was sent to.
+        pub dstip: own Vec[u32],
+        /// Per datagram: the destination port.
+        pub dstport: own Vec[u16],
+        /// Per datagram: the source IPv4 address it was sent from.
+        pub srcip: own Vec[u32],
+        /// Per datagram: the source port.
+        pub srcport: own Vec[u16],
+        /// Per datagram: where its bytes start in `data`.
+        pub offs: own Vec[u64],
+        /// Per datagram: how many bytes it carries. All per-datagram
+        /// columns have this length.
+        pub lens: own Vec[u64],
+        /// Per datagram: whether a receive has consumed it.
+        pub used: own Vec[bool],
+    }
+
+    /// An empty datagram network: no sockets bound, nothing in flight.
+    #[example(r#"use std::sim::net::Net;
+use std::sim::net::drop_loopback;
+use std::sim::net::loopback;
+
+pub fn main() -> i64
+  provides(net = std::sim::net::Loopback)
+  eff(net) cost(time <= 64, work <= 64, mem <= 32)
+{
+  let mut l = loopback();
+  let fd = l.udp_bind(2130706433u32, 8080u16);
+  drop_loopback(l);
+  if fd == 0i32 { 0 } else { 1 }
+}"#)]
+    pub fn loopback() -> Loopback
+        requires true
+        ensures true
+        eff() cost(time <= 16, work <= 16, mem <= 32)
+    {
+        Loopback {
+            sips: Vec::new(), sports: Vec::new(), sopen: Vec::new(),
+            data: Vec::new(), dstip: Vec::new(), dstport: Vec::new(),
+            srcip: Vec::new(), srcport: Vec::new(), offs: Vec::new(),
+            lens: Vec::new(), used: Vec::new(),
+        }
+    }
+
+    /// Give back a `Loopback` network.
+    #[example(r#"use std::sim::net::drop_loopback;
+use std::sim::net::loopback;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem <= 32)
+{
+  let l = loopback();
+  drop_loopback(l);
+  0
+}"#)]
+    pub fn drop_loopback(l: own Loopback)
+        requires true
+        ensures true
+        eff() cost(time <= 8, work <= 8, mem = 0)
+    {
+        l.free();
+    }
+
+    /// The row operations the trait methods and the test-facing queries
+    /// are written in terms of (the `Mem` pattern: helpers on the type,
+    /// so the spliced `impl Net for Loopback` carries its callees).
+    impl Loopback {
+        /// The socket row a descriptor names, or `-1` when it is not an
+        /// open bound socket.
+        fn socket_row(&self, fd: i32) -> i64
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let f = fd as i64;
+            if f >= 0i64 && (f as u64) < self.sips.len() {
+                let i = f as u64;
+                match self.sopen.get(i) {
+                    Option::Some(true) => f,
+                    _ => -1i64,
+                }
+            } else {
+                -1i64
+            }
+        }
+
+        fn set_open(&mut self, slot: u64, x: bool)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let sopen = &mut self.sopen;
+            if slot < sopen.len() {
+                sopen[slot] = x;
+            }
+        }
+
+        fn set_used(&mut self, slot: u64)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let used = &mut self.used;
+            if slot < used.len() {
+                used[slot] = true;
+            }
+        }
+
+        /// Append one datagram row: bytes copied into the store, the
+        /// addresses it travels between recorded whole — the row both
+        /// delivery and the test-facing queries read.
+        fn append_datagram(&mut self, dst_ip: u32, dst_port: u16, src_ip: u32, src_port: u16, data: &[u8])
+            eff() cost(time <= 64 * (data.len() + 1), work <= 64 * (data.len() + 1), mem <= 64 * (data.len() + 1))
+        {
+            let off = self.data.len();
+            let mut k: u64 = 0u64;
+            while k < data.len() {
+                self.data.push(data[k]);
+                k = k + 1u64;
+            }
+            self.dstip.push(dst_ip);
+            self.dstport.push(dst_port);
+            self.srcip.push(src_ip);
+            self.srcport.push(src_port);
+            self.offs.push(off);
+            self.lens.push(data.len());
+            self.used.push(false);
+        }
+
+        /// Script an arrival: a datagram from `(src_ip, src_port)` to
+        /// `(dst_ip, dst_port)` is queued before any socket binds or
+        /// sends — the deterministic stand-in for "the packet was
+        /// already on its way when the test started". The next receive
+        /// on a socket bound to the destination address takes it,
+        /// oldest first.
+        fn add_datagram(&mut self, dst_ip: u32, dst_port: u16, src_ip: u32, src_port: u16, data: &[u8])
+            eff() cost(time <= 64 * (data.len() + 1), work <= 64 * (data.len() + 1), mem <= 64 * (data.len() + 1))
+        {
+            self.append_datagram(dst_ip, dst_port, src_ip, src_port, data);
+        }
+
+        /// How many datagrams have ever been sent or scripted here.
+        fn datagram_count(&self) -> u64
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            self.lens.len()
+        }
+
+        /// The oldest queued datagram addressed to `(want_ip,
+        /// want_port)`, or `lens.len()` when none is queued — the
+        /// `slot` shape: the first match exits the scan.
+        fn find_row(&self, want_ip: u32, want_port: u16) -> u64
+            eff() cost(time <= 64 * (self.lens.len() + 1), work <= 64 * (self.lens.len() + 1), mem = 0)
+        {
+            let nrows = self.lens.len();
+            fold (q = 0u64) meas(nrows - q, LINEAR) inv(q <= nrows) init by lia {
+                if q < nrows && !self.used_at(q) && self.dstip_at(q) == want_ip && self.dstport_at(q) == want_port {
+                    done q;
+                } else if q < nrows {
+                    next q = q + 1u64;
+                } else {
+                    done nrows;
+                }
+            }
+        }
+
+
+        /// Whether datagram `i` was already received (`true` out of range).
+        fn used_at(&self, i: u64) -> bool
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.used.get(i) {
+                Option::Some(u) => u,
+                Option::None => true,
+            }
+        }
+
+        /// The destination address datagram `i` was queued for.
+        fn dstip_at(&self, i: u64) -> u32
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.dstip.get(i) {
+                Option::Some(x) => x,
+                Option::None => 0u32,
+            }
+        }
+
+        /// The destination port datagram `i` was queued for.
+        fn dstport_at(&self, i: u64) -> u16
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.dstport.get(i) {
+                Option::Some(x) => x,
+                Option::None => 0u16,
+            }
+        }
+
+        /// How many bytes datagram `i` carries (`0` past the last row).
+        fn datagram_len(&self, i: u64) -> u64
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.lens.get(i) {
+                Option::Some(n) => n,
+                Option::None => 0u64,
+            }
+        }
+
+        /// Byte `k` of datagram `i` (`0` outside the row).
+        fn datagram_byte(&self, i: u64, k: u64) -> u8
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let off = match self.offs.get(i) {
+                Option::Some(n) => n,
+                Option::None => 0u64,
+            };
+            let n = self.datagram_len(i);
+            if k < n {
+                match self.data.get(off + k) {
+                    Option::Some(b) => b,
+                    Option::None => 0u8,
+                }
+            } else {
+                0u8
+            }
+        }
+
+        fn datagram_src_ip(&self, i: u64) -> u32
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.srcip.get(i) {
+                Option::Some(x) => x,
+                Option::None => 0u32,
+            }
+        }
+
+        fn datagram_dst_ip(&self, i: u64) -> u32
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.dstip.get(i) {
+                Option::Some(x) => x,
+                Option::None => 0u32,
+            }
+        }
+
+        fn datagram_src_port(&self, i: u64) -> u16
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.srcport.get(i) {
+                Option::Some(x) => x,
+                Option::None => 0u16,
+            }
+        }
+
+        fn datagram_dst_port(&self, i: u64) -> u16
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.dstport.get(i) {
+                Option::Some(x) => x,
+                Option::None => 0u16,
+            }
+        }
+    }
+
+    impl Net for Loopback {
+        fn udp_bind(&mut self, ip: u32, port: u16) -> i32
+            eff() cost(time <= 8, work <= 8, mem <= 32)
+        {
+            let row = self.sips.len();
+            self.sips.push(ip);
+            self.sports.push(port);
+            self.sopen.push(true);
+            if row < 2147483648u64 { row as i32 } else { -1i32 }
+        }
+
+        fn udp_send(&mut self, fd: i32, ip: u32, port: u16, data: &[u8]) -> i64
+            eff() cost(time <= 64 * (data.len() + 1), work <= 64 * (data.len() + 1), mem <= 64 * (data.len() + 1))
+        {
+            let s = self.socket_row(fd);
+            if s < 0i64 {
+                -1i64
+            } else {
+                let i = s as u64;
+                let src_ip = match self.sips.get(i) {
+                    Option::Some(x) => x,
+                    Option::None => 0u32,
+                };
+                let src_port = match self.sports.get(i) {
+                    Option::Some(x) => x,
+                    Option::None => 0u16,
+                };
+                self.append_datagram(ip, port, src_ip, src_port, data);
+                data.len() as i64
+            }
+        }
+
+        fn udp_recv(&mut self, fd: i32, buf: &mut [u8]) -> (i64, u32, u16)
+            eff() cost(time <= 64 * (buf.len() + self.lens.len() + 1), work <= 64 * (buf.len() + self.lens.len() + 1), mem = 0)
+        {
+            let s = self.socket_row(fd);
+            if s < 0i64 {
+                (-1i64, 0u32, 0u16)
+            } else {
+                let i = s as u64;
+                let want_ip = match self.sips.get(i) {
+                    Option::Some(x) => x,
+                    Option::None => 0u32,
+                };
+                let want_port = match self.sports.get(i) {
+                    Option::Some(x) => x,
+                    Option::None => 0u16,
+                };
+                let found_row = self.find_row(want_ip, want_port);
+                if found_row < self.lens.len() {
+                    let off = match self.offs.get(found_row) {
+                        Option::Some(x) => x,
+                        Option::None => 0u64,
+                    };
+                    let dlen = self.datagram_len(found_row);
+                    let count = if dlen < buf.len() { dlen } else { buf.len() };
+                    let sip = match self.srcip.get(found_row) {
+                        Option::Some(x) => x,
+                        Option::None => 0u32,
+                    };
+                    let sport = match self.srcport.get(found_row) {
+                        Option::Some(x) => x,
+                        Option::None => 0u16,
+                    };
+                    self.set_used(found_row);
+                    fold (k = 0u64) meas(count - k, LINEAR) inv(k <= count) init by lia {
+                        if k < count && k < buf.len() {
+                            match self.data.get(off + k) {
+                                Option::Some(v) => { buf[k] = v; }
+                                Option::None => { buf[k] = 0u8; }
+                            }
+                            next k = k + 1u64;
+                        } else {
+                            done (count as i64, sip, sport);
+                        }
+                    }
+                } else {
+                    (-1i64, 0u32, 0u16)
+                }
+            }
+        }
+
+        fn udp_close(&mut self, fd: i32) -> i32
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let s = self.socket_row(fd);
+            if s < 0i64 {
+                -1i32
+            } else {
+                self.set_open(s as u64, false);
+                0i32
+            }
+        }
     }
 }

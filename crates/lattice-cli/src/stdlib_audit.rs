@@ -117,6 +117,20 @@ const EXAMPLE_BLOCKED: &[(&str, &str)] = &[
     // `stdlib/std/fs.lat`), so unlike the inherent `File` methods it is
     // enumerated here: its example would splice the sys bind blocks.
     ("std::fs::close", "D-119/D-105"),
+    // `std::net::close` likewise: a module function over the sys bind
+    // blocks (inherent socket methods are exempt); the executing form
+    // is `bind_execution::net_datagrams_execute_over_sys`.
+    ("std::net::close", "D-119/D-105"),
+    ("std::sys::net::udp_bind", "D-119/D-105"),
+    ("std::sys::net::udp_send", "D-119/D-105"),
+    ("std::sys::net::udp_recv", "D-119/D-105"),
+    ("std::sys::net::udp_close", "D-119/D-105"),
+    // `sockaddr_v4` returns the module-private repr(C) `SockaddrIn`:
+    // an example program can neither name the type nor read its
+    // fields, so nothing observable can be asserted — the executing
+    // form is the sys regression above. Its pure ingredients
+    // (`swap16`/`swap32`) carry examples of their own.
+    ("std::sys::net::sockaddr_v4", "D-119/D-105"),
     ("std::fs::read", "D-119/D-105"),
     ("std::fs::write", "D-119/D-105"),
     ("std::fs::exists", "D-119/D-105"),

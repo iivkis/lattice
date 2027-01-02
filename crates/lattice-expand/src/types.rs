@@ -1747,6 +1747,7 @@ fn standard_signatures() -> &'static BTreeMap<String, FnSignature> {
             ("std::fs", include_str!("../../../stdlib/std/fs.lat")),
             ("std::rand", include_str!("../../../stdlib/std/rand.lat")),
             ("std::io", include_str!("../../../stdlib/std/io.lat")),
+            ("std::net", include_str!("../../../stdlib/std/net.lat")),
         ] {
             let parsed = lattice_parser::parse_program(0, src);
             collect_standard_items(module, &parsed.program.items, &mut out);
@@ -1803,6 +1804,10 @@ fn standard_type_items() -> Vec<(Vec<String>, Item)> {
         (
             vec!["std".to_string(), "io".to_string()],
             include_str!("../../../stdlib/std/io.lat"),
+        ),
+        (
+            vec!["std".to_string(), "net".to_string()],
+            include_str!("../../../stdlib/std/net.lat"),
         ),
     ] {
         let parsed = lattice_parser::parse_program(0, src);

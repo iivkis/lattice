@@ -191,14 +191,16 @@ extern "C" { fn probe_read() -> c_int eff(fs) cost(time <= 10, work <= 10, mem =
   per-инстанциация, policy-гейты запускаются один раз по merged программе;
   проверено исполнением обоих корней в `tests/provides.rs` и смешанной
   программой sys+sim в `tests/bind_execution.rs`), sys-хэндлер на токене посажен
-  для `clock`, `rand`, `stdio` и `fs` (D-119 шаг 2, §4 п. 0) — все четыре вида,
+  для `clock`, `rand`, `stdio` и `fs` (D-119 шаг 2, §4 п. 0) — все четыре вида;
+  вид `net` посажен следом (2027-01-01, UDP-ядро `std::net` — ниже),
   карта инстанциации пишется рядом с артефактом как `<artifact>.latmap` (формат §4.4 SPEC Identity); strict-правило для тестовых корней посажено (2027-01-01): `profile = strict` (дефолт) отвергает `#[test]`-корень, чьё достижимое множество эффектов содержит вид без `provides` — `E3005/UNPROVIDED` в корне, достижимость транзитивная и по той же модели вызовов, что у сертификата эффектов (`effects::strict_test_diagnostics` в шаге эффектов `expand_once`, по каждой инстанциации со своей картой); в `standard` sys-инстанциация теста остаётся объявленным выбором, `main` правило не касается; проверено шестью пробами в `tests/provides.rs` (отказ, транзитивность на глубину два, точность по видам при частичном `provides`, исполнение предоставляющего теста, `main` под strict проходит, `standard` пропускает; существующие executor-agreement пробы с печатью в настоящий stdout объявлены интеграционными — `profile = "standard"` в scratch-манифесте, sys-инстанциация под strict там не нужна); `sim::clock::Virtual` посажен (2027-01-01): тест двигает часы `advance` вручную (насыщение на максимуме), проверено `virtual_clock_executes_over_sim_provider` (VM+native+replay, ноль bind-пересечений); записывающий `stdio`-провайдер `Capture` посажен (2027-01-01): трейт `Stdio` на `&mut self` по образцу `rand`/`fs`, фасад — на `&mut Cap[stdio]`, вывод копится в буфер для ассертов (макросы `print!` идут builtin мимо трейта — граница §4 п. 0);
 - **`sim::fs::Mem` пишет и создаёт имена**: `stat`/`read_at` отвечают,
   дескрипторная поверхность (`open`/`read`/`write`/`seek`/`close`) работает,
   `open_create` на новое имя чеканит строку — вселенная теста растёт по
   ходу программы; `sim::fs::TmpDir` выдаёт свежие имена (`tmp0`, `tmp1`, …)
-  для файлов, которых тест ещё не придумал; `sim::net` ждёт `sys`-трейта
-  (D-01.5, D-105);
+  для файлов, которых тест ещё не придумал; `sim::net::Loopback` посажен (2027-01-01): датаграммная таблица
+  со scripted arrivals, приём из пустой очереди отказывает — ничего
+  не блокирует (D-01.5, D-105);
 - **содержимое — это узор, а не список**: `file_of(name, byte, size)` даёт файл
   из `size` копий одного байта, потому что литерал массива в `Vec` не
   конвертируется; тест, которому нужны разные байты, читает их по одному и
@@ -388,6 +390,36 @@ extern "C" { fn probe_read() -> c_int eff(fs) cost(time <= 10, work <= 10, mem =
    `impl#N`). Регрессии — `bind_execution::fs_path_surface_executes_over_sys`
    и `..._over_sim_provider` (VM/native 42; sim: трейс без bind'ов,
    replay идентичен).
+   **Вид `net` посажен (2027-01-01):** трейтовое объявление
+   `#[provider(net)] trait Net` в `std::sim::net` — подложка в
+   упакованных скалярах (`udp_bind`/`udp_send(fd, ip, port, data)`/
+   `udp_recv`/`udp_close`, все `eff(net)`, `&mut self`, форма `fs`);
+   `Loopback` — датаграммная таблица (scripted arrivals через
+   `add_datagram`, inspectors `datagram_*`): ничего не блокирует,
+   приём из пустой очереди отказывает `-1` — честное «нет данных»
+   в однопоточном порядке теста; дубликат `bind` разрешён (ядро
+   отказывает — упрощение записано в док-комментарии). Хэндлер в
+   `std::sys::net` (`socket`/`bind`/`sendto`/`recvfrom`, `close` —
+   lattice-имя `net_close` + `#[symbol]`, иначе коллизия с
+   `sys::fs`); `socklen_t` едет struct-wrap'ом `AddrLen` — bare
+   `&u32`-параметр bind'а lowers by value (измерено: `recvfrom`
+   сразу `-1`). Фасад `std::net`: `UdpSocket`
+   (`bind`/`send_to`/`send_all_to`/`recv_into`), `close` —
+   module-функция, не `Free` (derive не пересекает сплайс модуля,
+   а таблице нужен `cap` — как `fs::close`), `capabilities()`
+   честно `false` по всем полям, строгий `parse_sock_addr`.
+   Измеренные границы сплайса native (все записаны в шапке
+   `net.lat`): чтение struct-payload'а из match spliced-enum'а
+   сегфалтит → `SockAddr` — struct с `v6`-тегом, не enum;
+   индексация `Arr`-поля spliced struct трапится → адреса —
+   скалярные поля (`Ipv4Addr{a,b,c,d}`, `Ipv6Addr{hi,lo}`);
+   struct прямо payload'ом `Result` портит поля native,
+   а tuple-of-scalars и own-payload границу пересекают верно →
+   `parse_sock_addr` возвращает `(packed, port)`. Регрессии —
+   `bind_execution::net_datagrams_execute_over_sys` и
+   `..._over_sim_provider` (VM/native 42; sim: ноль `b1|`, replay
+   идентичен). Осталось по виду: TCP-формы (ждут generic
+   `std::io`-слой §12.3), v6-подложка и `recvmsg`-метаданные.
 1. **Провайдер как значение** — `std::sim` для того, что уже исполняется
    (сделано в этом срезе: `clock`, `rand`).
 2. **Линковка библиотечного типа и его `impl`** — сделано; это была отдельная

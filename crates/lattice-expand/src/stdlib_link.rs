@@ -68,6 +68,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("std::fs", include_str!("../../../stdlib/std/fs.lat")),
     ("std::rand", include_str!("../../../stdlib/std/rand.lat")),
     ("std::io", include_str!("../../../stdlib/std/io.lat")),
+    ("std::net", include_str!("../../../stdlib/std/net.lat")),
 ];
 
 fn source(module: &str) -> Option<&'static str> {

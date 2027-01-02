@@ -582,3 +582,186 @@ pub mod stdio {
         }
     }
 }
+
+/// The system datagram network: UDP over POSIX (`socket`/`bind`/`sendto`/
+/// `recvfrom`/`close`, one blocking call per operation — SPEC §4.6.7:
+/// blocking I/O is the only I/O, and the adapter issues at most one
+/// syscall per call, with no userspace copy between caller buffers and
+/// the kernel). This is the executable half the `std::net` facade is
+/// built over, exactly as `fs` stands under `std::fs`: descriptor
+/// numbers and byte counts here, `UdpSocket` and `SockAddr` there. The
+/// numbers are the host ABI (`AF_INET` and `SOCK_DGRAM` are both `2` on
+/// the platforms this build runs on; the address length `16` is
+/// `sizeof(struct sockaddr_in)`); the facade never spells them.
+pub mod net {
+    /// `struct sockaddr_in` as the host ABI lays it out: family, port
+    /// and address in network order, eight bytes of zero padding to the
+    /// full sixteen. The address travels as one word whose in-memory
+    /// bytes are the four octets in order (see `sockaddr_v4`).
+    #[repr("C")]
+    struct SockaddrIn { family: u16, port: u16, addr: u32, zero: u64 }
+
+    /// `socklen_t` behind a struct ref: a bare `&u32` bind parameter
+    /// lowers by value, so the length travels in a one-field struct
+    /// (same reason `StatBuf` crosses as a struct).
+    #[repr("C")]
+    struct AddrLen { n: u32 }
+
+    #[bind(lib = "c", header = "sys/socket.h", cap = "net")]
+    extern "C" {
+        fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+        fn bind(fd: i32, addr: &SockaddrIn, len: u32) -> i32;
+        fn sendto(fd: i32, buf: &[u8], len: u64, flags: i32, addr: &SockaddrIn, addrlen: u32) -> i64;
+        fn recvfrom(fd: i32, buf: &mut [u8], len: u64, flags: i32, addr: &mut SockaddrIn, addrlen: &AddrLen) -> i64;
+    }
+
+    // `close` carries its own lattice name bound to the C symbol by
+    // `#[symbol]` — the `sys::fs` module's `close` bind would collide
+    // in a program splicing both (the `stdio_read` precedent).
+    #[bind(lib = "c", header = "unistd.h", cap = "net")]
+    extern "C" {
+        #[symbol(symbol = "close")]
+        fn net_close(fd: i32) -> i32;
+    }
+
+    /// Byte-reverse a 32-bit word: the packed address `a<<24|b<<16|c<<8|d`
+    /// the trait carries becomes the word whose memory bytes are
+    /// `a, b, c, d` — the network order `sockaddr_in` wants — on the
+    /// little-endian hosts this build runs on (stated plainly, like the
+    /// octal constants in `fs`: a big-endian port drops the reversal).
+    #[example(r#"use std::sys::net::swap32;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  if swap32(0x01020304u32) == 0x04030201u32 && swap32(0xFF000000u32) == 0x000000FFu32 { 0 } else { 1 }
+}"#)]
+    pub fn swap32(x: u32) -> u32
+        eff() cost(time <= 16, work <= 16, mem = 0)
+    {
+        ((x & 0xFFu32) << 24u32)
+            | (((x >> 8u32) & 0xFFu32) << 16u32)
+            | (((x >> 16u32) & 0xFFu32) << 8u32)
+            | (x >> 24u32)
+    }
+
+    /// Byte-reverse a 16-bit word: `htons` spelled in arithmetic (the
+    /// bind it would take crosses none of the callers' effects here —
+    /// `sockaddr_v4` stays pure). Its own inverse, so the receive side
+    /// decodes a network-order port with the same call.
+    #[example(r#"use std::sys::net::swap16;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  if swap16(0x1234u16) == 0x3412u16 && swap16(0x00FFu16) == 0xFF00u16 { 0 } else { 1 }
+}"#)]
+    pub fn swap16(x: u16) -> u16
+        eff() cost(time <= 16, work <= 16, mem = 0)
+    {
+        ((x & 0xFFu16) << 8u16) | (x >> 8u16)
+    }
+
+    /// The `sockaddr_in` for `(ip, port)`: family `AF_INET`, port in
+    /// network order, address bytes reversed as above.
+    pub fn sockaddr_v4(ip: u32, port: u16) -> SockaddrIn
+        eff() cost(time <= 32, work <= 32, mem <= 32)
+    {
+        SockaddrIn { family: 2u16, port: swap16(port), addr: swap32(ip), zero: 0u64 }
+    }
+
+    /// Bind a UDP socket to `(ip, port)`: the descriptor, or `-1` when
+    /// the socket or the bind refused (a descriptor the bind refuses is
+    /// closed here, not leaked into the caller's hand).
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn udp_bind(cap: &mut Cap[net], ip: u32, port: u16) -> i32
+        requires true
+        ensures true
+        eff(net) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        let fd = socket(2i32, 2i32, 0i32);
+        if fd < 0i32 {
+            -1i32
+        } else if bind(fd, &sockaddr_v4(ip, port), 16u32) == 0i32 {
+            fd
+        } else {
+            match net_close(fd) {
+                _ => -1i32,
+            }
+        }
+    }
+
+    /// Send `data` from `fd` to `(ip, port)`: the count sent (possibly
+    /// short), or `-1` on refusal.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn udp_send(cap: &mut Cap[net], fd: i32, ip: u32, port: u16, data: &[u8]) -> i64
+        requires true
+        ensures true
+        eff(net) cost(time <= 64 * (data.len() + 1), work <= 64 * (data.len() + 1), mem <= 64 * (data.len() + 1))
+    {
+        sendto(fd, data, data.len(), 0i32, &sockaddr_v4(ip, port), 16u32)
+    }
+
+    /// Receive one datagram on `fd` into `buf`: `(count, src_ip,
+    /// src_port)` with the address byte-reversed back to the packed
+    /// form and the port decoded, or `(-1, 0, 0)` on refusal. A
+    /// datagram longer than `buf` is truncated by the kernel and the
+    /// rest discarded, `recvfrom`'s behaviour.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn udp_recv(cap: &mut Cap[net], fd: i32, buf: &mut [u8]) -> (i64, u32, u16)
+        requires true
+        ensures true
+        eff(net) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+    {
+        let mut sa = SockaddrIn { family: 0u16, port: 0u16, addr: 0u32, zero: 0u64 };
+        let alen = AddrLen { n: 16u32 };
+        let n = recvfrom(fd, buf, buf.len(), 0i32, &mut sa, &alen);
+        if n >= 0i64 {
+            (n, swap32(sa.addr), swap16(sa.port))
+        } else {
+            (-1i64, 0u32, 0u16)
+        }
+    }
+
+    /// Close `fd`: `0` on success, `-1` on refusal.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn udp_close(cap: &mut Cap[net], fd: i32) -> i32
+        requires true
+        ensures true
+        eff(net) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        net_close(fd)
+    }
+
+    /// The sys handler of the kind (D-119): the `net` provider trait on
+    /// the token itself. A facade's `cap.udp_bind(..)` / … in the
+    /// default instantiation resolves here, and the bodies are the
+    /// sealed datagram calls above — the crossing and its cost are
+    /// exactly the free functions'. In a `provides(net = …)`
+    /// instantiation this impl is not linked at all.
+    impl std::sim::net::Net for Cap[net] {
+        fn udp_bind(&mut self, ip: u32, port: u16) -> i32
+            eff(net) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            udp_bind(self, ip, port)
+        }
+
+        fn udp_send(&mut self, fd: i32, ip: u32, port: u16, data: &[u8]) -> i64
+            eff(net) cost(time <= 64 * (data.len() + 1), work <= 64 * (data.len() + 1), mem <= 64 * (data.len() + 1))
+        {
+            udp_send(self, fd, ip, port, data)
+        }
+
+        fn udp_recv(&mut self, fd: i32, buf: &mut [u8]) -> (i64, u32, u16)
+            eff(net) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+        {
+            udp_recv(self, fd, buf)
+        }
+
+        fn udp_close(&mut self, fd: i32) -> i32
+            eff(net) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            udp_close(self, fd)
+        }
+    }
+}

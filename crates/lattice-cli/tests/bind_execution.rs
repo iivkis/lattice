@@ -2258,3 +2258,331 @@ pub fn main(cap: &mut Cap[fs]) -> i64
     let native = Command::new(&exe).output().unwrap();
     assert_eq!(native.status.code(), Some(42), "native exit code");
 }
+
+/// D-119, kind `net`: the `std::net` facade over the sealed sys handler
+/// — bind, send_all_to, recv_into and close cross to the real syscalls
+/// (`b1|` trace records for socket/bind/sendto/recvfrom/net_close), and the
+/// native artifact talks real loopback UDP to itself.
+#[test]
+fn net_datagrams_execute_over_sys() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("net-facade-sys");
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"netfacadesys\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.lat"),
+        r#"use std::net::close;
+use std::net::Ipv4Addr;
+use std::net::SockAddr;
+use std::net::UdpSocket;
+use std::net::IoErr;
+
+fn addr(port: u16) -> SockAddr
+  eff() cost(time <= 64, work <= 64, mem <= 32)
+{
+  SockAddr::v4(Ipv4Addr::new(127u8, 0u8, 0u8, 1u8), port)
+}
+
+pub fn main(cap: &mut Cap[net]) -> i64
+  eff(net) cost(time <= 1048576, work <= 1048576, mem <= 1048576)
+{
+  let mut verdict: i64 = 42i64;
+  let mut hello: own ByteBuf[16] = ByteBuf::new();
+  match hello.try_push(104u8) { Ok(_) => {} Err(_) => {} }
+  match hello.try_push(105u8) { Ok(_) => {} Err(_) => {} }
+  match hello.try_push(10u8) { Ok(_) => {} Err(_) => {} }
+  let mut a: own UdpSocket = match UdpSocket::bind(addr(19101u16), cap) {
+    Ok(s) => s,
+    Err(_) => { hello.free(); return -1i64; }
+  };
+  match a.send_all_to(hello.as_bytes(), addr(19101u16), cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -3i64; }
+  }
+  let mut buf: own ByteBuf[16] = ByteBuf::new();
+  match buf.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+  match buf.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+  match buf.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+  match a.recv_into(buf.as_mut_bytes(), cap) {
+    Ok((n, src, meta)) => {
+      if n != 3u64 { verdict = -8i64; }
+      if src.port() != 19101u16 { verdict = -9i64; }
+      if meta.src.port() != 19101u16 { verdict = -10i64; }
+    }
+    Err(IoErr::Failed) => { verdict = -13i64; }
+    Err(IoErr::UnexpectedEof) => { verdict = -14i64; }
+  }
+  let rb = buf.as_bytes();
+  if rb.len() > 2u64 {
+    if rb[0u64] != 104u8 || rb[1u64] != 105u8 || rb[2u64] != 10u8 { verdict = -15i64; }
+  }
+  match close(a, cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -30i64; }
+  }
+  buf.free();
+  hello.free();
+  verdict
+}
+"#,
+    )
+    .unwrap();
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    for symbol in ["socket", "bind", "sendto", "recvfrom", "net_close"] {
+        assert!(
+            trace.contains(&format!("b1|{symbol}|")),
+            "no {symbol} crossing:\n{trace}"
+        );
+    }
+
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+
+    let exe = dir.join("netfacadesys_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}
+
+/// D-119, kind `net`: the same `std::net` facade over a root's
+/// `provides(net = std::sim::net::Loopback)` — the trait calls resolve
+/// to the loopback provider's datagram table (binds mint descriptors,
+/// sends queue by destination, receives drain in order, scripted
+/// arrivals land on their bound port), the sys handler and its binds
+/// are not linked into this expansion (zero `b1|` trace records), and
+/// nothing touches the host network.
+#[test]
+fn net_datagrams_execute_over_sim_provider() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("net-facade-sim");
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"netfacadesim\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.lat"),
+        r#"use std::net::capabilities;
+use std::net::close;
+use std::net::parse_sock_addr;
+use std::net::Ecn;
+use std::net::IoErr;
+use std::net::Ipv4Addr;
+use std::net::SockAddr;
+use std::net::UdpSocket;
+use std::sim::net::drop_loopback;
+use std::sim::net::loopback;
+
+fn addr(port: u16) -> SockAddr
+  eff() cost(time <= 64, work <= 64, mem <= 32)
+{
+  SockAddr::v4(Ipv4Addr::new(127u8, 0u8, 0u8, 1u8), port)
+}
+
+pub fn main() -> i64
+  provides(net = std::sim::net::Loopback)
+  eff(net) cost(time <= 1048576, work <= 1048576, mem <= 1048576)
+{
+  let mut verdict: i64 = 42i64;
+  let mut cap = loopback();
+  let mut hello: own ByteBuf[16] = ByteBuf::new();
+  match hello.try_push(104u8) { Ok(_) => {} Err(_) => {} }
+  match hello.try_push(105u8) { Ok(_) => {} Err(_) => {} }
+  match hello.try_push(10u8) { Ok(_) => {} Err(_) => {} }
+  let mut a: own UdpSocket = match UdpSocket::bind(addr(9101u16), &mut cap) {
+    Ok(s) => s,
+    Err(_) => { hello.free(); drop_loopback(cap); return -1i64; }
+  };
+  let mut b: own UdpSocket = match UdpSocket::bind(addr(9102u16), &mut cap) {
+    Ok(s) => s,
+    Err(_) => {
+      match close(a, &mut cap) { Ok(_) => {} Err(_) => {} }
+      hello.free();
+      drop_loopback(cap);
+      return -2i64;
+    }
+  };
+  match a.send_all_to(hello.as_bytes(), addr(9102u16), &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -3i64; }
+  }
+  if cap.datagram_count() != 1u64 { verdict = -4i64; }
+  if cap.datagram_dst_port(0u64) != 9102u16 { verdict = -5i64; }
+  if cap.datagram_src_port(0u64) != 9101u16 { verdict = -6i64; }
+  if cap.datagram_dst_ip(0u64) != 2130706433u32 { verdict = -35i64; }
+  if cap.datagram_byte(0u64, 2u64) != 10u8 { verdict = -7i64; }
+  let mut buf: own ByteBuf[16] = ByteBuf::new();
+  match buf.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+  match buf.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+  match buf.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+  match b.recv_into(buf.as_mut_bytes(), &mut cap) {
+    Ok((n, src, meta)) => {
+      if n != 3u64 { verdict = -8i64; }
+      if src.port() != 9101u16 { verdict = -9i64; }
+      if meta.src.port() != 9101u16 { verdict = -10i64; }
+      if meta.truncated { verdict = -33i64; }
+      match meta.ecn { Ecn::NotEct => {} _ => { verdict = -34i64; } }
+      match meta.dst { Option::Some(_) => { verdict = -11i64; } Option::None => {} }
+      match meta.ts { Option::Some(_) => { verdict = -12i64; } Option::None => {} }
+    }
+    Err(IoErr::Failed) => { verdict = -13i64; }
+    Err(IoErr::UnexpectedEof) => { verdict = -14i64; }
+  }
+  let rb = buf.as_bytes();
+  if rb.len() > 2u64 {
+    if rb[0u64] != 104u8 || rb[1u64] != 105u8 || rb[2u64] != 10u8 { verdict = -15i64; }
+  }
+  match b.send_to(hello.as_bytes(), addr(9101u16), &mut cap) {
+    Ok(3u64) => {}
+    Ok(_) => { verdict = -16i64; }
+    Err(_) => { verdict = -17i64; }
+  }
+  match a.recv_into(buf.as_mut_bytes(), &mut cap) {
+    Ok((3u64, _, _)) => {}
+    Ok(_) => { verdict = -18i64; }
+    Err(_) => { verdict = -19i64; }
+  }
+  match a.recv_into(buf.as_mut_bytes(), &mut cap) {
+    Ok(_) => { verdict = -20i64; }
+    Err(_) => {}
+  }
+  cap.add_datagram(2130706433u32, 9103u16, 2130706433u32, 7777u16, hello.as_bytes());
+  let mut c: own UdpSocket = match UdpSocket::bind(addr(9103u16), &mut cap) {
+    Ok(s) => s,
+    Err(_) => {
+      match close(a, &mut cap) { Ok(_) => {} Err(_) => {} }
+      match close(b, &mut cap) { Ok(_) => {} Err(_) => {} }
+      buf.free();
+      hello.free();
+      drop_loopback(cap);
+      return -21i64;
+    }
+  };
+  match c.recv_into(buf.as_mut_bytes(), &mut cap) {
+    Ok((3u64, src, _)) => { if src.port() != 7777u16 { verdict = -22i64; } }
+    Ok(_) => { verdict = -23i64; }
+    Err(_) => { verdict = -24i64; }
+  }
+  let caps = capabilities();
+  if caps.scatter_gather || caps.gso || caps.ecn || caps.dst_addr { verdict = -25i64; }
+  match parse_sock_addr("127.0.0.1:8080") {
+    Ok((ip, port)) => {
+      if ip != 2130706433u32 { verdict = -36i64; }
+      if port != 8080u16 { verdict = -26i64; }
+    }
+    Err(_) => { verdict = -27i64; }
+  }
+  match parse_sock_addr("127.0.0.256:80") {
+    Ok(_) => { verdict = -28i64; }
+    Err(_) => {}
+  }
+  match parse_sock_addr("127.0.0.1:99999") {
+    Ok(_) => { verdict = -29i64; }
+    Err(_) => {}
+  }
+  match close(a, &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -30i64; }
+  }
+  match close(b, &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -31i64; }
+  }
+  match close(c, &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -32i64; }
+  }
+  drop_loopback(cap);
+  buf.free();
+  hello.free();
+  verdict
+}
+"#,
+    )
+    .unwrap();
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(trace.matches("b1|").count(), 0, "trace:\n{trace}");
+
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+
+    let exe = dir.join("netfacadesim_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}
