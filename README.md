@@ -274,5 +274,12 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
 - [`docs/JIT.md`](docs/JIT.md) — which kind of JIT this architecture can
   actually use (regional template JIT with registers, not copy-and-patch), what
   the literature says in numbers, and the staged plan with kill criteria.
+- [`docs/SIMULATION.md`](docs/SIMULATION.md) — simulations as populations,
+  ports and steps: what bond graphs, wiring-diagram operads, field calculus,
+  ECS and lattice methods each contribute, which of their primitives the core
+  already has (Kirchhoff linearity, `Fin` coordinates, `fold` invariants,
+  `stream fn` steps, capability providers), and the three thin constructions
+  (`field`, `port[Q]`, `step`) that would give simulation libraries their
+  missing axes without a second execution model.
 
 History is `git log`; the current state is `STATUS.md`.
