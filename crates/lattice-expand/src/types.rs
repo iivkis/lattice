@@ -1510,7 +1510,7 @@ impl TypeTable {
 
     /// Resolve core/std signatures from the actual library files, rather than
     /// guessing a callee's type or maintaining an exception list in lowering.
-    pub fn standard(&self, path: &Path) -> Option<&'static FnSignature> {
+    pub fn standard(&self, path: &Path) -> Option<FnSignature> {
         self.standard_key(path.text())
     }
 
@@ -1521,15 +1521,15 @@ impl TypeTable {
     /// looked up. `core::*` functions are reachable under a bare name as well
     /// (`is_even`), and a bare name says nothing about which file holds the
     /// body; the symbol always names the whole path.
-    fn standard_key(&self, key: String) -> Option<&'static FnSignature> {
-        let sig = standard_signatures().get(&key)?;
+    fn standard_key(&self, key: String) -> Option<FnSignature> {
+        let sig = std_sig(&key)?;
         self.resolved_standard
             .borrow_mut()
             .insert(sig.symbol.clone());
         Some(sig)
     }
 
-    pub fn standard_in(&self, module: &[String], path: &Path) -> Option<&'static FnSignature> {
+    pub fn standard_in(&self, module: &[String], path: &Path) -> Option<FnSignature> {
         if let Some(sig) = self.standard(path) {
             return Some(sig);
         }
@@ -1567,16 +1567,23 @@ impl TypeTable {
         None
     }
 
-    pub fn standard_trait(&self, owner: &str, name: &str) -> Option<&'static FnSignature> {
+    pub fn standard_trait(&self, owner: &str, name: &str) -> Option<FnSignature> {
         // A trait method is a declaration the impl supplies, not a linked body.
-        standard_signatures().get(&format!("{owner}::{name}"))
+        std_sig(&format!("{owner}::{name}"))
     }
 
     /// The keys of every standard declaration available to a program, in key
     /// order. Linking is checked against this list rather than against a
     /// second hand-maintained one.
     pub fn standard_keys() -> Vec<String> {
-        standard_signatures().keys().cloned().collect()
+        parse_all_std_modules();
+        std_sig_state()
+            .lock()
+            .unwrap()
+            .map
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// Resolve a nominal type or alias for a constructor call.
@@ -1882,52 +1889,117 @@ fn qualified(module: &[String], name: &str) -> String {
     }
 }
 
-fn standard_signatures() -> &'static BTreeMap<String, FnSignature> {
-    static STANDARD: std::sync::OnceLock<BTreeMap<String, FnSignature>> =
-        std::sync::OnceLock::new();
-    STANDARD.get_or_init(|| {
-        let mut out = BTreeMap::new();
-        for (module, src) in [
-            (
-                "core::numeric",
-                include_str!("../../../stdlib/core/numeric.lat"),
-            ),
-            (
-                "core::option",
-                include_str!("../../../stdlib/core/option.lat"),
-            ),
-            (
-                "core::traits",
-                include_str!("../../../stdlib/core/traits.lat"),
-            ),
-            ("core::fmt", include_str!("../../../stdlib/core/fmt.lat")),
-            ("core::hash", include_str!("../../../stdlib/core/hash.lat")),
-            ("core::ser", include_str!("../../../stdlib/core/ser.lat")),
-            ("std::fmt", include_str!("../../../stdlib/std/fmt.lat")),
-            ("std::ser", include_str!("../../../stdlib/std/ser.lat")),
-            (
-                "std::numeric",
-                include_str!("../../../stdlib/std/numeric.lat"),
-            ),
-            (
-                "std::search",
-                include_str!("../../../stdlib/std/search.lat"),
-            ),
-            ("std::sim", include_str!("../../../stdlib/std/sim.lat")),
-            ("std::sort", include_str!("../../../stdlib/std/sort.lat")),
-            ("std::sys", include_str!("../../../stdlib/std/sys.lat")),
-            ("std::time", include_str!("../../../stdlib/std/time.lat")),
-            ("std::fs", include_str!("../../../stdlib/std/fs.lat")),
-            ("std::rand", include_str!("../../../stdlib/std/rand.lat")),
-            ("std::io", include_str!("../../../stdlib/std/io.lat")),
-            ("std::net", include_str!("../../../stdlib/std/net.lat")),
-            ("std::text", include_str!("../../../stdlib/std/text.lat")),
-        ] {
-            let parsed = lattice_parser::parse_program(0, src);
-            collect_standard_items(module, &parsed.program.items, &mut out);
-        }
-        out
+/// The standard modules the signature table is built from, and their
+/// sources. Parsing all of them costs tens of milliseconds; a program
+/// that names one module's items should not pay for the other eighteen,
+/// so the table parses lazily per module (`std_sig`).
+const STD_MODULES: &[(&str, &str)] = &[
+    (
+        "core::numeric",
+        include_str!("../../../stdlib/core/numeric.lat"),
+    ),
+    (
+        "core::option",
+        include_str!("../../../stdlib/core/option.lat"),
+    ),
+    (
+        "core::traits",
+        include_str!("../../../stdlib/core/traits.lat"),
+    ),
+    ("core::fmt", include_str!("../../../stdlib/core/fmt.lat")),
+    ("core::hash", include_str!("../../../stdlib/core/hash.lat")),
+    ("core::ser", include_str!("../../../stdlib/core/ser.lat")),
+    ("std::fmt", include_str!("../../../stdlib/std/fmt.lat")),
+    ("std::ser", include_str!("../../../stdlib/std/ser.lat")),
+    (
+        "std::numeric",
+        include_str!("../../../stdlib/std/numeric.lat"),
+    ),
+    (
+        "std::search",
+        include_str!("../../../stdlib/std/search.lat"),
+    ),
+    ("std::sim", include_str!("../../../stdlib/std/sim.lat")),
+    ("std::sort", include_str!("../../../stdlib/std/sort.lat")),
+    ("std::sys", include_str!("../../../stdlib/std/sys.lat")),
+    ("std::time", include_str!("../../../stdlib/std/time.lat")),
+    ("std::fs", include_str!("../../../stdlib/std/fs.lat")),
+    ("std::rand", include_str!("../../../stdlib/std/rand.lat")),
+    ("std::io", include_str!("../../../stdlib/std/io.lat")),
+    ("std::net", include_str!("../../../stdlib/std/net.lat")),
+    ("std::text", include_str!("../../../stdlib/std/text.lat")),
+];
+
+struct StdSigState {
+    map: BTreeMap<String, FnSignature>,
+    parsed: BTreeSet<&'static str>,
+}
+
+fn std_sig_state() -> &'static std::sync::Mutex<StdSigState> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<StdSigState>> = std::sync::OnceLock::new();
+    STATE.get_or_init(|| {
+        std::sync::Mutex::new(StdSigState {
+            map: BTreeMap::new(),
+            parsed: BTreeSet::new(),
+        })
     })
+}
+
+fn parse_std_module(module: &'static str) {
+    {
+        let state = std_sig_state().lock().unwrap();
+        if state.parsed.contains(module) {
+            return;
+        }
+    }
+    let src = STD_MODULES
+        .iter()
+        .find(|(path, _)| *path == module)
+        .map(|(_, src)| *src)
+        .expect("a stdlib module in `STD_MODULES`");
+    let parsed = lattice_parser::parse_program(0, src);
+    let mut partial = BTreeMap::new();
+    collect_standard_items(module, &parsed.program.items, &mut partial);
+    let mut state = std_sig_state().lock().unwrap();
+    if state.parsed.insert(module) {
+        state.map.append(&mut partial);
+    }
+}
+
+fn parse_all_std_modules() {
+    for (module, _) in STD_MODULES {
+        parse_std_module(module);
+    }
+}
+
+fn std_sig_lookup(key: &str) -> Option<FnSignature> {
+    std_sig_state().lock().unwrap().map.get(key).cloned()
+}
+
+/// A standard signature by key, parsing only the module the key names
+/// when it names one (`std::fs::PathBuf::parent` lives in `std::fs`).
+/// Bare-name keys — a `core` bare alias, a trait `Owner::method` entry —
+/// name no module prefix and parse the whole table, once.
+fn std_sig(key: &str) -> Option<FnSignature> {
+    if let Some(sig) = std_sig_lookup(key) {
+        return Some(sig);
+    }
+    let segs: Vec<&str> = key.split("::").collect();
+    for i in (1..segs.len()).rev() {
+        let cand = segs[..i].join("::");
+        if let Some(module) = STD_MODULES
+            .iter()
+            .find(|(path, _)| *path == cand)
+            .map(|(path, _)| *path)
+        {
+            parse_std_module(module);
+            if let Some(sig) = std_sig_lookup(key) {
+                return Some(sig);
+            }
+        }
+    }
+    parse_all_std_modules();
+    std_sig_lookup(key)
 }
 
 /// Parse the standard declarations needed by layout and trait signatures.

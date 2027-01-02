@@ -7789,8 +7789,8 @@ impl<'a> Lowerer<'a> {
         let Some(sig) = self
             .table
             .function(&self.module, path)
-            .or_else(|| self.table.standard_in(&self.module, path))
             .cloned()
+            .or_else(|| self.table.standard_in(&self.module, path))
         else {
             return;
         };
@@ -10595,6 +10595,7 @@ impl<'a> Lowerer<'a> {
                 if let Some(sig) = self
                     .table
                     .function(&self.module, path)
+                    .cloned()
                     .or_else(|| self.table.standard_in(&self.module, path))
                 {
                     // A named function used as a value is a zero-capture
@@ -10603,7 +10604,7 @@ impl<'a> Lowerer<'a> {
                     // call through, and erasure would have to guess the
                     // signature the table already knows.
                     let names: Vec<String> = sig.generics.iter().map(|g| g.name()).collect();
-                    let mut subs = self.generic_substitutions(sig, args, &[], None);
+                    let mut subs = self.generic_substitutions(&sig, args, &[], None);
                     // `let f: FnPtr[u64] = identity;` and passing `identity`
                     // where a `FnPtr[u64]` is expected both name the result
                     // type a generic function value is instantiated at; a
@@ -10627,7 +10628,7 @@ impl<'a> Lowerer<'a> {
                                 .unwrap_or_else(|| TypeArg::Type(path_type(n, e.span)))
                         })
                         .collect();
-                    let (ret, instantiated) = self.instantiate(sig, &explicit, &[], None);
+                    let (ret, instantiated) = self.instantiate(&sig, &explicit, &[], None);
                     let params: Vec<Type> = instantiated
                         .into_iter()
                         .map(|t| t.unwrap_or_else(|| path_type("?", e.span)))
@@ -13837,8 +13838,8 @@ impl<'a> Lowerer<'a> {
         let sig = self
             .table
             .function(&self.module, path)
-            .or_else(|| self.table.standard_in(&self.module, path))?
-            .clone();
+            .cloned()
+            .or_else(|| self.table.standard_in(&self.module, path))?;
         if sig.has_self() {
             return None;
         }
@@ -17506,6 +17507,7 @@ impl<'a> Lowerer<'a> {
                 if let Some(trait_sig) = self
                     .table
                     .trait_method(owner, name)
+                    .cloned()
                     .or_else(|| self.table.standard_trait(owner, name))
                 {
                     if trait_sig.has_self() {
@@ -17685,6 +17687,7 @@ impl<'a> Lowerer<'a> {
                     .and_then(|i| {
                         self.table
                             .trait_method(&i.name, &path.segments.last().unwrap().name)
+                            .cloned()
                             .or_else(|| {
                                 self.table
                                     .standard_trait(&i.name, &path.segments.last().unwrap().name)
@@ -18680,9 +18683,10 @@ impl<'a> Lowerer<'a> {
                 if let Some(sig) = self
                     .table
                     .trait_method(tr, name)
+                    .cloned()
                     .or_else(|| self.table.standard_trait(tr, name))
                 {
-                    return Some(sig.clone());
+                    return Some(sig);
                 }
             }
         }
