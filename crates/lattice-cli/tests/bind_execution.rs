@@ -2011,3 +2011,250 @@ pub fn sim_fs() -> bool
         );
     }
 }
+
+/// The `std::fs` path surface over a `sim` provider (D-119): `write`,
+/// then `metadata` answers the length and kind the table holds (and
+/// `modified = None` — a fixture has no clock), one-step `mkdir`
+/// mints directory rows `metadata` then reads as directories, `rename`
+/// moves the name, `remove_file` frees it, and the freed name's
+/// metadata refuses. `PathBuf`'s `join` answers the rooted/relative
+/// spellings. No bind crosses either leg: the trace holds no `b1|`
+/// lines and the replay is identical.
+#[test]
+fn fs_path_surface_executes_over_sim_provider() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("fs-path-sim");
+    package(
+        &dir,
+        r#"use std::fs::metadata;
+use std::fs::remove_file;
+use std::fs::rename;
+use std::fs::exists;
+use std::fs::write;
+use std::fs::PathBuf;
+use std::fs::drop_path_buf;
+use std::fs::Metadata;
+use std::sim::fs::Fs;
+use std::sim::fs::drop_mem;
+
+pub fn main() -> i64
+  provides(fs = std::sim::fs::Mem)
+  eff(fs) cost(time <= 4000000, work <= 4000000, mem <= 4000000)
+{
+  let mut cap = std::sim::fs::mem();
+  let mut verdict: i64 = 42i64;
+  let mut hello: own ByteBuf[8] = ByteBuf::new();
+  match hello.try_push(104u8) { Ok(_) => {} Err(_) => {} }
+  match hello.try_push(101u8) { Ok(_) => {} Err(_) => {} }
+  match hello.try_push(108u8) { Ok(_) => {} Err(_) => {} }
+  match hello.try_push(108u8) { Ok(_) => {} Err(_) => {} }
+  match hello.try_push(111u8) { Ok(_) => {} Err(_) => {} }
+  match write("a.txt", hello.as_bytes(), &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -1i64; }
+  }
+  hello.free();
+  let m: Metadata = match metadata("a.txt", &mut cap) {
+    Ok(m) => m,
+    Err(_) => { verdict = -2i64; Metadata { len: 0u64, is_dir: false, is_file: false, modified: Option::None } }
+  };
+  if m.len != 5u64 || !m.is_file || m.is_dir { verdict = -3i64; }
+  match m.modified { Option::Some(_) => { verdict = -4i64; } Option::None => {} }
+  if cap.mkdir_path("x") != 0i32 { verdict = -5i64; }
+  if cap.mkdir_path("x/y") != 0i32 { verdict = -5i64; }
+  if cap.mkdir_path("x/y/z") != 0i32 { verdict = -5i64; }
+  let md: Metadata = match metadata("x/y", &mut cap) {
+    Ok(m2) => m2,
+    Err(_) => { verdict = -6i64; Metadata { len: 0u64, is_dir: false, is_file: false, modified: Option::None } }
+  };
+  if !md.is_dir || md.is_file { verdict = -7i64; }
+  match rename("a.txt", "x/y/b.txt", &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -8i64; }
+  }
+  if exists("a.txt", &mut cap) { verdict = -9i64; }
+  if !exists("x/y/b.txt", &mut cap) { verdict = -10i64; }
+  match remove_file("x/y/b.txt", &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -11i64; }
+  }
+  if exists("x/y/b.txt", &mut cap) { verdict = -12i64; }
+  match metadata("x/y/b.txt", &mut cap) {
+    Ok(_) => { verdict = -13i64; }
+    Err(_) => {}
+  }
+  let p = PathBuf::from_str("logs");
+  let j = p.join("app.log");
+  if j.as_str().len() != 12u64 { verdict = -14i64; }
+  let rooted = p.join("/abs.txt");
+  if rooted.as_str().len() != 8u64 { verdict = -15i64; }
+  let empty = PathBuf::from_str("");
+  let ej = empty.join("rel.txt");
+  if ej.as_str().len() != 7u64 { verdict = -16i64; }
+  drop_path_buf(p);
+  drop_path_buf(j);
+  drop_path_buf(rooted);
+  drop_path_buf(empty);
+  drop_path_buf(ej);
+  drop_mem(cap);
+  verdict
+}"#,
+    );
+    let manifest = dir.join("lat.toml");
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(trace.matches("b1|").count(), 0, "trace:\n{trace}");
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+    let exe = dir.join("fspathsim_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}
+
+/// The `std::fs` path surface over the sys handler: `metadata` reads a
+/// real `stat` (length, kind bits, a real modification time — the
+/// substrate's timestamps exist, so `modified` is `Some`),
+/// `File::metadata`/`sync_all` go through the descriptor, one-step
+/// `mkdir` refuses a taken name, `rename` moves the file, `remove_file`
+/// frees it, and removing a directory refuses. This leg is also the
+/// regression for the extern-block naming collision: `std::sys::fs`
+/// now spells four bind blocks in one module, two of them (`fcntl.h`,
+/// `stdio.h`) with a single function each — named by a running count
+/// they elaborate; named by block size they collided as `extern#1`.
+#[test]
+fn fs_path_surface_executes_over_sys() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("fs-path-sys");
+    let base = dir.to_str().unwrap().to_string();
+    let source = r#"use std::fs::metadata;
+use std::fs::remove_file;
+use std::fs::rename;
+use std::fs::exists;
+use std::fs::write;
+use std::fs::File;
+use std::fs::close;
+use std::fs::OpenErr;
+use std::sim::fs::Fs;
+
+pub fn main(cap: &mut Cap[fs]) -> i64
+  eff(fs) cost(time <= 4000000, work <= 4000000, mem <= 4000000)
+{
+  let mut verdict: i64 = 42i64;
+  let mut hello: own ByteBuf[8] = ByteBuf::new();
+  match hello.try_push(104u8) { Ok(_) => {} Err(_) => {} }
+  match hello.try_push(101u8) { Ok(_) => {} Err(_) => {} }
+  match hello.try_push(108u8) { Ok(_) => {} Err(_) => {} }
+  match hello.try_push(108u8) { Ok(_) => {} Err(_) => {} }
+  match hello.try_push(111u8) { Ok(_) => {} Err(_) => {} }
+  match write("__DIR__/a.txt", hello.as_bytes(), cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -1i64; }
+  }
+  hello.free();
+  let m = match metadata("__DIR__/a.txt", cap) {
+    Ok(m) => m,
+    Err(_) => { verdict = -2i64; return verdict; }
+  };
+  if m.len != 5u64 || !m.is_file || m.is_dir { verdict = -3i64; }
+  match m.modified { Option::Some(_) => {} Option::None => { verdict = -4i64; } }
+  let mut f: own File = match File::create("__DIR__/b.txt", cap) {
+    Ok(f0) => f0,
+    Err(OpenErr::Failed) => { return -5i64; }
+  };
+  match f.sync_all(cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -6i64; }
+  }
+  let fm = match f.metadata(cap) {
+    Ok(m2) => m2,
+    Err(_) => { verdict = -7i64; std::fs::Metadata { len: 99u64, is_dir: false, is_file: false, modified: Option::None } }
+  };
+  if fm.len != 0u64 || !fm.is_file { verdict = -8i64; }
+  match close(f, cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -9i64; }
+  }
+  if cap.mkdir_path("__DIR__/sub") != 0i32 { verdict = -10i64; }
+  if cap.mkdir_path("__DIR__/sub") == 0i32 { verdict = -11i64; }
+  match metadata("__DIR__/sub", cap) {
+    Ok(md) => { if !md.is_dir || md.is_file { verdict = -12i64; } }
+    Err(_) => { verdict = -13i64; }
+  }
+  match rename("__DIR__/a.txt", "__DIR__/sub/a.txt", cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -14i64; }
+  }
+  if exists("__DIR__/a.txt", cap) { verdict = -15i64; }
+  if !exists("__DIR__/sub/a.txt", cap) { verdict = -16i64; }
+  match remove_file("__DIR__/sub/a.txt", cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -17i64; }
+  }
+  match metadata("__DIR__/sub/a.txt", cap) {
+    Ok(_) => { verdict = -18i64; }
+    Err(_) => {}
+  }
+  match remove_file("__DIR__/sub", cap) {
+    Ok(_) => { verdict = -19i64; }
+    Err(_) => {}
+  }
+  verdict
+}"#;
+    package(&dir, &source.replace("__DIR__", &base));
+    let manifest = dir.join("lat.toml");
+    let run = lat(&dir, &["run", manifest.to_str().unwrap()], &clang);
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+    // The VM leg already created `sub` in this scratch dir; clear it so
+    // the native leg's first mkdir is a creation, not an EEXIST.
+    let _ = std::fs::remove_dir_all(dir.join("sub"));
+    let exe = dir.join("fspathsys_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}

@@ -103,6 +103,10 @@ pub struct ModuleTree {
     pub uses: Vec<UseEntry>,
     /// trait name → canonical trait path, and impls per trait
     pub impls: Vec<ImplEntry>,
+    /// How many extern blocks have been named so far (the `extern#N`
+    /// counter — a running count like `impl#N`'s, never a block's own
+    /// size: two one-function blocks in a module must not collide).
+    pub extern_blocks: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +132,7 @@ impl ModuleTree {
             items: Vec::new(),
             uses: Vec::new(),
             impls: Vec::new(),
+            extern_blocks: 0,
         }
     }
 
@@ -299,7 +304,14 @@ fn collect_into(
                 );
             }
             ItemKind::Extern(b) => {
-                let sym = format!("extern#{}", b.items.len());
+                // Numbered by a running count (like `impl#N` above), NOT
+                // by the block's own item count: two blocks with the same
+                // number of functions in one module (a one-function
+                // `fcntl.h` block and a one-function `stdio.h` block)
+                // used to collide as `extern#1` (DUPLICATE_ITEM, found by
+                // the `std::sys::fs` path surface).
+                tree.extern_blocks += 1;
+                let sym = format!("extern#{}", tree.extern_blocks);
                 add(
                     tree,
                     out,

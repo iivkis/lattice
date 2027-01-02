@@ -366,6 +366,28 @@ extern "C" { fn probe_read() -> c_int eff(fs) cost(time <= 10, work <= 10, mem =
    элаборированный токен — отдельный срез). Регрессии — все три `stdio_*`
    теста в `bind_execution` (sys: те же 4 записи; `Sink` и `Capture`: ноль)
    и примеры `sink()`/`capture()`.
+   **Путь поверхности `std::fs` посажен (2027-01-01):** трейт `Fs`
+   расширен путёвым слоем подложки (`stat_path`/`stat_fd`/`unlink_path`/
+   `rename_path`/`mkdir_path`, те же формы кортежей, что `wall()` у часов);
+   хэндлер на токене отвечает `stat`/`fstat`/`unlink`/`rename`/`mkdir`-
+   bind'ами (`StatBuf` — `#[repr("C")]`-раскладка хостового glibc x86_64,
+   допущение ABI записано у структуры), `Mem` — колонкой `dead`
+   (unlink и замещение в `rename` помечают строку; имя при переименовании
+   дописывается в стор имён) и sentinel-временем `i64::MIN`
+   (`modified = None`: у фикстуры нет часов). Фасад: `Metadata` (pub-поля,
+   `Copy` по §4.1), `fs::metadata`/`remove_file`/`rename`,
+   `File::metadata` (`sync_all` был), `PathBuf::from_str`/`as_str`/`join`
+   и `drop_path_buf`. Отложено одним crossing'ом байты↔`String` (записано
+   в шапке `fs.lat`): `read_dir`, `create_dir_all` (префиксный обход
+   требует `&str`-префиксов — слайсы здесь `&[u8]`), компонентные запросы
+   `PathBuf` и `read_to_string`; одношаговый `mkdir_path` под обход
+   посажен везде, обход станет фасад-only изменением. Попутный баг
+   компилятора: имя extern-блока mint'илось числом его функций
+   (`extern#{items.len()}`) — два одноблочных bind'а `fcntl.h`/`stdio.h`
+   коллидировали `DUPLICATE_ITEM`; заменено бегущим счётчиком (как
+   `impl#N`). Регрессии — `bind_execution::fs_path_surface_executes_over_sys`
+   и `..._over_sim_provider` (VM/native 42; sim: трейс без bind'ов,
+   replay идентичен).
 1. **Провайдер как значение** — `std::sim` для того, что уже исполняется
    (сделано в этом срезе: `clock`, `rand`).
 2. **Линковка библиотечного типа и его `impl`** — сделано; это была отдельная

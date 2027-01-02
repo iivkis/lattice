@@ -305,6 +305,21 @@ impl SystemTime {
         SystemTime { secs: secs, nanos: nanos }
     }
 
+    /// The reading `secs` seconds past the epoch with nanosecond
+    /// remainder `nanos`, clamped into the invariant range: the
+    /// constructor `std::fs` builds `Metadata::modified` from, where the
+    /// two halves arrive as `eff(fs)` data (a stat answer) and no clock
+    /// is read. SPEC §12.2 inventories `now`/`duration_since` for this
+    /// type; this parts-constructor is the one addition, recorded in the
+    /// `std::fs` header.
+    fn from_unix(secs: i64, nanos: u64) -> SystemTime
+        eff() cost(time <= 16, work <= 16, mem = 0)
+    {
+        let n = if nanos < 4_294_967_296u64 { nanos as u32 } else { 999_999_999u32 };
+        let n = if n < 1_000_000_000u32 { n } else { 999_999_999u32 };
+        SystemTime { secs: secs, nanos: n }
+    }
+
     /// The span from `earlier` to this reading, or `Err` when `earlier` is
     /// after this reading. Pure: two readings, no clock read.
     fn duration_since(&self, earlier: SystemTime) -> Result[Duration, SystemTimeError]

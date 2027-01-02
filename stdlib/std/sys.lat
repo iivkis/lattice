@@ -115,13 +115,46 @@ pub mod clock {
 }
 
 /// The system filesystem: descriptor I/O from POSIX (`open`/`read`/`write`/
-/// `close`/`lseek`/`fsync`). This is the executable half the `std::fs`
+/// `close`/`lseek`/`fsync`) and the path surface (`stat`/`fstat`/`unlink`/
+/// `rename`/`mkdir`). This is the executable half the `std::fs`
 /// facade is built over, exactly as `clock` stands under `std::time`:
 /// raw descriptor numbers and byte counts here, `File` and error enums
 /// there. The numbers are the host ABI (`O_RDONLY` is `0`, the create
 /// triple `577` below is `O_WRONLY|O_CREAT|O_TRUNC` = `01|0100|01000`
 /// octal, mode `0666` octal is `438`); the facade never spells them.
 pub mod fs {
+    /// `struct stat` as the host ABI lays it out (glibc, the platforms
+    /// this toolchain's gates run on): ninety-six bytes of named fields
+    /// in kernel order, then padding to the full 144. Only `st_mode`,
+    /// `st_size` and the `st_mtim` pair are read — the rest is spelled
+    /// so the offsets land where the kernel writes them. Like the
+    /// octal constants on `open_create` above, this is a host-ABI
+    /// assumption stated plainly: a port to another ABI respells the
+    /// padding, nothing else.
+    #[repr("C")]
+    struct StatBuf {
+        dev: u64,
+        ino: u64,
+        nlink: u64,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        pad0: u32,
+        rdev: u64,
+        size: i64,
+        blksize: i64,
+        blocks: i64,
+        atim_sec: i64,
+        atim_nsec: i64,
+        mtim_sec: i64,
+        mtim_nsec: i64,
+        ctim_sec: i64,
+        ctim_nsec: i64,
+        pad1: u64,
+        pad2: u64,
+        pad3: u64,
+    }
+
     #[bind(lib = "c", header = "fcntl.h", cap = "fs")]
     extern "C" {
         // `open` is variadic in C; the three-argument spelling used here
@@ -140,6 +173,48 @@ pub mod fs {
         fn close(fd: i32) -> i32;
         fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
         fn fsync(fd: i32) -> i32;
+        fn unlink(path: &str) -> i32;
+    }
+
+    #[bind(lib = "c", header = "stdio.h", cap = "fs")]
+    extern "C" {
+        fn rename(old: &str, new: &str) -> i32;
+    }
+
+    #[bind(lib = "c", header = "sys/stat.h", cap = "fs")]
+    extern "C" {
+        fn stat(path: &str, buf: &mut StatBuf) -> i32;
+        fn fstat(fd: i32, buf: &mut StatBuf) -> i32;
+        fn mkdir(path: &str, mode: u32) -> i32;
+    }
+
+    impl StatBuf {
+        /// A zeroed answer buffer: the kernel writes the fields it
+        /// fills; the padding and any field a short answer leaves are
+        /// read as the zeros they were initialised with.
+        fn zero() -> StatBuf
+            eff() cost(time <= 16, work <= 16, mem <= 16)
+        {
+            StatBuf {
+                dev: 0u64, ino: 0u64, nlink: 0u64, mode: 0u32, uid: 0u32, gid: 0u32,
+                pad0: 0u32, rdev: 0u64, size: 0i64, blksize: 0i64, blocks: 0i64,
+                atim_sec: 0i64, atim_nsec: 0i64, mtim_sec: 0i64, mtim_nsec: 0i64,
+                ctim_sec: 0i64, ctim_nsec: 0i64, pad1: 0u64, pad2: 0u64, pad3: 0u64,
+            }
+        }
+
+        /// The trait's metadata tuple read out of a filled answer:
+        /// `(rc, len, is_dir, is_file, mtime_sec, mtime_nsec)`. The kind
+        /// bits are `S_IFMT` (`060000` octal `61440`): directory `040000`
+        /// (`16384`), regular file `0100000` (`32768`); anything else — a
+        /// fifo, a socket, a device — is neither, which is the honest
+        /// answer for the two questions the facade asks.
+        fn parts(&self) -> (i32, u64, bool, bool, i64, u64)
+            eff() cost(time <= 16, work <= 16, mem = 0)
+        {
+            let kind = self.mode & 61440u32;
+            (0i32, self.size as u64, kind == 16384u32, kind == 32768u32, self.mtim_sec, self.mtim_nsec as u64)
+        }
     }
 
     /// Open `path` read-only. The descriptor, or `-1` when the open failed
@@ -220,6 +295,65 @@ pub mod fs {
         fsync(fd)
     }
 
+    /// Metadata of `path` as the trait tuple: `(rc, len, is_dir,
+    /// is_file, mtime_sec, mtime_nsec)`, `rc` nonzero on refusal.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn stat_path(cap: &mut Cap[fs], path: &str) -> (i32, u64, bool, bool, i64, u64)
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        let mut buf = StatBuf::zero();
+        let rc = stat(path, &mut buf);
+        if rc == 0i32 { buf.parts() } else { (-1i32, 0u64, false, false, 0i64, 0u64) }
+    }
+
+    /// Metadata of the open descriptor `fd`, as `stat_path`.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn stat_fd(cap: &mut Cap[fs], fd: i32) -> (i32, u64, bool, bool, i64, u64)
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        let mut buf = StatBuf::zero();
+        let rc = fstat(fd, &mut buf);
+        if rc == 0i32 { buf.parts() } else { (-1i32, 0u64, false, false, 0i64, 0u64) }
+    }
+
+    /// Remove the file at `path`: `0` on success, `-1` on refusal
+    /// (missing, a directory, unpermitted — the errno kind is not
+    /// crossed, as everywhere in this substrate).
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn unlink_path(cap: &mut Cap[fs], path: &str) -> i32
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        unlink(path)
+    }
+
+    /// Rename `from` to `to`: `0` on success, `-1` on refusal.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn rename_path(cap: &mut Cap[fs], from: &str, to: &str) -> i32
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        rename(from, to)
+    }
+
+    /// Create the single directory `path` (mode `0777` subject to the
+    /// process umask): `0` on success, `-1` on refusal — taken name or
+    /// missing parent alike.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn mkdir_path(cap: &mut Cap[fs], path: &str) -> i32
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        mkdir(path, 511u32)
+    }
+
     /// The sys handler of the kind (D-119 step 2): the `fs` provider
     /// trait's descriptor surface on the token itself. A facade's
     /// `cap.open_ro(..)` / `cap.read_into(..)` / … in the default
@@ -229,9 +363,11 @@ pub mod fs {
     /// (the handler receiver's shape: an open table's positions advance,
     /// so the trait's methods take `&mut self`, and a mutable borrow
     /// read through the mode is still the injected token — the bind gate
-    /// strips the mode). Only the descriptor surface is implemented:
-    /// `stat`/`read_at` are the provider's test-facing queries and are
-    /// never asked of the token (as `draw` is never asked of `Cap[rand]`).
+    /// strips the mode). The descriptor surface and the path surface
+    /// (`stat`/`unlink`/`rename`/`mkdir`) are implemented; the &self
+    /// queries `stat`/`read_at` stay the provider's test-facing ones and
+    /// are never asked of the token (as `draw` is never asked of
+    /// `Cap[rand]`).
     impl std::sim::fs::Fs for Cap[fs] {
         fn open_ro(&mut self, path: &str) -> i32
             eff(fs) cost(time <= 32, work <= 32, mem <= 32)
@@ -273,6 +409,36 @@ pub mod fs {
             eff(fs) cost(time <= 32, work <= 32, mem <= 32)
         {
             sync_fd(self, fd)
+        }
+
+        fn stat_path(&mut self, path: &str) -> (i32, u64, bool, bool, i64, u64)
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            stat_path(self, path)
+        }
+
+        fn stat_fd(&mut self, fd: i32) -> (i32, u64, bool, bool, i64, u64)
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            stat_fd(self, fd)
+        }
+
+        fn unlink_path(&mut self, path: &str) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            unlink_path(self, path)
+        }
+
+        fn rename_path(&mut self, from: &str, to: &str) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            rename_path(self, from, to)
+        }
+
+        fn mkdir_path(&mut self, path: &str) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            mkdir_path(self, path)
         }
     }
 }

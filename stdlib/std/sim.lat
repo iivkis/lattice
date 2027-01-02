@@ -479,6 +479,34 @@ pub fn main() -> i64
         /// Flush `fd`: `0`, or `-1`.
         fn sync_fd(&mut self, fd: i32) -> i32
             eff(fs) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// Metadata of `path`: `(rc, len, is_dir, is_file, mtime_sec,
+        /// mtime_nsec)` — a nonzero `rc` refuses and the rest answer
+        /// zero/false. `mtime_sec` is `i64` minimum when the provider
+        /// keeps no timestamps (a fixture table has no clock to ask):
+        /// the facade reads that as `modified = None`, never as a date.
+        fn stat_path(&mut self, path: &str) -> (i32, u64, bool, bool, i64, u64)
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// The same answers for an open descriptor `fd`.
+        fn stat_fd(&mut self, fd: i32) -> (i32, u64, bool, bool, i64, u64)
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// Remove the file `path`: `0`, or `-1` — missing, or a
+        /// directory (`unlink` refuses those; a directory is removed
+        /// whole or not at all, and this surface has no `rmdir` verb).
+        fn unlink_path(&mut self, path: &str) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// Rename `from` to `to`, replacing a file there: `0`, or `-1`.
+        fn rename_path(&mut self, from: &str, to: &str) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// Create the single directory `path`: `0`, or `-1` when the
+        /// name is taken. The facade's `create_dir_all` is a prefix walk
+        /// over this one-step verb.
+        fn mkdir_path(&mut self, path: &str) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32);
     }
 
     /// A directory written down in a test: named rows, added at construction
@@ -545,6 +573,15 @@ pub fn main() -> i64
         pub open: own Vec[bool],
         /// Per row: whether the descriptor was opened for writing.
         pub w: own Vec[bool],
+        /// Per row: whether the row was removed (`unlink`) or replaced
+        /// away (`rename` onto it). A dead row's bytes stay in the store
+        /// (the table is append-only; a name once given may be minted
+        /// again as a fresh row), but no lookup, descriptor, or query
+        /// reaches it — which is also why an open descriptor to a
+        /// removed name dies with the unlink here, where POSIX would
+        /// keep the inode alive behind the descriptor. The fixture
+        /// states the simplification instead of simulating inodes.
+        pub dead: own Vec[bool],
     }
 
     /// Give back a `Mem` table.
@@ -605,7 +642,7 @@ pub fn main() -> i64
     {
         Mem {
             ndata: Vec::new(), noffs: Vec::new(), nlens: Vec::new(), dirs: Vec::new(), offs: Vec::new(), lens: Vec::new(),
-            data: Vec::new(), pos: Vec::new(), open: Vec::new(), w: Vec::new(),
+            data: Vec::new(), pos: Vec::new(), open: Vec::new(), w: Vec::new(), dead: Vec::new(),
         }
     }
 
@@ -690,6 +727,7 @@ pub fn main() -> i64
             self.pos.push(0u64);
             self.open.push(false);
             self.w.push(false);
+            self.dead.push(false);
             e.free();
         }
 
@@ -727,12 +765,14 @@ pub fn main() -> i64
 
         /// The row a path names, or `-1`: the linear scan every query
         /// starts with. The table is a test's fixture, not a database.
+        /// A removed row (`dead`) is skipped: its name is free again,
+        /// and a later `open_create`/`mkdir` mints a new row for it.
         fn slot(&self, path: &str) -> i64
             eff() cost(time <= 64 * (self.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.nlens.len() + 1) * (path.len() + 1), mem = 0)
         {
             let n = self.nlens.len();
             fold (i = 0u64) meas(n - i, LINEAR) inv(i <= n) init by lia {
-                if i < n && self.name_eq(i, path) {
+                if i < n && !self.dead_at(i) && self.name_eq(i, path) {
                     done (i as i64);
                 } else if i < n {
                     next i = i + 1u64;
@@ -742,12 +782,14 @@ pub fn main() -> i64
             }
         }
 
-        /// The row a descriptor names, or `-1` when it is not a row.
+        /// The row a descriptor names, or `-1` when it is not a row —
+        /// or is a removed row: an unlink kills the descriptor with the
+        /// name here (see the `dead` column's note on the simplification).
         fn row_of(&self, fd: i32) -> i64
             eff() cost(time <= 8, work <= 8, mem = 0)
         {
             let f = fd as i64;
-            if f >= 0i64 && (f as u64) < self.nlens.len() { f } else { -1i64 }
+            if f >= 0i64 && (f as u64) < self.nlens.len() && !self.dead_at(f as u64) { f } else { -1i64 }
         }
 
         fn is_dir_at(&self, slot: u64) -> bool
@@ -804,6 +846,15 @@ pub fn main() -> i64
             }
         }
 
+        fn dead_at(&self, slot: u64) -> bool
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.dead.get(slot) {
+                Option::Some(b) => b,
+                Option::None => false,
+            }
+        }
+
         // Element writes go through a guarded local handle: a field path
         // would rebuild the enclosing value (D-98), and the guard is on
         // the handle itself, which is what the solver tracks.
@@ -852,6 +903,33 @@ pub fn main() -> i64
             }
         }
 
+        fn set_dead(&mut self, slot: u64)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let dead = &mut self.dead;
+            if slot < dead.len() {
+                dead[slot] = true;
+            }
+        }
+
+        fn set_noff(&mut self, slot: u64, x: u64)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let noffs = &mut self.noffs;
+            if slot < noffs.len() {
+                noffs[slot] = x;
+            }
+        }
+
+        fn set_nlen(&mut self, slot: u64, x: u64)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let nlens = &mut self.nlens;
+            if slot < nlens.len() {
+                nlens[slot] = x;
+            }
+        }
+
         /// Append a named file that does not exist yet and open it for
         /// writing: the row `open_create` mints for a new name.
         fn create(&mut self, path: &str) -> i64
@@ -872,6 +950,35 @@ pub fn main() -> i64
             self.pos.push(0u64);
             self.open.push(true);
             self.w.push(true);
+            self.dead.push(false);
+            row as i64
+        }
+
+        /// Mint a directory row for `path` and answer its row number:
+        /// the row `mkdir_path` adds when the name is free. The table's
+        /// names are flat strings — a `a/b` row does not consult an `a`
+        /// row — so one-step creation here needs no parent walk; the
+        /// facade's `create_dir_all` mints the prefixes itself, in
+        /// order, and each lands as its own row.
+        fn mkdir_row(&mut self, path: &str) -> i64
+            eff() cost(time <= 64 * (path.len() + 1), work <= 64 * (path.len() + 1), mem <= 64 * (self.nlens.len() + 1))
+        {
+            let row = self.nlens.len();
+            let noff = self.ndata.len();
+            let mut k: u64 = 0u64;
+            while k < path.len() {
+                self.ndata.push(path[k]);
+                k = k + 1u64;
+            }
+            self.noffs.push(noff);
+            self.nlens.push(path.len());
+            self.dirs.push(true);
+            self.offs.push(self.data.len());
+            self.lens.push(0u64);
+            self.pos.push(0u64);
+            self.open.push(false);
+            self.w.push(false);
+            self.dead.push(false);
             row as i64
         }
     }
@@ -1095,6 +1202,94 @@ pub fn main() -> i64
             let s = self.row_of(fd);
             if s >= 0i64 && self.open_at(s as u64) { 0i32 } else { -1i32 }
         }
+
+        // The path surface (the rest of `std::fs`'s inventory): the same
+        // answers the sys handler gives, over the table. Timestamps do
+        // not exist here — a fixture has no clock — so every stat answers
+        // the `i64` minimum sentinel the facade reads as `modified =
+        // None`.
+
+        fn stat_path(&mut self, path: &str) -> (i32, u64, bool, bool, i64, u64)
+            eff() cost(time <= 64 * (self.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.nlens.len() + 1) * (path.len() + 1), mem = 0)
+        {
+            let s = self.slot(path);
+            if s < 0i64 {
+                (-1i32, 0u64, false, false, i64::MIN, 0u64)
+            } else {
+                let i = s as u64;
+                let isd = self.is_dir_at(i);
+                (0i32, if isd { 0u64 } else { self.len_at(i) }, isd, !isd, i64::MIN, 0u64)
+            }
+        }
+
+        fn stat_fd(&mut self, fd: i32) -> (i32, u64, bool, bool, i64, u64)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let s = self.row_of(fd);
+            if s < 0i64 {
+                (-1i32, 0u64, false, false, i64::MIN, 0u64)
+            } else {
+                let i = s as u64;
+                let isd = self.is_dir_at(i);
+                (0i32, if isd { 0u64 } else { self.len_at(i) }, isd, !isd, i64::MIN, 0u64)
+            }
+        }
+
+        fn unlink_path(&mut self, path: &str) -> i32
+            eff() cost(time <= 64 * (self.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.nlens.len() + 1) * (path.len() + 1), mem = 0)
+        {
+            let s = self.slot(path);
+            if s < 0i64 {
+                -1i32
+            } else if self.is_dir_at(s as u64) {
+                -1i32
+            } else {
+                let i = s as u64;
+                self.set_dead(i);
+                self.set_open(i, false);
+                0i32
+            }
+        }
+
+        fn rename_path(&mut self, from: &str, to: &str) -> i32
+            eff() cost(time <= 64 * (self.nlens.len() + 1) * (from.len() + to.len() + 1), work <= 64 * (self.nlens.len() + 1) * (from.len() + to.len() + 1), mem <= 64 * (to.len() + 1))
+        {
+            let s = self.slot(from);
+            if s < 0i64 {
+                -1i32
+            } else {
+                let i = s as u64;
+                let t = self.slot(to);
+                if t >= 0i64 && (self.is_dir_at(i) || self.is_dir_at(t as u64)) {
+                    -1i32
+                } else {
+                    if t >= 0i64 {
+                        self.set_dead(t as u64);
+                    }
+                    let noff = self.ndata.len();
+                    let mut k: u64 = 0u64;
+                    while k < to.len() {
+                        self.ndata.push(to[k]);
+                        k = k + 1u64;
+                    }
+                    self.set_noff(i, noff);
+                    self.set_nlen(i, to.len());
+                    0i32
+                }
+            }
+        }
+
+        fn mkdir_path(&mut self, path: &str) -> i32
+            eff() cost(time <= 64 * (self.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.nlens.len() + 1) * (path.len() + 1), mem <= 64 * (self.nlens.len() + path.len() + 1))
+        {
+            let s = self.slot(path);
+            if s >= 0i64 {
+                -1i32
+            } else {
+                let r = self.mkdir_row(path);
+                if r < 2147483648i64 { 0i32 } else { -1i32 }
+            }
+        }
     }
 
     /// A `Mem` table with a scratch-name supply: `fresh_name` hands out
@@ -1223,6 +1418,36 @@ pub fn main() -> i64
             eff() cost(time <= 8, work <= 8, mem = 0)
         {
             self.inner.sync_fd(fd)
+        }
+
+        fn stat_path(&mut self, path: &str) -> (i32, u64, bool, bool, i64, u64)
+            eff() cost(time <= 64 * (self.inner.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.inner.nlens.len() + 1) * (path.len() + 1), mem = 0)
+        {
+            self.inner.stat_path(path)
+        }
+
+        fn stat_fd(&mut self, fd: i32) -> (i32, u64, bool, bool, i64, u64)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            self.inner.stat_fd(fd)
+        }
+
+        fn unlink_path(&mut self, path: &str) -> i32
+            eff() cost(time <= 64 * (self.inner.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.inner.nlens.len() + 1) * (path.len() + 1), mem = 0)
+        {
+            self.inner.unlink_path(path)
+        }
+
+        fn rename_path(&mut self, from: &str, to: &str) -> i32
+            eff() cost(time <= 64 * (self.inner.nlens.len() + 1) * (from.len() + to.len() + 1), work <= 64 * (self.inner.nlens.len() + 1) * (from.len() + to.len() + 1), mem <= 64 * (to.len() + 1))
+        {
+            self.inner.rename_path(from, to)
+        }
+
+        fn mkdir_path(&mut self, path: &str) -> i32
+            eff() cost(time <= 64 * (self.inner.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.inner.nlens.len() + 1) * (path.len() + 1), mem <= 64 * (self.inner.nlens.len() + path.len() + 1))
+        {
+            self.inner.mkdir_path(path)
         }
     }
 }
