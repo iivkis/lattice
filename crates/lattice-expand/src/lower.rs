@@ -20655,8 +20655,16 @@ impl<'a> Lowerer<'a> {
         let cval = self.materialise(&c);
         let mut exit_args = params.clone();
         exit_args.extend(carried_params.iter().copied());
+        // The branch leaves from wherever the condition ended, not from
+        // the head: a short-circuit `&&`/`||` (or an if-expression)
+        // condition splits the head region and sets the head's own
+        // terminator to reach its eval/join regions, and overwriting it
+        // here orphaned them — the loop head then branched on a join
+        // parameter no edge fed, and the body never ran (D-125). This is
+        // the same shape `lower_if` uses after its condition.
+        let cond_end = self.regions[self.cur].id;
         self.set_term(
-            head,
+            cond_end,
             Terminator::Br {
                 cond: cval,
                 then_args: vec![],
