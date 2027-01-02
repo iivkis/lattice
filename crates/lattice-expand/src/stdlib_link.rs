@@ -79,6 +79,23 @@ fn source(module: &str) -> Option<&'static str> {
         .map(|(_, src)| *src)
 }
 
+/// Parsed stdlib module items, parsed once per process: `splice` runs per
+/// linking round and `nominal` per constructor lookup, and both re-parsed
+/// the whole file on every call. Every module `source` answers for is in
+/// `MODULES`, so the cache built from the same table cannot miss one.
+fn parsed_module(module: &'static str) -> &'static Vec<Item> {
+    static PARSED: std::sync::OnceLock<std::collections::BTreeMap<&'static str, Vec<Item>>> =
+        std::sync::OnceLock::new();
+    let all = PARSED.get_or_init(|| {
+        MODULES
+            .iter()
+            .map(|(path, src)| (*path, lattice_parser::parse_program(0, src).program.items))
+            .collect()
+    });
+    all.get(module)
+        .expect("`MODULES` holds every module `source` answers for")
+}
+
 /// The key of a `core`/`std` struct, enum or alias that `key` names, when the
 /// standard files declare one.
 ///
@@ -91,9 +108,9 @@ fn source(module: &str) -> Option<&'static str> {
 /// a nested module (`std::ser::json`) asks no new question.
 pub fn nominal(key: &str) -> Option<String> {
     let (module, path) = locate(key)?;
-    let src = source(module)?;
-    let items = lattice_parser::parse_program(0, src).program.items;
-    let item = find_item(&items, &path)?;
+    source(module)?;
+    let items = parsed_module(module);
+    let item = find_item(items, &path)?;
     matches!(
         item.kind,
         ItemKind::Struct(_) | ItemKind::Enum(_) | ItemKind::TypeAlias(_)
@@ -345,20 +362,16 @@ fn insert(items: &mut Vec<Item>, path: &[String], item: Item) -> bool {
 /// exists to close), and the linking loop must not retry it.
 pub fn splice(items: &mut Vec<Item>, keys: &BTreeSet<String>) -> Vec<String> {
     let mut missing = Vec::new();
-    let mut parsed: std::collections::BTreeMap<&'static str, Vec<Item>> =
-        std::collections::BTreeMap::new();
     for key in keys {
         let Some((module, path)) = locate(key) else {
             missing.push(key.clone());
             continue;
         };
-        let Some(src) = source(module) else {
+        if source(module).is_none() {
             missing.push(key.clone());
             continue;
-        };
-        let file = parsed
-            .entry(module)
-            .or_insert_with(|| lattice_parser::parse_program(0, src).program.items);
+        }
+        let file = parsed_module(module);
         let Some(item) = find_item(file, &path) else {
             // A trait method is a declaration the implementing type supplies
             // (`core::fmt::Display::fmt`): there is no library body to link, and

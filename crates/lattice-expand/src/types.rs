@@ -333,6 +333,14 @@ pub struct TypeTable {
     /// touched — and it is a `RefCell` because resolution happens behind `&self`
     /// in lowering, where the callee's type is already in hand.
     pub resolved_standard: std::cell::RefCell<BTreeSet<String>>,
+    /// The predicate-derivation environment (`def_env`), built once per
+    /// table: it clones every registered struct/enum definition, and
+    /// `holds` consults it on (nearly) every call site in lowering — an
+    /// uncached build per query was the single largest cost in expanding
+    /// a program that links library bodies. Filled lazily on first use,
+    /// which is always after `build` has registered everything (the
+    /// struct/enum/foreign maps are read-only afterwards).
+    pub def_env_cache: std::cell::RefCell<Option<std::rc::Rc<TypeDefEnv>>>,
     /// `Cap[k]` elaboration for this instantiation (`docs/TESTABILITY.md`
     /// §2, SPEC §4.4): capability kind → the concrete provider type a root
     /// named in `provides(k = P)`. Empty in the default (sys)
@@ -770,7 +778,7 @@ impl TypeTable {
             .map(|k| k.rsplit("::").next().unwrap_or(k).to_string())
             .collect();
         for (module, item) in standard_type_items() {
-            match item.kind {
+            match &item.kind {
                 ItemKind::Enum(e) => {
                     let info = EnumInfo {
                         name: e.name.name.clone(),
@@ -1924,7 +1932,12 @@ fn standard_signatures() -> &'static BTreeMap<String, FnSignature> {
 
 /// Parse the standard declarations needed by layout and trait signatures.
 /// This is intentionally shared with the source-based signature index.
-fn standard_type_items() -> Vec<(Vec<String>, Item)> {
+fn standard_type_items() -> &'static [(Vec<String>, Item)] {
+    static ITEMS: std::sync::OnceLock<Vec<(Vec<String>, Item)>> = std::sync::OnceLock::new();
+    return ITEMS.get_or_init(standard_type_items_once);
+}
+
+fn standard_type_items_once() -> Vec<(Vec<String>, Item)> {
     let mut out = Vec::new();
     for (module, src) in [
         (
@@ -2333,7 +2346,16 @@ pub fn named_type(name: &str, args: Vec<TypeArg>, span: lattice_ast::Span) -> Ty
 
 impl TypeTable {
     /// Environment consumed by the TCB's predicate derivation.
-    fn def_env(&self) -> TypeDefEnv {
+    fn def_env(&self) -> std::rc::Rc<TypeDefEnv> {
+        if let Some(env) = self.def_env_cache.borrow().as_ref() {
+            return env.clone();
+        }
+        let env = std::rc::Rc::new(self.build_def_env());
+        *self.def_env_cache.borrow_mut() = Some(env.clone());
+        env
+    }
+
+    fn build_def_env(&self) -> TypeDefEnv {
         let mut env = TypeDefEnv::default();
         // Keyed by qualified name first (D-119): predicate derivation looks a
         // type up by its rendered path (`inner::Mem`), so the environment must

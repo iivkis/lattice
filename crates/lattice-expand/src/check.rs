@@ -388,25 +388,62 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
 /// the round consulted, repeat. A key with no body to link is reported once
 /// (`STDLIB_UNLINKED`, beside the findings of the round that consulted it)
 /// and linking stops there.
+/// The demanded keys not yet linked. A trait symbol and the base key the
+/// handler synthesis lands (`std::sys::clock::Cap::wall` vs
+/// `...::wall@Clock`) name the same impl item — `splice` strips the
+/// `@Trait` suffix when matching — so either form in `linked` satisfies
+/// the other without a second splice of a body that is already there.
+fn unlinked(
+    wanted: &std::collections::BTreeSet<String>,
+    linked: &std::collections::BTreeSet<String>,
+) -> std::collections::BTreeSet<String> {
+    fn base(key: &str) -> &str {
+        key.split('@').next().unwrap_or(key)
+    }
+    let bases: std::collections::BTreeSet<&str> = linked.iter().map(|k| base(k)).collect();
+    wanted
+        .iter()
+        .filter(|k| !bases.contains(base(k)))
+        .cloned()
+        .collect()
+}
+
 fn expand_linked(mut items: Vec<Item>, config: &ExpandConfig) -> Expansion {
     let mut linked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut ex = expand_once(&items, config);
+    // Demand rounds: grow `items` to the linking fixpoint by lowering only
+    // the bodies each splice adds. Demands are recorded against signatures,
+    // which the type table has in full from the first round, so a body
+    // lowered once names everything it will ever name — re-lowering the
+    // whole program per round (the old fixed point) repeated that work for
+    // every round the demand graph is deep. The validating expansion in
+    // the outer loop is the old loop's round unchanged; if it still names
+    // an unlinked body, its splice feeds the next demand phase, which
+    // lowers only the newcomers.
+    let mut missing: Vec<String> = Vec::new();
+    let mut lowered_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     loop {
-        let mut wanted: std::collections::BTreeSet<String> = ex
-            .types
-            .resolved_standard
-            .borrow()
-            .difference(&linked)
-            .cloned()
-            .collect();
-        wanted.extend(handler_keys(&items, &ex.types).difference(&linked).cloned());
-        if wanted.is_empty() {
-            return ex;
+        if missing.is_empty() {
+            let mut demand_cfg = config.clone();
+            demand_cfg.policy = false;
+            loop {
+                let ex = expand_once(&items, &demand_cfg, Some(&lowered_names));
+                lowered_names.extend(ex.lowered.funcs.iter().map(|f| f.name.clone()));
+                let mut wanted = unlinked(&ex.types.resolved_standard.borrow(), &linked);
+                wanted.extend(unlinked(&handler_keys(&items, &ex.types), &linked));
+                if wanted.is_empty() {
+                    break;
+                }
+                // Marked before the splice: a key with no body to link is
+                // reported once and never retried, `splice` says which ones
+                // those are.
+                linked.extend(wanted.iter().cloned());
+                missing = crate::stdlib_link::splice(&mut items, &wanted);
+                if !missing.is_empty() {
+                    break;
+                }
+            }
         }
-        // Marked before the splice: a key with no body to link is reported once
-        // and never retried, `splice` says which ones those are.
-        linked.extend(wanted.iter().cloned());
-        let missing = crate::stdlib_link::splice(&mut items, &wanted);
+        let mut ex = expand_once(&items, config, None);
         if !missing.is_empty() {
             ex.diagnostics.push(
                 Diagnostic::new(
@@ -422,7 +459,15 @@ fn expand_linked(mut items: Vec<Item>, config: &ExpandConfig) -> Expansion {
             );
             return ex;
         }
-        ex = expand_once(&items, config);
+        let mut wanted = unlinked(&ex.types.resolved_standard.borrow(), &linked);
+        wanted.extend(unlinked(&handler_keys(&items, &ex.types), &linked));
+        if wanted.is_empty() {
+            return ex;
+        }
+        // Marked before the splice: a key with no body to link is reported
+        // once and never retried, `splice` says which ones those are.
+        linked.extend(wanted.iter().cloned());
+        missing = crate::stdlib_link::splice(&mut items, &wanted);
     }
 }
 
@@ -986,7 +1031,15 @@ fn dedup_diagnostics(diags: &mut Vec<Diagnostic>) {
     });
 }
 
-fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
+fn expand_once(
+    items: &[Item],
+    config: &ExpandConfig,
+    // `Some(names)` is a demand round (`expand_linked`): lower only the
+    // functions whose symbol is not in `names`, and skip the bind-certificates
+    // stage — the round exists to discover what the newly spliced bodies
+    // name, and its diagnostics are discarded. `None` is the full expansion.
+    demand: Option<&std::collections::BTreeSet<String>>,
+) -> Expansion {
     let mut ex = Expansion::default();
 
     // 1. `#[cfg]` elision.
@@ -1222,7 +1275,10 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
     let mut bind_diags = Vec::new();
     let blocks = bind::collect_blocks(&flat_items, &types, &mut bind_diags);
     for block in &blocks {
-        let answer = if config.preflight && block.header.as_deref() != Some("none") {
+        let answer = if demand.is_none()
+            && config.preflight
+            && block.header.as_deref() != Some("none")
+        {
             let result = bind::preflight(block, &types, &config.include_dirs);
             if let bind::Preflight::Failed { output } = &result {
                 bind_diags.push(
@@ -1321,14 +1377,27 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
         ex.diagnostics.extend(strict_diags);
     }
     let macros_rc = std::rc::Rc::new(macro_table.clone());
+    // Injected drop glue (`__lat_drop_*`, stage 3b) is set aside here and
+    // lowered after the program's own functions — only if that lowering
+    // emitted a call to it (below). An uncalled helper is pruned anyway;
+    // lowering its generic body on every expansion, and linking the
+    // container bodies it names, is pure cost.
+    let mut glue_decls: Vec<&FnDecl> = Vec::new();
     for (module, item) in &flat {
         match &item.kind {
             ItemKind::Fn(decl) => {
+                if decl.name.name.starts_with("__lat_drop_") {
+                    glue_decls.push(decl);
+                    continue;
+                }
                 let name = if module.is_empty() {
                     decl.name.name.clone()
                 } else {
                     format!("{}::{}", module.join("::"), decl.name.name)
                 };
+                if demand.is_some_and(|done| done.contains(&name)) {
+                    continue;
+                }
                 lower_one(
                     decl,
                     &name,
@@ -1369,6 +1438,9 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
                         } else {
                             format!("{}::{qualified}", module.join("::"))
                         };
+                        if demand.is_some_and(|done| done.contains(&qualified)) {
+                            continue;
+                        }
                         lower_one(
                             decl,
                             &qualified,
@@ -1383,6 +1455,46 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
                 }
             }
             _ => {}
+        }
+    }
+    // Lower the drop glue the program's lowering actually called (the
+    // fixed point covers a helper whose own lowering drops a container
+    // of its element type).
+    {
+        use lattice_ast::core::{CallTarget, Op};
+        let mut glue_done: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        loop {
+            let called: std::collections::BTreeSet<String> = lowered
+                .funcs
+                .iter()
+                .flat_map(|f| f.regions.iter())
+                .flat_map(|r| r.instrs.iter())
+                .filter_map(|ins| match &ins.op {
+                    Op::Call {
+                        target: CallTarget::Builtin(name),
+                        ..
+                    } if name.starts_with("__lat_drop_") && !glue_done.contains(name) => {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if called.is_empty() {
+                break;
+            }
+            for decl in glue_decls.iter().filter(|d| called.contains(&d.name.name)) {
+                lower_one(
+                    decl,
+                    &decl.name.name.clone(),
+                    None,
+                    None,
+                    &[],
+                    &types,
+                    &macros_rc,
+                    &mut lowered,
+                );
+                glue_done.insert(decl.name.name.clone());
+            }
         }
     }
     ex.diagnostics.append(&mut lowered.diags);
