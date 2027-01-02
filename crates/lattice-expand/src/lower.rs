@@ -12754,6 +12754,249 @@ impl<'a> Lowerer<'a> {
         Ok(Typed::unit(span))
     }
 
+    /// Read element `index` of an already-lowered array value through the
+    /// ordinary index parts (obligations included), for the elementwise
+    /// equality below. The receiver expression is only naming context for
+    /// proof facts; the operand itself is handed in pre-lowered so it is
+    /// evaluated once, however many elements are compared.
+    fn read_array_element(
+        &mut self,
+        recv: &Expr,
+        base: &Typed,
+        index: i128,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let idx_expr = Expr::new(
+            ExprKind::Lit(Lit::Int {
+                value: index,
+                suffix: Some("u64".to_string()),
+            }),
+            span,
+        );
+        match self.lower_index_parts(recv, Some(base.clone()), &idx_expr, &None, &None, span)? {
+            IndexPlace::Slice(t) => Ok(t),
+            IndexPlace::Element {
+                base,
+                index,
+                elem_ty,
+                label,
+                vec,
+            } => {
+                if vec {
+                    let v = self.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("__lat_vec_at".to_string()),
+                            nargs: 2,
+                        },
+                        vec![base, index],
+                        vec![],
+                    );
+                    self.annotate_call(v, vec![], vec![elem_ty.clone()], BTreeMap::new());
+                    return Ok(Typed {
+                        op: Operand::Value(v),
+                        ty: elem_ty,
+                        label,
+                    });
+                }
+                let v = self.emit_typed(
+                    Op::Read {
+                        ty: type_key(&elem_ty),
+                    },
+                    vec![base, index],
+                    vec![],
+                    elem_ty.clone(),
+                );
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: elem_ty,
+                    label,
+                })
+            }
+        }
+    }
+
+    /// Conjunction of already-computed pure conditions as a region chain
+    /// in the shape of `&&` lowering: each join branches on the accumulated
+    /// truth, each eval region on the next condition. The conditions are
+    /// reads and comparisons (no effects), so computing them up front in
+    /// the entry region does not change the meaning.
+    fn lower_all_true(&mut self, conds: Vec<ValueId>, span: Span) -> Typed {
+        let bool_ty = path_type("bool", span);
+        let lit = |v: bool| Typed {
+            op: Operand::Lit(LitVal::Bool(v)),
+            ty: bool_ty.clone(),
+            label: Label::Public,
+        };
+        if conds.is_empty() {
+            let v = self.materialise(&lit(true));
+            return Typed {
+                op: Operand::Value(v),
+                ty: bool_ty,
+                label: Label::Public,
+            };
+        }
+        let true_v = self.materialise(&lit(true));
+        let false_v = self.materialise(&lit(false));
+        let result_reg = self.new_region("arr_eq.result");
+        let acc_reg = self.new_region("arr_eq.join");
+        let entry = self.regions[self.cur].id;
+        self.set_term(
+            entry,
+            Terminator::Jmp {
+                target: acc_reg,
+                args: vec![true_v],
+            },
+        );
+        self.cur = self.index_of(acc_reg);
+        let mut acc = self.fresh_value();
+        self.regions[self.cur].params.push((acc, bool_ty.clone()));
+        for cond in &conds {
+            let eval_reg = self.new_region("arr_eq.eval");
+            let next_reg = self.new_region("arr_eq.join");
+            let here = self.regions[self.cur].id;
+            self.set_term(
+                here,
+                Terminator::Br {
+                    cond: acc,
+                    then_args: vec![],
+                    then_region: eval_reg,
+                    else_args: vec![false_v],
+                    else_region: result_reg,
+                },
+            );
+            self.cur = self.index_of(eval_reg);
+            let eval_here = self.regions[self.cur].id;
+            self.set_term(
+                eval_here,
+                Terminator::Br {
+                    cond: *cond,
+                    then_args: vec![true_v],
+                    then_region: next_reg,
+                    else_args: vec![false_v],
+                    else_region: result_reg,
+                },
+            );
+            self.cur = self.index_of(next_reg);
+            acc = self.fresh_value();
+            self.regions[self.cur].params.push((acc, bool_ty.clone()));
+        }
+        let here = self.regions[self.cur].id;
+        self.set_term(
+            here,
+            Terminator::Jmp {
+                target: result_reg,
+                args: vec![true_v],
+            },
+        );
+        self.cur = self.index_of(result_reg);
+        let result = self.fresh_value();
+        self.regions[self.cur]
+            .params
+            .push((result, bool_ty.clone()));
+        Typed {
+            op: Operand::Value(result),
+            ty: bool_ty,
+            label: Label::Public,
+        }
+    }
+
+    /// Equality of two already-lowered values: arrays elementwise
+    /// (recursively), scalars by the ordinary comparison, anything else
+    /// by the aggregate `Cmp` the binary operator has always emitted.
+    fn lower_typed_eq(&mut self, a: &Typed, b: &Typed, span: Span) -> Result<Typed, Diagnostic> {
+        let ra = read_through(a);
+        let rb = read_through(b);
+        let ta = ra.ty.strip_mode().clone();
+        let tb = rb.ty.strip_mode().clone();
+        if head_name(&ta) == "Arr" && head_name(&tb) == "Arr" {
+            // The receiver expressions are proof-fact naming only; element
+            // reads on values do not need the syntactic receiver.
+            let dummy = Expr::new(ExprKind::Lit(Lit::Bool(true)), span);
+            return self.lower_array_eq(a, b, &dummy, &dummy, span);
+        }
+        if scalar_primitive(&ta).is_some() || is_float(&ta) {
+            let lhs = self.scalar_value(a);
+            let rhs = self.scalar_value(b);
+            let (lhs, rhs, ty) = self.unify_operands(&lhs, &rhs, span);
+            let v = self.emit_scalar_comparison(lattice_ast::core::CmpPred::Eq, lhs, rhs, &ty);
+            return Ok(Typed {
+                op: Operand::Value(v),
+                ty: path_type("bool", span),
+                label: a.label.join(b.label),
+            });
+        }
+        let ao = self.materialise(a);
+        let bo = self.materialise(b);
+        let v = self.emit(
+            Op::Cmp(lattice_ast::core::CmpPred::Eq),
+            vec![ao, bo],
+            vec![],
+        );
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty: path_type("bool", span),
+            label: a.label.join(b.label),
+        })
+    }
+
+    /// Elementwise equality of concrete-size arrays (D-137 groundwork,
+    /// `docs/SIMULATION_TESTING.md` M1): the operator used to emit one
+    /// aggregate `Cmp`, which compared handles/identity — equal contents
+    /// read as unequal, and VM/native disagreed on aggregates generally.
+    /// A symbolic size is refused rather than guessed at: unrolling needs
+    /// the literal, and a runtime loop is a separate slice.
+    fn lower_array_eq(
+        &mut self,
+        a: &Typed,
+        b: &Typed,
+        a_expr: &Expr,
+        b_expr: &Expr,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let ra = read_through(a);
+        let rb = read_through(b);
+        let ta = ra.ty.strip_mode().clone();
+        let tb = rb.ty.strip_mode().clone();
+        if !self.types_match(&ta, &tb) {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!(
+                    "array equality needs matching array types, got `{}` and `{}`",
+                    type_key(&ta),
+                    type_key(&tb)
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let size = match bound_of(&ta) {
+            Some(l) if l.coeffs.is_empty() => l.constant,
+            _ => {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!(
+                        "equality of `{}` has no concrete size to compare elementwise",
+                        type_key(&ta)
+                    ),
+                )
+                .with_subcode("ARR_EQ_SYMBOLIC"))
+            }
+        };
+        let mut conds = Vec::new();
+        let mut label = a.label.join(b.label);
+        for i in 0..size {
+            let ea = self.read_array_element(a_expr, a, i, span)?;
+            let eb = self.read_array_element(b_expr, b, i, span)?;
+            let eq = self.lower_typed_eq(&ea, &eb, span)?;
+            label = label.join(eq.label);
+            conds.push(self.materialise(&eq));
+        }
+        let mut r = self.lower_all_true(conds, span);
+        r.label = label;
+        Ok(r)
+    }
+
     fn lower_binary(
         &mut self,
         op: &BinOp,
@@ -12848,6 +13091,22 @@ impl<'a> Lowerer<'a> {
                 let a = self.lower_expr(lhs)?;
                 let b = self.lower_expr(rhs)?;
                 self.check_binary(op, &a, &b, span)?;
+                // Array equality is elementwise over already-lowered
+                // operands, never one aggregate `Cmp` (see
+                // `lower_array_eq`).
+                if matches!(op, BinOp::Eq | BinOp::Ne) && head_name(&read_through(&a).ty) == "Arr" {
+                    let eq = self.lower_array_eq(&a, &b, lhs, rhs, span)?;
+                    if *op == BinOp::Ne {
+                        let v = self.materialise(&eq);
+                        let nv = self.emit(Op::Not, vec![v], vec![]);
+                        return Ok(Typed {
+                            op: Operand::Value(nv),
+                            ty: path_type("bool", span),
+                            label: eq.label,
+                        });
+                    }
+                    return Ok(eq);
+                }
                 // `i < n` with `i: u64`, `n: u32`: the comparison runs at one
                 // width, so the narrow side is widened here (§4).
                 let (ao, bo, oty) = self.unify_operands(&a, &b, span);
@@ -19099,6 +19358,7 @@ impl<'a> Lowerer<'a> {
         if sig.is_none()
             && !known_intrinsic
             && !(name == "clone" && copy_receiver)
+            && !(name == "eq" && head == "Arr")
             && head != "?"
             && (self.table.struct_for_name(&head, &self.module).is_some()
                 || self.table.enum_for_name(&head, &self.module).is_some()
@@ -19220,6 +19480,12 @@ impl<'a> Lowerer<'a> {
                     .insert(value, (recv.clone(), args[0].clone()));
             }
             return Ok(result);
+        }
+        // `Arr::eq` is elementwise equality (see `lower_array_eq`), the
+        // same special-case shape as the primitive `eq` above: derived
+        // `Eq` on a struct with an array field calls it.
+        if name == "eq" && head == "Arr" && lowered_args.len() == 1 {
+            return self.lower_array_eq(&r, &lowered_args[0], recv, &args[0], span);
         }
         if let Some(sig) = &sig {
             // `free` is an intrinsic for pointers/containers, but a user or
