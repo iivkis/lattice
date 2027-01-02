@@ -70,7 +70,20 @@ pub fn thread_region_params(f: &mut CoreFn, known: &BTreeMap<ValueId, Type>) -> 
                         needed.insert(origin(&origin_of, *v));
                     }
                 }
-                Terminator::Ret(vs, _) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
+                Terminator::Ret(vs, writebacks) => {
+                    // A `&mut` writeback reads its value at the exit exactly
+                    // like an operand: the version the binding holds here may
+                    // be a value defined elsewhere, and leaving it out of
+                    // `needed` keeps the exit naming the function's entry
+                    // parameter while the body mutated the threaded copy
+                    // (DEVIATIONS D-122).
+                    needed.extend(
+                        vs.iter()
+                            .chain(writebacks.iter().map(|(_, v)| v))
+                            .map(|v| origin(&origin_of, *v)),
+                    );
+                }
+                Terminator::Yield(vs) | Terminator::Stop(vs) => {
                     needed.extend(vs.iter().map(|v| origin(&origin_of, *v)));
                 }
                 _ => {}
@@ -241,7 +254,15 @@ fn rename_uses(
                 swap(v);
             }
         }
-        Terminator::Ret(vs, _) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
+        Terminator::Ret(vs, writebacks) => {
+            for v in vs.iter_mut() {
+                swap(v);
+            }
+            for (_, v) in writebacks.iter_mut() {
+                swap(v);
+            }
+        }
+        Terminator::Yield(vs) | Terminator::Stop(vs) => {
             for v in vs.iter_mut() {
                 swap(v);
             }

@@ -960,3 +960,104 @@ fn a_non_mut_local_cannot_be_reassigned_in_any_body_shape() {
         assert!(out.contains("E2007/IMMUTABLE_PLACE"), "{name}: {out}");
     }
 }
+
+/// DEVIATIONS D-122: a `&mut` receiver threaded through a `match` before
+/// the call lost its write-back on the VM — the exit terminator named the
+/// function's entry parameter while the body had mutated the copy the
+/// region threading captured. The threading pass (`sew.rs`) did not count
+/// `Ret` writebacks as uses, so it neither captured the value for the exit
+/// region nor renamed the writeback to the capture. Native wrote through
+/// the pointer and was right; the VM carried the stale entry copy back.
+/// Each shape below printed `-1` on the VM before the fix and `42` on the
+/// native leg; all three print `42` on both now.
+#[test]
+fn mut_writeback_survives_a_match_before_the_call() {
+    let src = r#"pub struct Counter { pub n: u64 }
+impl Counter {
+  fn bump(&mut self, by: u64) eff() cost(time <= 8, work <= 8, mem = 0) {
+    self.n = self.n + by;
+  }
+}
+pub fn helper(c: &mut Counter, which: u64) -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  let by = match which {
+    0u64 => 5u64,
+    _ => 1u64,
+  };
+  c.bump(by);
+  by as i64
+}
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 256, work <= 256, mem <= 256)
+{
+  let mut c = Counter { n: 0u64 };
+  let r = helper(&mut c, 0u64);
+  println!("{}", if r == 5i64 && c.n == 5u64 { 42i64 } else { -1i64 });
+  0
+}
+"#;
+    vm_and_native("wb_match_before", src, "42\n");
+}
+
+#[test]
+fn mut_writeback_survives_a_branch_around_the_call() {
+    let src = r#"pub struct Counter { pub n: u64 }
+impl Counter {
+  fn bump(&mut self, by: u64) eff() cost(time <= 8, work <= 8, mem = 0) {
+    self.n = self.n + by;
+  }
+}
+pub fn helper(c: &mut Counter, which: u64) -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  let (by, ok) = match which {
+    0u64 => (5u64, true),
+    _ => (1u64, false),
+  };
+  if ok {
+    c.bump(by);
+    by as i64
+  } else {
+    -1i64
+  }
+}
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 256, work <= 256, mem <= 256)
+{
+  let mut c = Counter { n: 0u64 };
+  let r = helper(&mut c, 0u64);
+  println!("{}", if r == 5i64 && c.n == 5u64 { 42i64 } else { -1i64 });
+  0
+}
+"#;
+    vm_and_native("wb_branch_around", src, "42\n");
+}
+
+#[test]
+fn mut_writeback_survives_a_call_inside_a_match_arm() {
+    let src = r#"pub struct Counter { pub n: u64 }
+impl Counter {
+  fn bump(&mut self, by: u64) eff() cost(time <= 8, work <= 8, mem = 0) {
+    self.n = self.n + by;
+  }
+}
+pub fn helper(c: &mut Counter, which: u64) -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  match which {
+    0u64 => { c.bump(5u64); 42i64 }
+    _ => -1i64,
+  }
+}
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 256, work <= 256, mem <= 256)
+{
+  let mut c = Counter { n: 0u64 };
+  let r = helper(&mut c, 0u64);
+  println!("{}", if r == 42i64 && c.n == 5u64 { 42i64 } else { -1i64 });
+  0
+}
+"#;
+    vm_and_native("wb_in_arm", src, "42\n");
+}

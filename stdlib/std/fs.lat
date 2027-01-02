@@ -86,12 +86,12 @@ pub enum SeekFrom {
 impl SeekFrom {
     /// The `(offset, whence)` pair the descriptor surface is asked with:
     /// `Start` past the largest representable offset answers whence `-1`,
-    /// which every handler refuses without moving. A separate method —
-    /// not a `match` inside `File::seek` — because the VM drops an
-    /// `&mut` receiver's write-back when the borrow is threaded through
-    /// a `match` before the call (DEVIATIONS D-122); with the pair
-    /// computed here, `File::seek`'s call site is the entry-region shape
-    /// whose write-back the VM preserves.
+    /// which every handler refuses without moving. Factored out of
+    /// `File::seek` so the saturation rule is stated once, beside the
+    /// enum it interprets. (It arrived as the workaround for DEVIATIONS
+    /// D-122 — the VM dropped an `&mut` write-back threaded through a
+    /// `match`; the threading pass counts writebacks as uses now, and
+    /// the factoring stays because the rule belongs here.)
     fn parts(self) -> (i64, i32)
         eff() cost(time <= 16, work <= 16, mem <= 16)
     {
