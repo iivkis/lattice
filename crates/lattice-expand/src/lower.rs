@@ -13759,6 +13759,11 @@ impl<'a> Lowerer<'a> {
                     .then_some(0)
             })
         else {
+            // The element type may be a library type this program only
+            // named in the container's annotation (D-127): record its
+            // nominal key so the declaration — and a derived `Free` on
+            // it — is spliced and the next round admits the container.
+            self.record_standard_nominal(&element);
             return Err(Diagnostic::new(
                 ErrorCode::Backend,
                 span,
@@ -14742,6 +14747,7 @@ impl<'a> Lowerer<'a> {
                     .then_some(0)
             })
         else {
+            self.record_standard_nominal(&element);
             return Err(Diagnostic::new(
                 ErrorCode::Backend,
                 span,
@@ -17831,6 +17837,26 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Record the standard key of a nominal type the program named but
+    /// never consulted through a call path (D-127). A library type named
+    /// only in an annotation (`own PathBuf` parameter, `Vec[own PathBuf]`
+    /// element) records no key on its own: the declaration and its impls
+    /// are never spliced, so every method on it — inherent, trait or
+    /// derived — is unknown downstream even though the signature table
+    /// knows the type. Callers are the refusal sites that fire exactly
+    /// then (unknown method, missing `Free` for drop glue): recording the
+    /// nominal key splices the declaration with its impls and the next
+    /// linking round resolves. A user type records nothing (`nominal`
+    /// finds no library item) and the refusal stands as written.
+    fn record_standard_nominal(&self, ty: &Type) {
+        if let Some(key) = self.table.nominal_key(ty, &self.module) {
+            let fresh = !self.table.resolved_standard.borrow().contains(&key);
+            if fresh && crate::stdlib_link::nominal(&key).is_some() {
+                self.table.resolved_standard.borrow_mut().insert(key);
+            }
+        }
+    }
+
     fn method_signature(&self, recv: &Type, name: &str) -> Option<FnSignature> {
         if let Some(sig) = self.table.method(&self.module, recv, name) {
             return Some(sig.clone());
@@ -18381,6 +18407,7 @@ impl<'a> Lowerer<'a> {
                 || scalar_primitive(&r.ty).is_some()
                 || self.generic_bounds.contains_key(&head))
         {
+            self.record_standard_nominal(&r.ty);
             return Err(Diagnostic::new(
                 ErrorCode::Name,
                 span,

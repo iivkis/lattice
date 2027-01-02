@@ -7752,3 +7752,50 @@ native `lat_cstr_copy` в C-рантайме + `lat_free` после вызов�
 native −11 → 42. Регрессии — оба `read_dir`-теста в
 `bind_execution.rs` (путь пробы подобран ровно в 64 байта,
 включая trailing-slash ветку).
+
+## D-127 — derive-impl не пересекал per-item splice stdlib — **закрыто** (2026-12-31: измерено при посадке `#[derive(Free)]` на `PathBuf`)
+
+`p.free()` на downstream-`PathBuf` был `E1004 unknown method`, хотя
+тот же derive на локальном типе работает и inherent-методы
+(`PathBuf::from_str`, `join`) резолвились. Три механизма складывались
+в один симптом — декларации типа в программе просто не было:
+
+1. `Item::name()` у impl-блока — это `self_ty.describe()`. Splice
+   inherent-ключа (`std::fs::PathBuf::from_str`) приземлял impl-блок
+   целиком *раньше* чєйза именованных типов, и `insert` в
+   `stdlib_link.rs` принимал уже занятое impl'ом имя «PathBuf» за
+   «уже залинковано» — декларация структуры молча не вставлялась.
+   Downstream программа типизировала `PathBuf` только по табличке
+   сигнатур; derive не имел декларации, из которой генерироваться.
+   Отсюда же — «spliced `Vec[PathBuf]` нельзя освободить холдером»
+   из заголовка `fs.lat`: типа в программе не было вовсе. Лечение:
+   «уже залинковано» — только тот же вид элемента (дискриминант
+   `ItemKind`), impl имя типа не занимает.
+2. Тип, названный только в аннотации (`own PathBuf`-параметр,
+   `Vec[own PathBuf]`), не записывал nominal-ключ: ни одна
+   call-консультация не случалась, декларация не splice'илась, и
+   *все* методы на нём (inherent и derived) были E1004 downstream.
+   Лечение: места отказа (guard неизвестного метода в понижении,
+   проверки drop-glue `Vec`/`Box`) записывают nominal-ключ
+   (`record_standard_nominal`) — linking loop splice'ит декларацию
+   с impl'ами, следующий раунд резолвит.
+3. Мономорфизация переписывала `T::free` в голое `PathBuf::free` —
+   фантомный символ, которого нет среди функций программы
+   (определение — `std::fs::PathBuf::free`). VM это маскировала
+   суффиксным поиском; native отклонял IR («use of undefined value
+   `@lat_PathBuf__free`»). Лечение: `substitute_op` берёт
+   квалифицированный символ из реестра impl'ов TypeTable
+   (bare-ключ → `sig.symbol`).
+
+Посажено: `#[derive(Free)]` на `PathBuf` (`fs.lat`); `drop_path_buf`
+остаётся ручной формой. Регрессии: unit
+`stdlib_link::an_inherent_key_lands_the_declaration_beside_its_impl`
+(негативный контроль: откат механизма 1 роняет тест),
+`stdlib_link::a_derived_free_on_a_spliced_type_runs_on_both_legs`
+(VM+native: прямой free, helper с голым параметром, `Vec[PathBuf]` с
+ручным remove и drain через `v.free()`) и
+`..._a_type_named_only_in_a_signature_still_links_its_impls`
+(check-форма механизма 2 на `PathBuf` и `Mem`). Остаток списка
+derive у `PathBuf` записан в заголовке `fs.lat` и здесь не
+дублируется: `Clone` ждёт `String::clone`, `Serialize` — traversal
+на String-полях (отдельные дыры, не splice).

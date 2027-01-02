@@ -288,3 +288,94 @@ fn every_example_in_the_library_runs() {
     }
     assert!(ran >= 15, "expected the library's examples, ran {ran}");
 }
+
+/// D-127: a derived `Free` on a library type must be callable downstream.
+/// Three splice shapes stack here, each measured broken before the fix:
+///
+/// * the type obtained through an inherent-method key (`PathBuf::from_str`)
+///   — the impl landed whole under the type's name and the declaration
+///   itself was then never spliced, so the derive had nothing to
+///   generate from (`p.free()` was E1004 while `from_str` worked);
+/// * a container of the type (`Vec[own PathBuf]`) — the drop-glue check
+///   refused the element, and once admitted the glue's monomorphised
+///   `T::free` call was rewritten to the bare `PathBuf::free`, a phantom
+///   symbol native rejected (the definition is
+///   `std::fs::PathBuf::free`); the manual element free and the
+///   `v.free()` drain below exercise both the direct and the glue call;
+/// * a helper that only *names* the type in its signature — no call
+///   consultation, so no key was recorded for the declaration at all.
+#[test]
+fn a_derived_free_on_a_spliced_type_runs_on_both_legs() {
+    let src = r#"use std::fs::PathBuf;
+
+pub fn drop_one(p: own PathBuf) -> u64
+  eff() cost(time <= 1024, work <= 1024, mem <= 1024)
+{
+  let n = p.as_str().len();
+  p.free();
+  n
+}
+
+pub fn main() -> i64
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let mut verdict: i64 = 42i64;
+  let p = PathBuf::from_str("logs");
+  let q = p.join("app.log");
+  if drop_one(p) != 4u64 { verdict = -1i64; }
+  if q.as_str().len() != 12u64 { verdict = -2i64; }
+  q.free();
+  let mut v: own Vec[own PathBuf] = Vec::new();
+  v.push(PathBuf::from_str("a"));
+  v.push(PathBuf::from_str("bb"));
+  v.push(PathBuf::from_str("ccc"));
+  match v.remove(0u64) {
+    Option::Some(x) => { x.free(); }
+    Option::None => { verdict = -3i64; }
+  }
+  if v.len() != 2u64 { verdict = -4i64; }
+  v.free();
+  verdict
+}
+"#;
+    let (code, out) = vm("derived_free_splice", src);
+    assert_eq!(code, 0, "VM leg: {out}");
+    assert_eq!(out, "42", "VM leg");
+    assert_eq!(native("derived_free_splice", src), 42, "native leg");
+}
+
+/// D-127, the signature-only shape: a library type named only in a
+/// parameter annotation (never constructed, never called through) must
+/// still link its declaration and impls — inherent and derived alike —
+/// when a method on it is used. Before the fix both programs were
+/// `E1004 unknown method` downstream even though the signature table
+/// knew the types.
+#[test]
+fn a_type_named_only_in_a_signature_still_links_its_impls() {
+    let src = r#"use std::fs::PathBuf;
+use std::sim::fs::Mem;
+
+pub fn drop_path(p: own PathBuf) -> u64
+  eff() cost(time <= 1024, work <= 1024, mem <= 1024)
+{
+  let n = p.as_str().len();
+  p.free();
+  n
+}
+
+pub fn drop_mem_par(m: own Mem) -> i64
+  eff() cost(time <= 1024, work <= 1024, mem <= 1024)
+{
+  m.free();
+  0i64
+}
+"#;
+    let path = scratch("signature_only_names.lat");
+    std::fs::write(&path, src).unwrap();
+    let o = Command::new(BIN)
+        .args(["check"])
+        .arg(&path)
+        .output()
+        .expect("lat check");
+    assert_eq!(o.status.code(), Some(0), "check: {}", output_text(&o));
+}

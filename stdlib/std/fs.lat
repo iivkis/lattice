@@ -66,15 +66,16 @@
 //!   (trait, sys handler and `Mem`): each `/`-bounded prefix is
 //!   created, a taken name reads back through `metadata`, and only
 //!   an existing directory counts as success.
-//! * `PathBuf` carries no `derive` (SPEC spells `Clone`, `Free`,
-//!   `Serialize`/`Deserialize`): two measured gaps stack here.
-//!   Derive-generated trait impls do not cross this module's per-item
-//!   splice — a downstream `p.free()` does not resolve where the same
-//!   derive on a nested-mod type (`std::sim::fs::Mem`) does — so the
-//!   dropping spelling is the `drop_mem`-idiom free function
-//!   `drop_path_buf`; and the clone derive itself spells a field clone
-//!   through `String::clone`, which this build does not provide yet.
-//!   Both wait on compiler work, not on this module.
+//! * `PathBuf` carries `#[derive(Free)]` (SPEC spells `Clone`, `Free`,
+//!   `Serialize`/`Deserialize`): the derived `free` crosses the
+//!   per-item splice since D-127 — a downstream `p.free()` resolves,
+//!   and a downstream `Vec[own PathBuf]` frees its elements through
+//!   the drop glue — so `drop_path_buf` remains only as the hand
+//!   spelling. Two gaps keep the rest of the SPEC list open: the
+//!   clone derive spells a field clone through `String::clone`, which
+//!   this build does not provide yet; and the serialize traversal
+//!   refuses a `String` field at run time (`Deserialize` alone already
+//!   works). Both wait on compiler work, not on this module.
 //! * `Metadata::modified` is built through `SystemTime::from_unix`, a
 //!   parts-constructor SPEC's time inventory does not list (the naming
 //!   is recorded in `time.lat` where it lives): a stat answer arrives
@@ -220,14 +221,13 @@ pub type ResultMetadataIoErr = Result[Metadata, IoErr];
 /// table compares them byte by byte, so a path here means the same
 /// string in both instantiations.
 ///
-/// No `derive` is spelled on the type: the derive-generated trait
-/// impls do not cross this module's per-item splice (measured on
-/// `Free` — a downstream `p.free()` does not resolve, where the same
-/// derive on a nested-mod type in `std::sim` does), so the type ships
-/// the dropping spelling the splice does carry, `drop_path_buf` below
-/// — the `drop_mem` idiom. See the file header.
+/// `#[derive(Free)]` is spelled on the type: the derived `free`
+/// crosses this module's per-item splice (D-127), so a downstream
+/// `p.free()` resolves and a downstream `Vec[own PathBuf]` releases
+/// its elements through it. `drop_path_buf` below remains the hand
+/// spelling (the `drop_mem` idiom). See the file header for what of
+/// the SPEC derive list still waits (`Clone`, `Serialize`).
 #[example(r#"use std::fs::PathBuf;
-use std::fs::drop_path_buf;
 
 pub fn main() -> i64
   eff() cost(time <= 256, work <= 256, mem <= 256)
@@ -235,10 +235,11 @@ pub fn main() -> i64
   let p = PathBuf::from_str("logs");
   let q = p.join("app.log");
   let n = q.as_str().len();
-  drop_path_buf(p);
-  drop_path_buf(q);
+  p.free();
+  q.free();
   if n == 12u64 { 0 } else { 1 }
 }"#)]
+#[derive(Free)]
 pub struct PathBuf { inner: own String }
 
 impl PathBuf {
@@ -665,8 +666,8 @@ impl PathBuf {
 }
 
 /// Give back a `PathBuf`: the name to call to release one (the
-/// `std::sim::fs::drop_mem` idiom — see the type's note on why the
-/// derived `free` is not the spelling here). The destructure is the
+/// `std::sim::fs::drop_mem` idiom; the derived `free` on the type is
+/// the other spelling since D-127). The destructure is the
 /// consumption, and the inner string's release is the whole body.
 #[example(r#"use std::fs::PathBuf;
 use std::fs::drop_path_buf;

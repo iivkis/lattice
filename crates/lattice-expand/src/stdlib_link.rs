@@ -270,10 +270,19 @@ fn insert(items: &mut Vec<Item>, path: &[String], item: Item) -> bool {
         return true;
     };
     if rest.is_empty() {
-        if items
-            .iter()
-            .any(|existing| existing.name().as_deref() == Some(first.as_str()))
-        {
+        // «Already linked» is the same declaration twice, not the same name
+        // twice. An `impl`'s name is its self type (`PathBuf` for
+        // `impl PathBuf`), so an impl landed whole by the inherent-method
+        // branch occupied the type's name before the named-type chase
+        // reached the declaration — the declaration was then silently
+        // never spliced, downstream code typed the type from the library
+        // table alone, and a derived impl (`#[derive(Free)]` on the
+        // declaration) had no declaration to generate from: `p.free()` was
+        // `E1004` downstream while the inherent methods worked (D-127).
+        if items.iter().any(|existing| {
+            existing.name().as_deref() == Some(first.as_str())
+                && std::mem::discriminant(&existing.kind) == std::mem::discriminant(&item.kind)
+        }) {
             return true; // already linked: splicing twice is not an error
         }
         // An anonymous bind block is keyed by the functions it declares, not
@@ -1011,6 +1020,54 @@ mod tests {
             .map(|n| Box::leak(n.into_boxed_str()) as &str)
             .collect();
         assert_eq!(linked, ["is_even"]);
+    }
+
+    /// The inherent-method splice lands the impl whole *and* the type
+    /// declaration it belongs to (D-127). The impl's name is its self type,
+    /// so an insert keyed on the name alone mistook the landed impl for
+    /// the declaration and silently never spliced it — downstream code
+    /// then typed `PathBuf` from the library table alone, a derived
+    /// `Free` had no declaration to generate from, and a downstream
+    /// `Vec[own PathBuf]` could not be freed by its holder.
+    #[test]
+    fn an_inherent_key_lands_the_declaration_beside_its_impl() {
+        let mut items = Vec::new();
+        let keys: BTreeSet<String> = ["std::fs::PathBuf::from_str".to_string()].into();
+        assert!(splice(&mut items, &keys).is_empty());
+        let names = linked_names(&items, "fs");
+        let has = |name: &str| names.iter().any(|n| n == name);
+        assert!(has("PathBuf"), "the declaration must land: {names:?}");
+        // `linked_names` reads `Item::name`, and an impl's name is its self
+        // type — so one `PathBuf` is ambiguous in that list. Walk the kinds:
+        // both the struct and its impl must be present.
+        fn collect_kinds(items: &[Item], module: &str, out: &mut Vec<String>) {
+            for item in items {
+                match &item.kind {
+                    ItemKind::Mod(m) if m.name.name == module => {
+                        if let Some(inner) = &m.items {
+                            for inner_item in inner {
+                                out.push(match &inner_item.kind {
+                                    ItemKind::Struct(_) => "struct".to_string(),
+                                    ItemKind::Impl(_) => "impl".to_string(),
+                                    ItemKind::Fn(_) => "fn".to_string(),
+                                    _ => "other".to_string(),
+                                });
+                            }
+                        }
+                    }
+                    ItemKind::Mod(m) => {
+                        if let Some(inner) = &m.items {
+                            collect_kinds(inner, module, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut kinds = Vec::new();
+        collect_kinds(&items, "fs", &mut kinds);
+        assert!(kinds.iter().any(|k| k == "struct"), "kinds: {kinds:?}");
+        assert!(kinds.iter().any(|k| k == "impl"), "kinds: {kinds:?}");
     }
 
     /// A spliced body that calls a sibling brings the sibling with it: the
