@@ -338,3 +338,91 @@ pub fn main() -> i64
     assert_eq!(run("clone", src), "42");
     assert_eq!(run_native("clone", src), 42);
 }
+
+/// `char::from_u32` is the validated construction door (§12.2): surrogate
+/// halves and values above U+10FFFF are `None`, everything else is `Some`.
+/// Both executors spell the same validation (VM host and C runtime).
+#[test]
+fn char_from_u32_validates_scalars() {
+    let src = r#"
+pub fn bad(v: u32) -> bool
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  match char::from_u32(v) {
+    Some(_) => false,
+    None => true,
+  }
+}
+
+pub fn main() -> i64
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let a = bad(0xD800u32);
+  let b = bad(0x110000u32);
+  let c = bad(0x10FFFFu32);
+  let d = bad(0u32);
+  if a && b && !c && !d { 42i64 } else { -1i64 }
+}
+"#;
+    assert!(
+        ir("char_from_u32", src).contains("@lat_char_from_u32"),
+        "native leg lost the char constructor"
+    );
+    assert_eq!(run("char_from_u32", src), "42");
+    assert_eq!(run_native("char_from_u32", src), 42);
+}
+
+/// `String::push(char)` appends one scalar's UTF-8 bytes without consuming
+/// the owner, through the formatting runtime's char arm.
+#[test]
+fn string_push_appends_one_char() {
+    let src = r#"
+pub fn main() -> i64
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let mut s = String::from_str("x");
+  s.push('a');
+  s.push('é');
+  let n = s.len();
+  s.free();
+  if n == 4u64 { 42i64 } else { -1i64 }
+}
+"#;
+    assert_eq!(run("push_char", src), "42");
+    assert_eq!(run_native("push_char", src), 42);
+}
+
+/// `std::text::encode_utf8` writes the 1..=4 byte sequences for the scalar
+/// width classes and answers the count as `Fin[5]`.
+#[test]
+fn encode_utf8_writes_each_width_class() {
+    let src = r#"
+use std::text::encode_utf8;
+
+pub fn check(v: u32, want: Arr[u8, 4], want_n: u64) -> bool
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let mut buf: Arr[u8, 4] = [0u8, 0u8, 0u8, 0u8];
+  let ok = match char::from_u32(v) {
+    Some(ch) => {
+      let n = encode_utf8(ch, &mut buf);
+      n == want_n
+    }
+    None => false,
+  };
+  ok && buf[0] == want[0] && buf[1] == want[1] && buf[2] == want[2] && buf[3] == want[3]
+}
+
+pub fn main() -> i64
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let a = check(97u32, [97u8, 0u8, 0u8, 0u8], 1u64);
+  let b = check(0xE9u32, [0xC3u8, 0xA9u8, 0u8, 0u8], 2u64);
+  let c = check(0x20ACu32, [0xE2u8, 0x82u8, 0xACu8, 0u8], 3u64);
+  let d = check(0x1F600u32, [0xF0u8, 0x9Fu8, 0x98u8, 0x80u8], 4u64);
+  if a && b && c && d { 42i64 } else { -1i64 }
+}
+"#;
+    assert_eq!(run("encode_utf8", src), "42");
+    assert_eq!(run_native("encode_utf8", src), 42);
+}

@@ -1414,6 +1414,17 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
                 return;
             }
         },
+        "from_u32" => match num(0) {
+            Some(a) => (
+                e.need_intrinsic("lat_char_from_u32", "i32", &["i32"]),
+                "i32",
+                vec![a],
+            ),
+            None => {
+                e.fail("`char::from_u32` needs a code point");
+                return;
+            }
+        },
         "push_buf" => match (arg(0), arg(1), num(2), num(3)) {
             (Some(acc), Some(base), Some(shift), Some(len)) => (
                 e.need_intrinsic("lat_str_push_buf", "ptr", &["ptr", "ptr", "i64", "i64"]),
@@ -1640,6 +1651,10 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
         (Some(dst), "i64") => {
             let _ = writeln!(e.out, "  %v{dst} = call i64 {call}");
             e.types.insert(dst, LirTy::u64());
+        }
+        (Some(dst), "i32") => {
+            let _ = writeln!(e.out, "  %v{dst} = call i32 {call}");
+            e.types.insert(dst, LirTy::int(32, false));
         }
         (Some(dst), "{ ptr, i64 }") => {
             let _ = writeln!(e.out, "  %v{dst} = call {{ ptr, i64 }} {call}");
@@ -2915,6 +2930,10 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 return;
             }
             if let Some(operation) = target.strip_prefix("__lat_str_") {
+                emit_string_runtime(e, operation, args, dst);
+                return;
+            }
+            if let Some(operation) = target.strip_prefix("__lat_char_") {
                 emit_string_runtime(e, operation, args, dst);
                 return;
             }

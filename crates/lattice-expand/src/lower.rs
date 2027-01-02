@@ -15988,6 +15988,35 @@ impl<'a> Lowerer<'a> {
                 }
                 builtin("__lat_str_push", vec![ops[0], ops[1]], Type::unit(span))
             }
+            // `push(char)`: append one scalar's UTF-8 bytes through the same
+            // runtime arm the formatter uses without the Debug quoting flag.
+            // This is the byte→text assembly door `String::from_utf8`'s walk
+            // stages through `validate`+`push_str` instead (D-124).
+            "push" => {
+                if ops.len() != 2 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`String::push` expects one `char` argument",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let plain = self.const_operand(0, path_type("u64", span));
+                let value = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin("__lat_str_push_char".to_string()),
+                        nargs: 3,
+                    },
+                    vec![ops[0], ops[1], plain],
+                    vec![],
+                );
+                self.annotate_call(value, vec![], vec![Type::unit(span)], BTreeMap::new());
+                Typed {
+                    op: Operand::Value(value),
+                    ty: Type::unit(span),
+                    label: Label::Public,
+                }
+            }
             "clear" => builtin("__lat_str_clear", vec![ops[0]], Type::unit(span)),
             "free" | "close" | "drop" => builtin("__lat_str_free", vec![ops[0]], Type::unit(span)),
             _ => return Ok(None),
@@ -16140,6 +16169,66 @@ impl<'a> Lowerer<'a> {
             &mut move |_this| Ok(vec![source]),
             &mut move |_this| Ok(vec![verdict]),
         )?;
+        typed.label = label;
+        Ok(Some(typed))
+    }
+
+    /// Lower `char::from_u32(u32) -> Option[char]` (§12.2 text).
+    ///
+    /// The scalar constructor the text surface waited on: a code point
+    /// becomes a `char` only through validation, so the runtime
+    /// (`__lat_char_from_u32`) answers the scalar itself or the `-1`
+    /// sentinel — the same shape `str::from_utf8` uses — and this lowering
+    /// wraps the answer into the `Option` with the verdict itself as the
+    /// `Some` payload (it is already the validated scalar on that edge).
+    /// There is no other door from a `u32` to a `char`: a cast does not
+    /// validate, and literals are lexed scalars by construction.
+    fn lower_char_from_u32(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        let ExprKind::Path { path, .. } = &callee.kind else {
+            return Ok(None);
+        };
+        if path.segments.len() != 2
+            || path.segments[0].name != "char"
+            || path.segments[1].name != "from_u32"
+        {
+            return Ok(None);
+        }
+        if args.len() != 1 {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                "`char::from_u32` expects exactly one `u32`",
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let formal = path_type("u32", span);
+        let lowered = self.lower_expr_expected(&args[0], Some(&formal))?;
+        self.check_typed(&formal, &lowered, &args[0])?;
+        let label = lowered.label;
+        let source = self.materialise(&lowered);
+        let char_ty = path_type("char", span);
+        let verdict = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_char_from_u32".to_string()),
+                nargs: 1,
+            },
+            vec![source],
+            vec![],
+        );
+        self.annotate_call(verdict, vec![], vec![char_ty.clone()], BTreeMap::new());
+        let invalid = self.const_operand(-1, char_ty.clone());
+        let valid = self.emit(
+            Op::Cmp(lattice_ast::core::CmpPred::Ne),
+            vec![verdict, invalid],
+            vec![],
+        );
+        let mut typed =
+            self.lower_option_branch(valid, &char_ty, span, &mut move |_this| Ok(verdict))?;
         typed.label = label;
         Ok(Some(typed))
     }
@@ -16832,6 +16921,9 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(text) = self.lower_str_from_utf8(callee, args, span)? {
             return Ok(text);
+        }
+        if let Some(ch) = self.lower_char_from_u32(callee, args, span)? {
+            return Ok(ch);
         }
         if let Some(vector) = self.lower_vec_ctor(callee, args, span)? {
             return Ok(vector);
@@ -18557,11 +18649,11 @@ impl<'a> Lowerer<'a> {
             self.receiver_type(recv)
                 .and_then(|t| self.method_signature(&t, name))
         });
-        // §12.2 `String`: `push_str`/`clear` take `&mut self` and `is_empty`
-        // takes `&self`. They are runtime calls on the same object, so the
-        // receiver is borrowed, never consumed: mutating a string must not
-        // consume the `own` binding that holds it.
-        let string_borrow = matches!(name, "push_str" | "clear" | "is_empty")
+        // §12.2 `String`: `push_str`/`push`/`clear` take `&mut self` and
+        // `is_empty` takes `&self`. They are runtime calls on the same object,
+        // so the receiver is borrowed, never consumed: mutating a string must
+        // not consume the `own` binding that holds it.
+        let string_borrow = matches!(name, "push_str" | "push" | "clear" | "is_empty")
             && self
                 .receiver_type(recv)
                 .is_some_and(|ty| head_name(&ty) == "String");

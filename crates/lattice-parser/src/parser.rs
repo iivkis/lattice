@@ -721,13 +721,15 @@ impl Parser {
     fn parse_path(&mut self) -> Option<Path> {
         let start = self.cur().span;
         let mut segments = Vec::new();
-        // `str` is a keyword (the text type), but as a path head it names
-        // the type's own associated functions (`str::from_utf8(..)`):
-        // accept it as the first segment so those paths parse as paths.
-        if self.at_kw("str") {
+        // `str` and `char` are keywords (the text types), but as a path
+        // head each names its type's own associated functions
+        // (`str::from_utf8(..)`, `char::from_u32(..)`): accept either as
+        // the first segment so those paths parse as paths.
+        if self.at_kw("str") || self.at_kw("char") {
             let sp = self.cur().span;
+            let name = if self.at_kw("str") { "str" } else { "char" };
             self.bump();
-            segments.push(Ident::new("str", sp));
+            segments.push(Ident::new(name, sp));
         } else {
             segments.push(self.ident()?);
         }
@@ -2478,6 +2480,15 @@ impl Parser {
                 self.parse_path_expr()
             }
             TokenKind::Kw("str") if matches!(self.nth(1).kind, TokenKind::P(Punct::ColonColon)) => {
+                self.parse_path_expr()
+            }
+            // Same ramp for `char::from_u32` (§12.2): `char` is a prelude type
+            // name, so it may head a path only when `::` follows; a bare
+            // `char` in value position stays a parse error for the type
+            // grammar to name. (`str::from_utf8` above is the precedent.)
+            TokenKind::Kw("char")
+                if matches!(self.nth(1).kind, TokenKind::P(Punct::ColonColon)) =>
+            {
                 self.parse_path_expr()
             }
             TokenKind::Ident(_) => {

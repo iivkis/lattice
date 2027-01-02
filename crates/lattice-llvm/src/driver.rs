@@ -238,6 +238,16 @@ uint64_t lat_str_from_utf8(const unsigned char *p, uint64_t len) {
   return UINT64_MAX;
 }
 
+/* `char::from_u32(u32) -> Option[char]` (§12.2): validate-only, like
+   `lat_str_from_utf8` — the scalar itself on valid input, `-1` otherwise;
+   lowering wraps the answer into the `Option`. A `char` is a Unicode scalar
+   value: `<= U+10FFFF` and not a surrogate half (RFC 3629). */
+int32_t lat_char_from_u32(uint32_t v) {
+  if (v > 0x10FFFFu) return -1;
+  if (v >= 0xD800u && v <= 0xDFFFu) return -1;
+  return (int32_t)v;
+}
+
 uint64_t lat_str_len(void *s) { return lat_str_fields(s)[0]; }
 
 /* `String::as_str()` (§12.2): the object's bytes as a view, so a caller reads
@@ -883,7 +893,7 @@ fn needs_hosted_runtime(ir: &str) -> bool {
     ];
     // The owned-string and owned-vector runtimes of §12.2 are self-contained
     // but live in the same translation unit as the allocator they use.
-    const RUNTIME_FAMILIES: [&str; 3] = ["@lat_str_", "@lat_vec_", "@lat_io_write"];
+    const RUNTIME_FAMILIES: [&str; 4] = ["@lat_str_", "@lat_vec_", "@lat_io_write", "@lat_char_"];
     ir.lines().any(|line| {
         DECLARATIONS.contains(&line)
             || line.starts_with("declare ")

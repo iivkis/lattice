@@ -15,10 +15,14 @@
 //!
 //! Measured deviations from the SPEC text:
 //!
-//! * `encode_utf8(char, &mut Arr[u8, 4])`, scalar decode and the
-//!   `Chars` iterator wait for the `char` surface: the type exists, but
-//!   there is no `char::from_u32` construction and no decode spelling
-//!   to build on yet (SPEC §12.2 *Text and parsing* continues there).
+//! * Scalar decode and the `Chars` iterator wait for the iterator
+//!   surface: there is no `Iterator` trait in the library and `for`
+//!   parses ranges only, so `s.chars()` has no protocol to implement
+//!   yet (SPEC §12.2 *Text and parsing* continues there). The encode
+//!   half landed with the construction door: `char::from_u32` is a
+//!   compiler intrinsic beside `str::from_utf8`, `encode_utf8` below is
+//!   pure facade code, and `String::push(char)` appends through the
+//!   formatting runtime's char arm.
 //! * `Utf8Err` carries the position only. The host error's second half
 //!   (the length of the invalid subsequence) is not crossed: no facade
 //!   answer so far distinguishes it, and `read_to_string` maps the
@@ -87,6 +91,60 @@ pub fn validate(bytes: &[u8]) -> Result[&str, Utf8Err]
     match str::from_utf8(bytes) {
         Result::Ok(s) => Result::Ok(s),
         Result::Err(at) => Result::Err(Utf8Err::Invalid(at)),
+    }
+}
+
+/// The guarded narrowing cast `encode_utf8` writes its bytes through:
+/// `x` as a byte under an explicit `< 256` guard (zero above), because a
+/// bare cast — even of a masked value — is outside what the checker
+/// discharges (measured `E2002`; the `net` module's byte extractors use
+/// the same guard). Inherent, not a free function, for the reason `net`
+/// spells on its own extractor: the example/dead gates reach free
+/// functions, and this helper is module-internal machinery.
+impl u32 {
+    fn byte_of(x: u32) -> u8
+        eff() cost(time <= 16, work <= 16, mem = 0)
+    {
+        if x < 256u32 { x as u8 } else { 0u8 }
+    }
+}
+
+/// Encode one scalar as UTF-8 into the head of `buf`, answering the byte
+/// count (`Fin[5]`: 1..=4 by construction — the caller slices
+/// `&buf[..n]`). Pure facade arithmetic over the scalar value: every
+/// narrowing cast is discharged by the branch that guards it, the same
+/// way the DFA in `String::from_utf8` reads its ranges.
+#[example(r#"use std::text::encode_utf8;
+
+pub fn main() -> i64
+  eff() cost(time <= 512, work <= 512, mem <= 512)
+{
+  let mut buf: Arr[u8, 4] = [0u8, 0u8, 0u8, 0u8];
+  let n = encode_utf8('a', &mut buf);
+  if n == 1u64 && buf[0] == 97u8 { 0 } else { 1 }
+}"#)]
+pub fn encode_utf8(c: char, buf: &mut Arr[u8, 4]) -> Fin[5]
+    eff() cost(time <= 256, work <= 256, mem = 0)
+{
+    let v: u32 = c as u32;
+    if v < 0x80u32 {
+        buf[0] = u32::byte_of(v);
+        1u64
+    } else if v < 0x800u32 {
+        buf[0] = u32::byte_of(v >> 6u32) | 0xC0u8;
+        buf[1] = u32::byte_of(v & 0x3Fu32) | 0x80u8;
+        2u64
+    } else if v < 0x10000u32 {
+        buf[0] = u32::byte_of(v >> 12u32) | 0xE0u8;
+        buf[1] = u32::byte_of((v >> 6u32) & 0x3Fu32) | 0x80u8;
+        buf[2] = u32::byte_of(v & 0x3Fu32) | 0x80u8;
+        3u64
+    } else {
+        buf[0] = u32::byte_of(v >> 18u32) | 0xF0u8;
+        buf[1] = u32::byte_of((v >> 12u32) & 0x3Fu32) | 0x80u8;
+        buf[2] = u32::byte_of((v >> 6u32) & 0x3Fu32) | 0x80u8;
+        buf[3] = u32::byte_of(v & 0x3Fu32) | 0x80u8;
+        4u64
     }
 }
 

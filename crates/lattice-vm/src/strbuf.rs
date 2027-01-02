@@ -33,9 +33,11 @@ pub(crate) const DATA_OFFSET: usize = 16;
 /// Smallest byte block a growing string allocates.
 const MIN_CAPACITY: usize = 8;
 
-/// Whether `target` is one of the string runtime's builtins.
+/// Whether `target` is one of the string runtime's builtins. The `char`
+/// scalar constructor (`__lat_char_from_u32`, §12.2) rides the same family:
+/// it is text validation, not string storage.
 pub fn is_builtin(target: &str) -> bool {
-    target.starts_with("__lat_str_")
+    target.starts_with("__lat_str_") || target.starts_with("__lat_char_")
 }
 
 fn require(args: &[Value], count: usize, operation: &str) -> Result<(), Trap> {
@@ -307,6 +309,7 @@ pub fn execute(
 ) -> Result<DerivedResult, Trap> {
     let operation = target
         .strip_prefix("__lat_str_")
+        .or_else(|| target.strip_prefix("__lat_char_"))
         .ok_or_else(|| Trap::Runtime(format!("malformed string call `{target}`")))?;
     match operation {
         "new" => {
@@ -319,6 +322,21 @@ pub fn execute(
             Ok(DerivedResult::plain(Value::Ptr(object_from_bytes(
                 host, &bytes,
             )?)))
+        }
+        // `char::from_u32(u32) -> Option[char]` (§12.2): validate-only, like
+        // `str::from_utf8` — the scalar itself on valid input, the `-1`
+        // sentinel otherwise; lowering wraps the answer into the `Option`.
+        // A `char` is a Unicode scalar value: `<= U+10FFFF` and not a
+        // surrogate half (RFC 3629).
+        "from_u32" => {
+            require(args, 1, operation)?;
+            let code = args[0].as_int().unwrap_or(-1);
+            let valid = (0..=0x10_FFFF).contains(&code) && !(0xD800..=0xDFFF).contains(&code);
+            Ok(DerivedResult::plain(Value::Int(if valid {
+                code
+            } else {
+                -1
+            })))
         }
         "clone" => {
             require(args, 1, operation)?;

@@ -102,8 +102,8 @@ measured by `lat audit-repo`:
 
 * **signatures** — every public item is reachable by `GET_SIGNATURE` (`lat doc`,
   and `lat check` on the files themselves);
-* **examples** — measured by `lat audit-repo` on this tree: 66 of 113 public
-  functions carry an `#[example]` program and 76 example programs are accepted
+* **examples** — measured by `lat audit-repo` on this tree: 67 of 114 public
+  functions carry an `#[example]` program and 77 example programs are accepted
   by `lat check`; the library is linked into the program that names it, so each
   example is executed in the VM and must return its documented answer
   (`tests/stdlib_link.rs`). The 47 without one are named by the audit with the
@@ -111,7 +111,7 @@ measured by `lat audit-repo`:
   `Arr[u32, n]` call sites, D-30/D-105/D-119);
 * **`cost`/`eff`** — audited the same way: every public function declares
   `eff` and a cost triple, and the claims a bound can be derived for are
-  *validated* rather than trusted (47 on this tree); the rest are reported as
+  *validated* rather than trusted (48 on this tree); the rest are reported as
   not derivable, with the reason — a non-zero `mem` bound needs allocation
   sizes, a call goes to a target with no declared cost — not as passing
   (D-01.7).
