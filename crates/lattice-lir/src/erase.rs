@@ -1212,10 +1212,14 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
         }
     }
     for r in &core.regions {
-        // Block parameters.
+        // Block parameters. A threaded block parameter is a runtime
+        // occurrence by construction (the threading pass only captures
+        // values), so its type goes through `stored_lir_ty`: a `Fin`/`Nat`
+        // parameter erased to nothing here used to take every instruction
+        // that read it (and the join argument) with it (D-134).
         let mut lparams = Vec::new();
         for (v, ty) in &r.params {
-            match lir_ty(ty, &opts.layout) {
+            match stored_lir_ty(ty, &opts.layout) {
                 Some(t) => {
                     let nv = ctx.fresh();
                     ctx.map.insert(*v, Some(nv));
@@ -2624,7 +2628,10 @@ fn translate_term(
             .filter(|(k, _)| match params.get(*k) {
                 // `()` and token parameters have no runtime representation, so
                 // the argument that would fill them is dropped as well.
-                Some((_, ty)) => lir_ty(ty, &opts.layout).is_some(),
+                // `stored_lir_ty`, not `lir_ty`: a Fin/Nat argument IS
+                // runtime (u64), and dropping it left the target parameter
+                // default-initialized (D-134).
+                Some((_, ty)) => stored_lir_ty(ty, &opts.layout).is_some(),
                 None => true,
             })
             .filter_map(|(_, a)| ctx.value(*a))
