@@ -242,6 +242,21 @@ LatView lat_str_as_str(void *s) {
   return view;
 }
 
+/* An owned, NUL-terminated copy of a borrowed byte range, for a C `char*`
+   bind parameter (§7.2): a lattice `&str` view carries no terminator — the
+   byte past its end is the next character of the producer, or allocator
+   slack past a block whose capacity the length exactly fills — so the
+   crossing copies (`depth` measured by `std::fs::read_dir` over the sys
+   provider at a 64-byte path: the second `opendir` failed on the
+   unterminated view). The emitter frees the copy with `lat_free` once the
+   call returns; mutable byte views never take this path. */
+char *lat_cstr_copy(const char *p, uint64_t n) {
+  char *out = (char *)lat_alloc(n + 1);
+  if (n != 0) memcpy(out, p, (size_t)n);
+  out[n] = '\0';
+  return out;
+}
+
 /* `StringBuf[cap]::from_str`: the destination is a fixed-capacity block, so the
    bytes go `shift` bytes past its own length header and the answer is the copied
    length, or UINT64_MAX when the source does not fit. */

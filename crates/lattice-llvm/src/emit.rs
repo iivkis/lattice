@@ -2961,6 +2961,9 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 _ => "void".to_string(),
             };
             let mut a: Vec<String> = Vec::new();
+            // NUL-terminated copies made for `&str` bind arguments (see the
+            // slice-argument branch below); freed once the call is emitted.
+            let mut cstr_temps: Vec<String> = Vec::new();
             for (x, ty) in args {
                 if export_name.is_some() {
                     if let LirTy::Struct { name, .. } = ty {
@@ -2983,6 +2986,33 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     }
                 }
                 if bind.is_some() && matches!(ty, LirTy::Slice { .. }) {
+                    if let LirTy::Slice {
+                        text: true,
+                        mutable: false,
+                        ..
+                    } = ty
+                    {
+                        // A `&str` crossing: C wants a NUL-terminated
+                        // `char*`, and a lattice text view carries no
+                        // terminator (the byte past its end is the next
+                        // character of the producer, or allocator slack
+                        // past a block the length exactly fills). Copy it
+                        // (`lat_cstr_copy`); the copy is freed right after
+                        // the call below. Mutable views never take this
+                        // path — a callee may write through them.
+                        let Some((p_arg, l_arg)) = text_parts(e, *x, ty) else {
+                            return;
+                        };
+                        let f = e.need_intrinsic("lat_cstr_copy", "ptr", &["ptr", "i64"]);
+                        let Some(tag) = e.fresh_temp() else {
+                            e.fail("no fresh temporary for a bind text argument");
+                            return;
+                        };
+                        let _ = writeln!(e.out, "  %cstr{tag} = call ptr @{f}({p_arg}, {l_arg})");
+                        cstr_temps.push(format!("%cstr{tag}"));
+                        a.push(format!("ptr %cstr{tag}"));
+                        continue;
+                    }
                     // The declaration above spelled this parameter `ptr`;
                     // the slice value itself is a `{ptr, i64}` pair, so the
                     // call passes its address field (see `operand_ptr`).
@@ -3093,6 +3123,12 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     e.types.insert(dst, rets[0].clone());
                 }
                 let _ = writeln!(e.out, "  {v} = call {ret} @{sym}({})", a.join(", "));
+            }
+            if !cstr_temps.is_empty() {
+                let f = e.need_intrinsic("lat_free", "void", &["ptr"]);
+                for t in &cstr_temps {
+                    let _ = writeln!(e.out, "  call void @{f}(ptr {t})");
+                }
             }
         }
         LirInstr::Zeroize(v0) => {

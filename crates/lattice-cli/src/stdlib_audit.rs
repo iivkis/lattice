@@ -113,6 +113,9 @@ const EXAMPLE_BLOCKED: &[(&str, &str)] = &[
     ("std::sys::fs::unlink_path", "D-119/D-105"),
     ("std::sys::fs::rename_path", "D-119/D-105"),
     ("std::sys::fs::mkdir_path", "D-119/D-105"),
+    ("std::sys::fs::dir_count", "D-119/D-105"),
+    ("std::sys::fs::dir_entry", "D-119/D-105"),
+    ("std::sys::fs::is_dot_name", "D-119/D-105"),
     // `std::fs::close` is a module function (see its doc comment in
     // `stdlib/std/fs.lat`), so unlike the inherent `File` methods it is
     // enumerated here: its example would splice the sys bind blocks.
@@ -133,6 +136,7 @@ const EXAMPLE_BLOCKED: &[(&str, &str)] = &[
     // (`swap16`/`swap32`) carry examples of their own.
     ("std::sys::net::sockaddr_v4", "D-119/D-105"),
     ("std::fs::read", "D-119/D-105"),
+    ("std::fs::read_dir", "D-119/D-105"),
     ("std::fs::read_to_string", "D-119/D-105"),
     ("std::fs::write", "D-119/D-105"),
     ("std::fs::exists", "D-119/D-105"),

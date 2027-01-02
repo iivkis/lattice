@@ -1629,6 +1629,24 @@ impl<'p> Machine<'p> {
         Ok(updates)
     }
 
+    /// An owned, NUL-terminated copy of arena text for a `&str` bind
+    /// argument. A text slice in the arena carries no terminator: the
+    /// byte after its last character is whatever the next block holds,
+    /// which is zero only while the arena is fresh or a gap byte
+    /// intervenes (the arena aligns blocks to 64 bytes, so an exactly
+    /// 64-byte string abuts the next allocation directly). Crossing the
+    /// raw pointer let a C callee read past the string into bytes the
+    /// program had since written — found by `std::fs::read_dir` over
+    /// the sys provider at a 64-byte path, whose second `opendir`
+    /// received `"<path>deep…"` and failed. Byte slices (`text: false`)
+    /// still cross by pointer: a callee may write through them.
+    fn cstr_bytes(&self, ptr: u32, len: u64) -> Result<crate::bind::BindArg, Trap> {
+        use crate::bind::BindArg;
+        let mut b = self.arena.read(ptr, 0, len as usize)?.to_vec();
+        b.push(0);
+        Ok(BindArg::Bytes(b))
+    }
+
     fn bind_arg(
         &self,
         v: &Value,
@@ -1662,7 +1680,13 @@ impl<'p> Machine<'p> {
             },
             LirTy::Ptr { .. } | LirTy::Arr { .. } | LirTy::Struct { .. } => match v {
                 Value::Ptr(off) => Ok(BindArg::Ptr(self.arena.host_ptr(*off)?)),
-                Value::Slice { ptr, .. } => Ok(BindArg::Ptr(self.arena.host_ptr(*ptr)?)),
+                Value::Slice { ptr, len, text } => {
+                    if *text {
+                        self.cstr_bytes(*ptr, *len)
+                    } else {
+                        Ok(BindArg::Ptr(self.arena.host_ptr(*ptr)?))
+                    }
+                }
                 Value::Agg(_) => match temp {
                     Some(off) => Ok(BindArg::Ptr(self.arena.host_ptr(off)?)),
                     None => Err(unsupported()),
@@ -1675,7 +1699,13 @@ impl<'p> Machine<'p> {
                 _ => Err(unsupported()),
             },
             LirTy::Slice { .. } => match v {
-                Value::Slice { ptr, .. } => Ok(BindArg::Ptr(self.arena.host_ptr(*ptr)?)),
+                Value::Slice { ptr, len, text } => {
+                    if *text {
+                        self.cstr_bytes(*ptr, *len)
+                    } else {
+                        Ok(BindArg::Ptr(self.arena.host_ptr(*ptr)?))
+                    }
+                }
                 Value::Str(s) => {
                     let mut b = s.as_bytes().to_vec();
                     b.push(0);

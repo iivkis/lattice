@@ -41,11 +41,18 @@
 //!   view is spelled `&str` — the same spelling the sys binds take — and
 //!   `PathBuf::as_str` returns exactly that view. `Path` as a type waits
 //!   for unsized structs; no other signature changes when it lands.
-//! * `read_dir` is not here yet — it needs directory-entry names
-//!   crossed from C strings (no readdir verb in the trait or the sys
-//!   handler yet), substrate rather than spelling; its §12.2 order
-//!   (sorted ascending by path bytes) is recorded here for the step
-//!   that lands it. `create_dir_all` and the `PathBuf` queries
+//! * `read_dir` answers `Vec[own String]`, not the SPEC's
+//!   `Vec[PathBuf]`: elements cross the per-item splice as values a
+//!   holder can free, and a spliced `Vec[PathBuf]` cannot be freed by
+//!   its holder today (the `ResultOwnVecStringIoErr` alias records
+//!   this). The order is the SPEC's (ascending by path bytes,
+//!   min-extraction over the collected full paths). The substrate is
+//!   index-based (`dir_count` / `dir_entry` on the trait, the sys
+//!   handler and `Mem`): a name crosses as bytes into a caller
+//!   buffer — a spliced `&str` return cannot be spelled — and the
+//!   facade scalar-validates each name (`from_name_bytes`); one
+//!   non-UTF-8 name refuses the whole listing. `create_dir_all` and
+//!   the `PathBuf` queries
 //!   `parent` / `file_name` / `extension` have landed over the
 //!   `std::text` crossing (`read_to_string`'s validation ride), with
 //!   one spelling deviation: the queries answer *owned* values
@@ -77,12 +84,13 @@
 //! Landed: `File` with `read_to_end`/`write_all` loops and
 //! `sync_all`/`metadata`; the path helpers `read` / `read_to_string` /
 //! `write` / `exists` / `metadata` / `remove_file` / `rename` over the
-//! descriptor and path surfaces; `Metadata`; and `PathBuf` with
-//! `from_str`/`as_str`/`join`.
-//! Not yet in this module, by design order: `read_dir` (needs the
-//! entry-name substrate), `create_dir_all` / the component queries
-//! (facade-only spells over the landed `std::text` crossing), and
-//! buffering (`BufReader`/`BufWriter`, the `std::io` step).
+//! descriptor and path surfaces; `Metadata`; `PathBuf` with
+//! `from_str`/`as_str`/`join` and the component queries
+//! `parent`/`file_name`/`extension`; `create_dir_all` over the
+//! one-step `mkdir_path` substrate; and `read_dir` over the
+//! index-based `dir_count`/`dir_entry` substrate.
+//! Not yet in this module, by design order: buffering
+//! (`BufReader`/`BufWriter`, the `std::io` step).
 
 /// Why an open failed. One variant today — see the file header for the
 /// errno(kind) deviation this records honestly instead of hiding.
@@ -121,6 +129,16 @@ pub type ResultOwnVecU8IoErr = Result[own Vec[u8], IoErr];
 /// The result of reading a whole stream as text — spelled once, as the
 /// module's repeated composite type (§12.4 `TYPE_REPEAT`).
 pub type ResultOwnStringIoErr = Result[own String, IoErr];
+
+/// The result of listing a directory: the full paths of its direct
+/// entries, sorted ascending by path bytes — spelled once, as the
+/// module's repeated composite type (§12.4 `TYPE_REPEAT`). The
+/// elements are owned strings, not `PathBuf`s (SPEC spells
+/// `Vec[PathBuf]`): a `Vec` of a type whose `Free` does not cross
+/// this module's splice cannot be released by its holder, so the
+/// paths cross as the strings they are made of — `PathBuf::from_str`
+/// turns any of them back into a path. See the header.
+pub type ResultOwnVecStringIoErr = Result[own Vec[own String], IoErr];
 
 /// An owned string or nothing — the component queries' answer shape,
 /// spelled once (§12.4 `TYPE_REPEAT`).
@@ -484,6 +502,165 @@ impl PathBuf {
             }
         }
     }
+
+/// Byte-wise lexicographic order on two strings: `-1`, `0`, `1` —
+/// the order `read_dir` sorts by (SPEC: ascending by path bytes).
+/// A whole-range fold over the left string with the comparison
+/// recorded at the first differing byte inside the right string's
+/// length (the clamped-index shape the checker accepts — a
+/// min-length bound local does not export into the fold); the
+/// length comparison decides when no byte differs.
+    fn cmp_bytes_of(a: &String, b: &String) -> i32
+    eff() cost(time <= 1024 * (a.len() + b.len() + 1), work <= 1024 * (a.len() + b.len() + 1), mem = 0)
+{
+    let sa = a.as_str();
+    let sb = b.as_str();
+    let la: u64 = sa.len();
+    let lb: u64 = sb.len();
+    let (found, diff): (bool, i32) = fold (i = 0u64, d = 0i32, f2 = false)
+      meas(la - i, LINEAR) inv(i <= la) init by lia
+    {
+        if i < la {
+            if f2 {
+                next i = i + 1u64, d = d, f2 = f2;
+            } else if i < lb {
+                let ca: u8 = sa[i];
+                let cb: u8 = sb[i];
+                if ca == cb {
+                    next i = i + 1u64, d = d, f2 = f2;
+                } else if ca < cb {
+                    next i = i + 1u64, d = -1i32, f2 = true;
+                } else {
+                    next i = i + 1u64, d = 1i32, f2 = true;
+                }
+            } else {
+                next i = i + 1u64, d = d, f2 = f2;
+            }
+        } else {
+            done (f2, d);
+        }
+    };
+    if found {
+        diff
+    } else if la < lb {
+        -1i32
+    } else if la > lb {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+/// Sort owned strings ascending by bytes, by repeated extraction of
+/// the minimum (`Vec` has `remove` but no `insert`/`swap`, so the
+/// sorted half is built in a second vector): each round folds the
+/// remaining vector for its smallest index — branch-guarded so the
+/// scan's entry invariant holds, the current best re-borrowed under
+/// its own bound — removes that element into the output. Equal
+/// strings keep their relative order only by accident of the scan
+/// (first minimum wins); directories have no equal names, so the
+/// result is fully determined where it matters.
+    fn sort_strings(v: own Vec[own String]) -> own Vec[own String]
+    eff() cost(time <= 10000000, work <= 10000000, mem <= 1000000)
+{
+    let mut rest: own Vec[own String] = v;
+    let mut out: own Vec[own String] = Vec::new();
+    while !rest.is_empty() {
+        let n: u64 = rest.len();
+        let best: u64 = if n > 0u64 {
+            fold (j = 1u64, bi = 0u64)
+              meas(n - j, LINEAR) inv(j <= n) init by lia
+            {
+                if j < n {
+                    let cur: &String = if bi < n { &rest[bi] } else { &rest[j] };
+                    let cand: &String = &rest[j];
+                    let nb: u64 = if PathBuf::cmp_bytes_of(cand, cur) < 0i32 { j } else { bi };
+                    next j = j + 1u64, bi = nb;
+                } else {
+                    done bi;
+                }
+            }
+        } else {
+            0u64
+        };
+        match rest.remove(best) {
+            Option::Some(s) => { out.push(s); }
+            Option::None => {}
+        }
+    }
+    rest.free();
+    out
+}
+
+/// The owned string holding the first `n` bytes of `cv`, or `None`
+/// when they are not valid UTF-8 (a name the OS handed us in bytes
+/// this facade cannot spell as text — `read_dir` refuses rather
+/// than lossy-mangles). Built scalar by scalar through the
+/// `ByteBuf[4]` staging route (`copied`'s shape): each completed
+/// scalar is validated and pushed; a scalar that fails validation,
+/// or a tail truncated mid-scalar, answers `None`. A request past
+/// the slice's end answers `None` too.
+    fn from_name_bytes(cv: &[u8], n: u64) -> OptionOwnString
+    eff() cost(time <= 512 * (n + 1), work <= 512 * (n + 1), mem <= 512 * (n + 1))
+{
+    let m: u64 = cv.len();
+    if n > m {
+        Option::None
+    } else {
+        let mut out: own String = String::new();
+        let mut stage: own ByteBuf[4] = ByteBuf::new();
+        let mut bad: bool = false;
+        let _f: () = fold (j = 0u64, left = 0u64)
+          meas(n - j, LINEAR) inv(j <= n) init by lia
+        {
+            if j < n {
+                let byte: u8 = if j < cv.len() { cv[j] } else { 0u8 };
+                match stage.try_push(byte) { Ok(_) => {} Err(_) => {} }
+                if left == 0u64 {
+                    if byte < 0x80u8 {
+                        match std::text::validate(stage.as_bytes()) {
+                            Ok(view) => { out.push_str(view); }
+                            Err(_) => { bad = true; }
+                        }
+                        stage.clear();
+                        next j = j + 1u64, left = 0u64;
+                    } else if byte < 0xE0u8 {
+                        next j = j + 1u64, left = 1u64;
+                    } else if byte < 0xF0u8 {
+                        next j = j + 1u64, left = 2u64;
+                    } else {
+                        next j = j + 1u64, left = 3u64;
+                    }
+                } else if left == 1u64 {
+                    match std::text::validate(stage.as_bytes()) {
+                        Ok(view) => { out.push_str(view); }
+                        Err(_) => { bad = true; }
+                    }
+                    stage.clear();
+                    next j = j + 1u64, left = 0u64;
+                } else {
+                    next j = j + 1u64, left = left - 1u64;
+                }
+            } else {
+                if stage.len() > 0u64 {
+                    match std::text::validate(stage.as_bytes()) {
+                        Ok(view) => { out.push_str(view); }
+                        Err(_) => { bad = true; }
+                    }
+                    stage.clear();
+                }
+                done ();
+            }
+        };
+        stage.free();
+        if bad {
+            out.free();
+            Option::None
+        } else {
+            Option::Some(out)
+        }
+    }
+}
 
 }
 
@@ -956,6 +1133,82 @@ pub fn create_dir_all(path: &str, cap: &mut Cap[fs]) -> ResultIoErr
         } else {
             drop_path_buf(pb);
             Err(IoErr::Failed)
+        }
+    }
+}
+
+
+/// List the entries directly inside the directory at `path` (SPEC
+/// §12.2 `fs::read_dir`): every direct entry's full path — the
+/// directory as spelled, one separator, the entry name — sorted
+/// ascending by path bytes, `.`/`..` never among them. Trailing
+/// `/`s on `path` are ignored (`a/b/` lists `a/b`); the empty path
+/// refuses, as does a missing path or a file. Names that are not
+/// valid UTF-8 refuse the whole listing (`IoErr::Failed`) rather
+/// than crossing lossily — a path this facade can spell back is
+/// the contract; see the return type's note for why the elements
+/// are strings, not `PathBuf`s. The walk itself is facade logic
+/// over the trait's `dir_count`/`dir_entry` verbs (index-based, so
+/// no directory handle crosses): count, copy each name into a
+/// 256-byte stage, join, sort.
+pub fn read_dir(path: &str, cap: &mut Cap[fs]) -> ResultOwnVecStringIoErr
+    eff(fs) cost(time <= 16000000, work <= 16000000, mem <= 4000000)
+{
+    if path.len() == 0u64 {
+        Err(IoErr::Failed)
+    } else {
+        let pb = PathBuf::from_str(path);
+        let c: u64 = pb.trimmed_end();
+        let dirpath: own String = if c > 0u64 { pb.copied(0u64, c) } else { String::from_str("/") };
+        let dstr = dirpath.as_str();
+        let count: i32 = cap.dir_count(dstr);
+        if count < 0i32 {
+            dirpath.free();
+            drop_path_buf(pb);
+            Err(IoErr::Failed)
+        } else {
+            let mut out: own Vec[own String] = Vec::new();
+            let mut chunk: own ByteBuf[256] = ByteBuf::new();
+            let mut i: u64 = 0u64;
+            while i < 256u64 {
+                match chunk.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+                i = i + 1u64;
+            }
+            let mut go: bool = true;
+            let mut idx: u64 = 0u64;
+            while go {
+                if idx < (count as u64) {
+                    let n: i64 = cap.dir_entry(dstr, idx, chunk.as_mut_bytes());
+                    if n < 0i64 {
+                        go = false;
+                    } else {
+                        match PathBuf::from_name_bytes(chunk.as_bytes(), n as u64) {
+                            Option::Some(nm) => {
+                                let full: own String = if dstr == "/" {
+                                    format!("/{}", nm.as_str())
+                                } else {
+                                    format!("{}/{}", dstr, nm.as_str())
+                                };
+                                nm.free();
+                                out.push(full);
+                                idx = idx + 1u64;
+                            }
+                            Option::None => { go = false; }
+                        }
+                    }
+                } else {
+                    go = false;
+                }
+            }
+            chunk.free();
+            dirpath.free();
+            drop_path_buf(pb);
+            if (idx as i64) == (count as i64) {
+                Ok(PathBuf::sort_strings(out))
+            } else {
+                out.free();
+                Err(IoErr::Failed)
+            }
         }
     }
 }

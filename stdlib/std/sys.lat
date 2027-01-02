@@ -188,6 +188,31 @@ pub mod fs {
         fn mkdir(path: &str, mode: u32) -> i32;
     }
 
+    // Directory enumeration for `dir_count`/`dir_entry` below. The
+    // `DIR*` handle crosses as the `u64` its bits ride in — this
+    // build spells no raw-pointer value a program can hold, and an
+    // integer word carries the address through both executors'
+    // bind marshalling unchanged (measured on VM and native). Entry
+    // names are copied out with `memcpy` from `d_name`'s known
+    // offset in `struct dirent` (19 bytes: ino 8 + off 8 + reclen 2
+    // + type 1, glibc x86_64 — the same stated-ABI assumption
+    // `StatBuf` carries), never by reading the struct's array field
+    // from lattice: an `Arr` field read back across a bind does not
+    // survive either executor (measured). `readdir`'s internal
+    // buffer is per-stream and this handler is single-threaded by
+    // construction, so the plain spelling is safe here.
+    #[bind(lib = "c", header = "dirent.h", cap = "fs")]
+    extern "C" {
+        fn opendir(path: &str) -> u64;
+        fn readdir(dir: u64) -> u64;
+        fn closedir(dir: u64) -> i32;
+    }
+
+    #[bind(lib = "c", header = "string.h", cap = "fs")]
+    extern "C" {
+        fn memcpy(dst: &mut [u8], src: u64, n: u64) -> u64;
+    }
+
     impl StatBuf {
         /// A zeroed answer buffer: the kernel writes the fields it
         /// fills; the padding and any field a short answer leaves are
@@ -354,6 +379,151 @@ pub mod fs {
         mkdir(path, 511u32)
     }
 
+    /// Whether the directory entry whose name now sits in `peek`
+    /// (its first bytes, NUL-space beyond) is `.` or `..` — the two
+    /// names enumeration never counts. Three bytes decide it: a
+    /// leading `.` followed by NUL, or by `.` and NUL.
+    fn is_dot_name(peek: &[u8]) -> bool
+        eff() cost(time <= 16, work <= 16, mem = 0)
+    {
+        let b0: u8 = if peek.len() > 0u64 { peek[0u64] } else { 0u8 };
+        let b1: u8 = if peek.len() > 1u64 { peek[1u64] } else { 0u8 };
+        let b2: u8 = if peek.len() > 2u64 { peek[2u64] } else { 0u8 };
+        if b0 == 46u8 {
+            if b1 == 0u8 {
+                true
+            } else if b1 == 46u8 {
+                b2 == 0u8
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    }
+
+    /// How many entries sit directly in the directory `path`
+    /// (`.`/`..` excluded), or `-1` when the directory cannot be
+    /// opened. The stream is walked once and closed either way.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn dir_count(cap: &mut Cap[fs], path: &str) -> i32
+        requires true
+        ensures true
+        eff(fs) cost(time <= 4096, work <= 4096, mem <= 64)
+    {
+        let dir: u64 = opendir(path);
+        if dir == 0u64 {
+            -1i32
+        } else {
+            let mut peek: own ByteBuf[4] = ByteBuf::new();
+            let mut pi: u64 = 0u64;
+            while pi < 4u64 {
+                match peek.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+                pi = pi + 1u64;
+            }
+            let mut cnt: i64 = 0i64;
+            let mut live: bool = true;
+            while live {
+                let ent: u64 = readdir(dir);
+                if ent == 0u64 {
+                    live = false;
+                } else {
+                    let copied: u64 = memcpy(peek.as_mut_bytes(), ent + 19u64, 4u64);
+                    if copied == 0u64 {
+                        live = false;
+                    } else if !is_dot_name(peek.as_bytes()) {
+                        cnt = cnt + 1i64;
+                    }
+                }
+            }
+            peek.free();
+            let z: i32 = closedir(dir);
+            if z == 0i32 { cnt as i32 } else { -1i32 }
+        }
+    }
+
+    /// Copy the name of the `idx`-th entry directly in `path`
+    /// (`.`/`..` skipped, enumeration order) into `buf`: the name's
+    /// byte count, or `-1` — the directory cannot be opened, there
+    /// is no such entry, or no NUL fits in `buf` (a name at least
+    /// `buf.len()` long; host names end within 256 bytes, so a
+    /// 256-byte buffer always answers). The stream is closed either
+    /// way; a failed copy still counts as a refusal, never a
+    /// truncated name.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn dir_entry(cap: &mut Cap[fs], path: &str, idx: u64, buf: &mut [u8]) -> i64
+        requires true
+        ensures true
+        eff(fs) cost(time <= 4096 * (buf.len() + 1), work <= 4096 * (buf.len() + 1), mem <= 512)
+    {
+        let dir: u64 = opendir(path);
+        if dir == 0u64 {
+            -1i64
+        } else {
+            let mut peek: own ByteBuf[4] = ByteBuf::new();
+            let mut pi: u64 = 0u64;
+            while pi < 4u64 {
+                match peek.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+                pi = pi + 1u64;
+            }
+            let mut seen: u64 = 0u64;
+            let mut hit: u64 = 0u64;
+            let mut live: bool = true;
+            while live {
+                let ent: u64 = readdir(dir);
+                if ent == 0u64 {
+                    live = false;
+                } else {
+                    let copied: u64 = memcpy(peek.as_mut_bytes(), ent + 19u64, 4u64);
+                    if copied == 0u64 {
+                        live = false;
+                    } else if is_dot_name(peek.as_bytes()) {
+                    } else if seen == idx {
+                        hit = ent;
+                        live = false;
+                    } else {
+                        seen = seen + 1u64;
+                    }
+                }
+            }
+            peek.free();
+            if hit == 0u64 {
+                let z: i32 = closedir(dir);
+                if z == 0i32 { -1i64 } else { -1i64 }
+            } else {
+                let m: u64 = buf.len();
+                let copied2: u64 = memcpy(buf, hit + 19u64, m);
+                let z2: i32 = closedir(dir);
+                if z2 != 0i32 {
+                    -1i64
+                } else if copied2 == 0u64 {
+                    -1i64
+                } else {
+                    let nlen: i64 = fold (j = 0u64, cnt = -1i64, halt = false)
+                      meas(m - j, LINEAR) inv(j <= m) init by lia
+                    {
+                        if j < m {
+                            if halt {
+                                next j = j + 1u64, cnt = cnt, halt = halt;
+                            } else if j < buf.len() {
+                                if buf[j] == 0u8 {
+                                    next j = j + 1u64, cnt = j as i64, halt = true;
+                                } else {
+                                    next j = j + 1u64, cnt = cnt, halt = halt;
+                                }
+                            } else {
+                                next j = j + 1u64, cnt = cnt, halt = halt;
+                            }
+                        } else {
+                            done cnt;
+                        }
+                    };
+                    nlen
+                }
+            }
+        }
+    }
+
     /// The sys handler of the kind (D-119 step 2): the `fs` provider
     /// trait's descriptor surface on the token itself. A facade's
     /// `cap.open_ro(..)` / `cap.read_into(..)` / … in the default
@@ -439,6 +609,18 @@ pub mod fs {
             eff(fs) cost(time <= 32, work <= 32, mem <= 32)
         {
             mkdir_path(self, path)
+        }
+
+        fn dir_count(&mut self, path: &str) -> i32
+            eff(fs) cost(time <= 4096, work <= 4096, mem <= 64)
+        {
+            dir_count(self, path)
+        }
+
+        fn dir_entry(&mut self, path: &str, idx: u64, buf: &mut [u8]) -> i64
+            eff(fs) cost(time <= 4096 * (buf.len() + 1), work <= 4096 * (buf.len() + 1), mem <= 512)
+        {
+            dir_entry(self, path, idx, buf)
         }
     }
 }

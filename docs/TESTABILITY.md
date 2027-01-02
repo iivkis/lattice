@@ -446,9 +446,8 @@ extern "C" { fn probe_read() -> c_int eff(fs) cost(time <= 10, work <= 10, mem =
    байты отвечают новым вариантом `IoErr::InvalidData` (SPEC-вид
    invalid-UTF-8; честный вариант по прецеденту `UnexpectedEof` —
    все match'ы `IoErr` в stdlib и регрессиях получили третью руку).
-   `read_dir` (sorted ascending by path bytes) по-прежнему ждёт
-   entry-name substrate в трейтах/sys; `create_dir_all` и запросы
-   `PathBuf` посажены следом (абзац ниже).
+   `create_dir_all`, запросы `PathBuf` и `read_dir` посажены
+   следом (абзацы ниже).
    Регрессии — `bind_execution::text_utf8_validation_executes`
    (VM/native/jit), `fs_read_to_string_executes_over_sim_provider`
    и `..._over_sys` (VM/native 42).
@@ -484,10 +483,35 @@ extern "C" { fn probe_read() -> c_int eff(fs) cost(time <= 10, work <= 10, mem =
    измеренная граница: clamped локалы (`let hi = if hi <= n …`)
    реляционных фактов в fold не экспортируют (E2002) — рабочие формы
    branch-guard вокруг fold и whole-range scan с условной записью.
-   `read_dir` по-прежнему ждёт entry-name substrate (readdir-verb'а
-   в трейтах/sys нет; сортировка по байтам пути записана в шапке
-   `fs.lat`). Регрессии —
+   `read_dir` посажен следом (абзац ниже). Регрессии —
    `bind_execution::fs_create_dir_all_executes_over_sim_provider`
+   (VM/native 42; трейс без bind'ов, replay идентичен) и
+   `..._over_sys` (VM/native 42).
+   **`read_dir` посажен (2027-01-02):** субстрат индексный — глаголы
+   `dir_count(&mut self, path) -> i32` и `dir_entry(&mut self, path,
+   idx, buf: &mut [u8]) -> i64` в трейтах `Fs`, хэндлере sys и `Mem`
+   (`-1` на отказ; `.`/`..` пропускает субстрат). Индексность — не
+   вкус, а граница пересечения: имя каталога пересекает границу
+   байтами в буфер вызывающего (spliced `&str` возврата spell'ится;
+   `Arr`-поле `dirent` после bind-прочтения на обеих ногах мертво —
+   измерено; путь — `memcpy` из `d_name` по известному смещению 19
+   glibc x86_64, как `StatBuf`). Фасад: `trimmed_end` + `copied`
+   (маршрут `String::from_utf8`), по индексу — имя в zero-filled
+   `ByteBuf[256]`, поскалярная валидация UTF-8 (`from_name_bytes`:
+   не-UTF-8 имя отказывает весь листинг с `Failed`), склейка
+   `format!("{}/{}", …)` и min-extraction сортировка по байтам пути
+   (форма r2: branch-guard + conditional borrow; conjunctive
+   invariants fold не берёт — E2002). Элементы — `own String`, не
+   SPEC-объявленные `PathBuf`: spliced `Vec[PathBuf]` держатель
+   освободить не может (алиас `ResultOwnVecStringIoErr` записывает
+   отступление). Попутно измерено два бага компилятора:
+   `while` с `&&` в условии сломан на обеих ногах (D-125; обход —
+   одно условие + гард в теле, применён в `Mem::dir_entry`) и
+   bind-`&str` без NUL-терминатора (D-126, закрыт в этом же срезе:
+   текстовый срез пересекает границу owned NUL-копией на обеих
+   ногах; проба подобрана ровно в 64 байта пути, включая
+   trailing-slash ветку). Регрессии —
+   `bind_execution::fs_read_dir_executes_over_sim_provider`
    (VM/native 42; трейс без bind'ов, replay идентичен) и
    `..._over_sys` (VM/native 42).
 1. **Провайдер как значение** — `std::sim` для того, что уже исполняется

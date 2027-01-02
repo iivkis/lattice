@@ -3230,3 +3230,366 @@ pub fn main(cap: &mut Cap[fs]) -> i64
     let native = Command::new(&exe).output().unwrap();
     assert_eq!(native.status.code(), Some(42), "native exit code");
 }
+
+/// `fs::read_dir` over the sim provider: `Mem` rows keyed by spelled
+/// path give direct children only (a grandchild never lists), the
+/// facade joins and sorts ascending by path bytes, trailing slashes
+/// are ignored, a missing path and a plain file refuse
+/// `IoErr::Failed`, an empty directory lists zero entries, the empty
+/// path refuses, and `.` lists the table's root rows. Trace carries
+/// no bind records (`b1|`), replay identical — the walk is facade
+/// logic over the trait's `dir_count`/`dir_entry` verbs.
+#[test]
+fn fs_read_dir_executes_over_sim_provider() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("fs-read-dir-sim");
+    package(
+        &dir,
+        r#"use std::fs::IoErr;
+use std::fs::create_dir_all;
+use std::fs::read_dir;
+use std::fs::write;
+use std::sim::fs::drop_mem;
+
+pub fn main() -> i64
+  provides(fs = std::sim::fs::Mem)
+  eff(fs) cost(time <= 100000000, work <= 100000000, mem <= 10000000)
+{
+  let mut cap = std::sim::fs::mem();
+  let mut verdict: i64 = 42i64;
+  match create_dir_all("s", &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -1i64; }
+  }
+  let mut b: own ByteBuf[4] = ByteBuf::new();
+  match b.try_push(120u8) { Ok(_) => {} Err(_) => {} }
+  match write("s/m.txt", b.as_bytes(), &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -2i64; }
+  }
+  match write("s/z.txt", b.as_bytes(), &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -3i64; }
+  }
+  match write("s/a.txt", b.as_bytes(), &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -4i64; }
+  }
+  b.free();
+  match create_dir_all("s/sub", &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -5i64; }
+  }
+  let mut b2: own ByteBuf[4] = ByteBuf::new();
+  match b2.try_push(120u8) { Ok(_) => {} Err(_) => {} }
+  match write("s/sub/deep.txt", b2.as_bytes(), &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -6i64; }
+  }
+  match write("top.txt", b2.as_bytes(), &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -7i64; }
+  }
+  b2.free();
+  match read_dir("s", &mut cap) {
+    Ok(v) => {
+      if v.len() != 4u64 { verdict = -8i64; }
+      let mut w: own Vec[own String] = v;
+      match w.remove(0u64) {
+        Option::Some(p) => {
+          let sv = p.as_str();
+          if sv.len() == 7u64 {
+            if sv[6u64] != 116u8 { verdict = -9i64; }
+          } else { verdict = -9i64; }
+          p.free();
+        }
+        Option::None => { verdict = -9i64; }
+      }
+      match w.remove(0u64) {
+        Option::Some(p) => {
+          let sv = p.as_str();
+          if sv.len() == 7u64 {
+            if sv[2u64] != 109u8 { verdict = -10i64; }
+          } else { verdict = -10i64; }
+          p.free();
+        }
+        Option::None => { verdict = -10i64; }
+      }
+      match w.remove(0u64) {
+        Option::Some(p) => {
+          let sv = p.as_str();
+          if sv.len() == 5u64 {
+            if sv[4u64] != 98u8 { verdict = -11i64; }
+          } else { verdict = -11i64; }
+          p.free();
+        }
+        Option::None => { verdict = -11i64; }
+      }
+      match w.remove(0u64) {
+        Option::Some(p) => {
+          let sv = p.as_str();
+          if sv.len() == 7u64 {
+            if sv[2u64] != 122u8 { verdict = -12i64; }
+          } else { verdict = -12i64; }
+          p.free();
+        }
+        Option::None => { verdict = -12i64; }
+      }
+      w.free();
+    }
+    Err(_) => { verdict = -8i64; }
+  }
+  match read_dir("s/", &mut cap) {
+    Ok(v) => { if v.len() != 4u64 { verdict = -13i64; } v.free(); }
+    Err(_) => { verdict = -13i64; }
+  }
+  match read_dir("nope", &mut cap) {
+    Ok(v) => { verdict = -14i64; v.free(); }
+    Err(IoErr::Failed) => {}
+    Err(_) => { verdict = -14i64; }
+  }
+  match read_dir("s/a.txt", &mut cap) {
+    Ok(v) => { verdict = -15i64; v.free(); }
+    Err(IoErr::Failed) => {}
+    Err(_) => { verdict = -15i64; }
+  }
+  match create_dir_all("empty", &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -16i64; }
+  }
+  match read_dir("empty", &mut cap) {
+    Ok(v) => { if v.len() != 0u64 { verdict = -17i64; } v.free(); }
+    Err(_) => { verdict = -17i64; }
+  }
+  match read_dir("", &mut cap) {
+    Ok(v) => { verdict = -18i64; v.free(); }
+    Err(IoErr::Failed) => {}
+    Err(_) => { verdict = -18i64; }
+  }
+  match read_dir(".", &mut cap) {
+    Ok(v) => {
+      if v.len() != 3u64 { verdict = -19i64; }
+      let mut w: own Vec[own String] = v;
+      match w.remove(0u64) {
+        Option::Some(p) => {
+          let sv = p.as_str();
+          if sv.len() == 7u64 {
+            if sv[6u64] != 121u8 { verdict = -20i64; }
+          } else { verdict = -20i64; }
+          p.free();
+        }
+        Option::None => { verdict = -20i64; }
+      }
+      match w.remove(0u64) {
+        Option::Some(p) => {
+          let sv = p.as_str();
+          if sv.len() == 3u64 {
+            if sv[2u64] != 115u8 { verdict = -21i64; }
+          } else { verdict = -21i64; }
+          p.free();
+        }
+        Option::None => { verdict = -21i64; }
+      }
+      match w.remove(0u64) {
+        Option::Some(p) => {
+          let sv = p.as_str();
+          if sv.len() == 9u64 {
+            if sv[8u64] != 116u8 { verdict = -22i64; }
+          } else { verdict = -22i64; }
+          p.free();
+        }
+        Option::None => { verdict = -22i64; }
+      }
+      w.free();
+    }
+    Err(_) => { verdict = -19i64; }
+  }
+  drop_mem(cap);
+  verdict
+}"#,
+    );
+    let manifest = dir.join("lat.toml");
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(trace.matches("b1|").count(), 0, "trace:\n{trace}");
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+    let exe = dir.join("fsreadsim_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}
+
+/// The same listing over the sys handler: the program builds its own
+/// tree (`__DIR__/tree` with files written out of order and a nested
+/// directory two levels down), then `read_dir` must answer the
+/// direct entries only, full paths sorted ascending by bytes,
+/// whatever order the kernel enumerated them in; a missing path, a
+/// plain file and the empty path refuse `IoErr::Failed`. The native
+/// leg re-reads the VM leg's tree — listing is read-only, so no
+/// cleanup between legs.
+#[test]
+fn fs_read_dir_executes_over_sys() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("fs-read-dir-sys");
+    let base = dir.to_str().unwrap().to_string();
+    let plen = base.len();
+    let source = r#"use std::fs::IoErr;
+use std::fs::create_dir_all;
+use std::fs::read_dir;
+use std::fs::write;
+
+pub fn main(cap: &mut Cap[fs]) -> i64
+  eff(fs) cost(time <= 100000000, work <= 100000000, mem <= 10000000)
+{
+  let mut verdict: i64 = 42i64;
+  match create_dir_all("__DIR__/tree/sub", cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -1i64; }
+  }
+  let mut b: own ByteBuf[4] = ByteBuf::new();
+  match b.try_push(120u8) { Ok(_) => {} Err(_) => {} }
+  match write("__DIR__/tree/z.txt", b.as_bytes(), cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -2i64; }
+  }
+  match write("__DIR__/tree/a.txt", b.as_bytes(), cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -3i64; }
+  }
+  match write("__DIR__/tree/mid.txt", b.as_bytes(), cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -4i64; }
+  }
+  match write("__DIR__/tree/sub/deep.txt", b.as_bytes(), cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -5i64; }
+  }
+  b.free();
+  match read_dir("__DIR__/tree", cap) {
+    Ok(v) => {
+      if v.len() != 4u64 { verdict = -6i64; }
+      let mut w: own Vec[own String] = v;
+      match w.remove(0u64) {
+        Option::Some(p) => {
+          let sv = p.as_str();
+          if sv.len() == PLEN + 11u64 {
+            if sv[PLEN + 10u64] != 116u8 { verdict = -7i64; }
+          } else { verdict = -7i64; }
+          p.free();
+        }
+        Option::None => { verdict = -7i64; }
+      }
+      match w.remove(0u64) {
+        Option::Some(p) => {
+          let sv = p.as_str();
+          if sv.len() == PLEN + 13u64 {
+            if sv[PLEN + 12u64] != 116u8 { verdict = -8i64; }
+            if sv[PLEN + 6u64] != 109u8 { verdict = -8i64; }
+          } else { verdict = -8i64; }
+          p.free();
+        }
+        Option::None => { verdict = -8i64; }
+      }
+      match w.remove(0u64) {
+        Option::Some(p) => {
+          let sv = p.as_str();
+          if sv.len() == PLEN + 9u64 {
+            if sv[PLEN + 8u64] != 98u8 { verdict = -9i64; }
+          } else { verdict = -9i64; }
+          p.free();
+        }
+        Option::None => { verdict = -9i64; }
+      }
+      match w.remove(0u64) {
+        Option::Some(p) => {
+          let sv = p.as_str();
+          if sv.len() == PLEN + 11u64 {
+            if sv[PLEN + 6u64] != 122u8 { verdict = -10i64; }
+          } else { verdict = -10i64; }
+          p.free();
+        }
+        Option::None => { verdict = -10i64; }
+      }
+      w.free();
+    }
+    Err(_) => { verdict = -6i64; }
+  }
+  match read_dir("__DIR__/tree/sub/", cap) {
+    Ok(v) => { if v.len() != 1u64 { verdict = -11i64; } v.free(); }
+    Err(_) => { verdict = -11i64; }
+  }
+  match read_dir("__DIR__/tree/nope", cap) {
+    Ok(v) => { verdict = -12i64; v.free(); }
+    Err(IoErr::Failed) => {}
+    Err(_) => { verdict = -12i64; }
+  }
+  match read_dir("__DIR__/tree/a.txt", cap) {
+    Ok(v) => { verdict = -13i64; v.free(); }
+    Err(IoErr::Failed) => {}
+    Err(_) => { verdict = -13i64; }
+  }
+  match read_dir("", cap) {
+    Ok(v) => { verdict = -14i64; v.free(); }
+    Err(IoErr::Failed) => {}
+    Err(_) => { verdict = -14i64; }
+  }
+  verdict
+}"#;
+    let source = source
+        .replace("__DIR__", &base)
+        .replace("PLEN", &plen.to_string());
+    package(&dir, &source);
+    let manifest = dir.join("lat.toml");
+    let run = lat(&dir, &["run", manifest.to_str().unwrap()], &clang);
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+    let exe = dir.join("fsreadsys_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}

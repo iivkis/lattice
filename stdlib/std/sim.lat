@@ -509,6 +509,22 @@ pub fn main() -> i64
         /// over this one-step verb.
         fn mkdir_path(&mut self, path: &str) -> i32
             eff(fs) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// How many entries sit directly in the directory `path`
+        /// (`.`/`..` never counted): the count, or `-1` when `path` is
+        /// missing or not a directory. The facade's `read_dir` walks
+        /// `0..count` through `dir_entry` and sorts — the order a
+        /// substrate enumerates in is nobody's contract.
+        fn dir_count(&mut self, path: &str) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// The name of the `idx`-th entry directly in `path`, copied
+        /// into `buf`: the name's byte count, or `-1` — no such entry,
+        /// or a name longer than `buf`. Only the name crosses (never a
+        /// separator); `idx` counts in the substrate's own enumeration
+        /// order, the same order `dir_count` counted.
+        fn dir_entry(&mut self, path: &str, idx: u64, buf: &mut [u8]) -> i64
+            eff(fs) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1));
     }
 
     /// A directory written down in a test: named rows, added at construction
@@ -762,6 +778,136 @@ pub fn main() -> i64
                     k = k + 1u64;
                 }
                 ok
+            }
+        }
+
+        /// Byte `k` of row `slot`'s name, `0` past its end (or for a
+        /// slot the table does not have): the guarded read every
+        /// name scan below shares.
+        fn name_byte(&self, slot: u64, k: u64) -> u8
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let n = match self.nlens.get(slot) {
+                Option::Some(x) => x,
+                Option::None => 0u64,
+            };
+            if k < n {
+                let off = match self.noffs.get(slot) {
+                    Option::Some(x) => x,
+                    Option::None => 0u64,
+                };
+                match self.ndata.get(off + k) {
+                    Option::Some(b) => b,
+                    Option::None => 0u8,
+                }
+            } else {
+                0u8
+            }
+        }
+
+        /// Whether row `slot`'s name begins with `path`, byte by byte
+        /// (the name may continue past it). A name shorter than the
+        /// prefix matches nothing.
+        fn prefix_eq(&self, slot: u64, path: &str) -> bool
+            eff() cost(time <= 64 * (path.len() + 1), work <= 64 * (path.len() + 1), mem = 0)
+        {
+            let n = match self.nlens.get(slot) {
+                Option::Some(x) => x,
+                Option::None => 0u64,
+            };
+            if n < path.len() {
+                false
+            } else {
+                let m: u64 = path.len();
+                fold (k = 0u64, ok = true)
+                  meas(m - k, LINEAR) inv(k <= m) init by lia
+                {
+                    if k < m {
+                        let pb: u8 = path[k];
+                        let nb: u8 = self.name_byte(slot, k);
+                        next k = k + 1u64, ok = ok && nb == pb;
+                    } else {
+                        done ok;
+                    }
+                }
+            }
+        }
+
+        /// Whether a `/` occurs in row `slot`'s name at or after
+        /// `start`: the "no further separator" half of the direct-child
+        /// test.
+        fn slash_from(&self, slot: u64, start: u64) -> bool
+            eff() cost(time <= 64 * (self.nlens.len() + 1), work <= 64 * (self.nlens.len() + 1), mem = 0)
+        {
+            let n = match self.nlens.get(slot) {
+                Option::Some(x) => x,
+                Option::None => 0u64,
+            };
+            fold (k = 0u64, hit = false)
+              meas(n - k, LINEAR) inv(k <= n) init by lia
+            {
+                if k < n {
+                    if k >= start && self.name_byte(slot, k) == 47u8 {
+                        next k = k + 1u64, hit = true;
+                    } else {
+                        next k = k + 1u64, hit = hit;
+                    }
+                } else {
+                    done hit;
+                }
+            }
+        }
+
+        /// Where row `slot`'s basename starts if the row sits directly
+        /// in the directory `path` spells, else `-1`. The rules are the
+        /// table's own (rows are keyed by spelled path, nothing is
+        /// normalised): the empty path and `.` name the root — rows
+        /// whose name carries no `/` at all; `/` names rows under the
+        /// root slash; any other `path` must prefix the name and be
+        /// followed by `/` with no further separator behind it. The
+        /// directory's own row never counts (its remainder is empty).
+        fn child_base(&self, slot: u64, path: &str) -> i64
+            eff() cost(time <= 64 * (self.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.nlens.len() + 1) * (path.len() + 1), mem = 0)
+        {
+            let n = match self.nlens.get(slot) {
+                Option::Some(x) => x,
+                Option::None => 0u64,
+            };
+            if n == 0u64 {
+                -1i64
+            } else if path.len() == 0u64 {
+                if self.slash_from(slot, 0u64) { -1i64 } else { 0i64 }
+            } else {
+                let c0: u8 = if path.len() == 1u64 { path[0u64] } else { 0u8 };
+                if path.len() == 1u64 && c0 == 46u8 {
+                    if self.slash_from(slot, 0u64) { -1i64 } else { 0i64 }
+                } else if path.len() == 1u64 && c0 == 47u8 {
+                    if self.name_byte(slot, 0u64) == 47u8 && n > 1u64 && !self.slash_from(slot, 1u64) { 1i64 } else { -1i64 }
+                } else if self.prefix_eq(slot, path) && n > path.len() + 1u64 && self.name_byte(slot, path.len()) == 47u8 && !self.slash_from(slot, path.len() + 1u64) {
+                    (path.len() + 1u64) as i64
+                } else {
+                    -1i64
+                }
+            }
+        }
+
+        /// Whether `path` names a directory row of the table — the
+        /// existence half of `dir_count`'s refusal. The root spellings
+        /// (empty, `.`) always name the table's top level, which is
+        /// not a row; `/` is a row like any other spelling here.
+        fn dir_exists(&self, path: &str) -> bool
+            eff() cost(time <= 64 * (self.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.nlens.len() + 1) * (path.len() + 1), mem = 0)
+        {
+            if path.len() == 0u64 {
+                true
+            } else {
+                let dot: bool = if path.len() == 1u64 { path[0u64] == 46u8 } else { false };
+                if dot {
+                    true
+                } else {
+                    let s: i64 = self.slot(path);
+                    if s >= 0i64 { self.is_dir_at(s as u64) } else { false }
+                }
             }
         }
 
@@ -1292,6 +1438,74 @@ pub fn main() -> i64
                 if r < 2147483648i64 { 0i32 } else { -1i32 }
             }
         }
+
+        fn dir_count(&mut self, path: &str) -> i32
+            eff() cost(time <= 64 * (self.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.nlens.len() + 1) * (path.len() + 1), mem = 0)
+        {
+            if !self.dir_exists(path) {
+                -1i32
+            } else {
+                let n: u64 = self.nlens.len();
+                let cnt: u64 = fold (i = 0u64, c = 0u64)
+                  meas(n - i, LINEAR) inv(i <= n) init by lia
+                {
+                    if i < n {
+                        if !self.dead_at(i) && self.child_base(i, path) >= 0i64 {
+                            next i = i + 1u64, c = c + 1u64;
+                        } else {
+                            next i = i + 1u64, c = c;
+                        }
+                    } else {
+                        done c;
+                    }
+                };
+                if cnt <= 2147483647u64 { cnt as i32 } else { -1i32 }
+            }
+        }
+
+        fn dir_entry(&mut self, path: &str, idx: u64, buf: &mut [u8]) -> i64
+            eff() cost(time <= 4096 * (self.nlens.len() + 1) * (path.len() + 1) * (buf.len() + 1), work <= 4096 * (self.nlens.len() + 1) * (path.len() + 1) * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+        {
+            let n: u64 = self.nlens.len();
+            let mut row: i64 = -1i64;
+            let mut seen: u64 = 0u64;
+            let mut i: u64 = 0u64;
+            while i < n {
+                if row < 0i64 {
+                    if !self.dead_at(i) && self.child_base(i, path) >= 0i64 {
+                        if seen == idx {
+                            row = i as i64;
+                        } else {
+                            seen = seen + 1u64;
+                        }
+                    }
+                }
+                i = i + 1u64;
+            }
+            if row < 0i64 {
+                -1i64
+            } else {
+                let r: u64 = row as u64;
+                let base: u64 = self.child_base(r, path) as u64;
+                let total: u64 = match self.nlens.get(r) {
+                    Option::Some(x) => x,
+                    Option::None => 0u64,
+                };
+                let blen: u64 = total - base;
+                if blen > buf.len() {
+                    -1i64
+                } else {
+                    let mut j: u64 = 0u64;
+                    while j < blen {
+                        if j < buf.len() {
+                            buf[j] = self.name_byte(r, base + j);
+                        }
+                        j = j + 1u64;
+                    }
+                    blen as i64
+                }
+            }
+        }
     }
 
     /// A `Mem` table with a scratch-name supply: `fresh_name` hands out
@@ -1450,6 +1664,18 @@ pub fn main() -> i64
             eff() cost(time <= 64 * (self.inner.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.inner.nlens.len() + 1) * (path.len() + 1), mem <= 64 * (self.inner.nlens.len() + path.len() + 1))
         {
             self.inner.mkdir_path(path)
+        }
+
+        fn dir_count(&mut self, path: &str) -> i32
+            eff() cost(time <= 64 * (self.inner.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.inner.nlens.len() + 1) * (path.len() + 1), mem = 0)
+        {
+            self.inner.dir_count(path)
+        }
+
+        fn dir_entry(&mut self, path: &str, idx: u64, buf: &mut [u8]) -> i64
+            eff() cost(time <= 4096 * (self.inner.nlens.len() + 1) * (path.len() + 1) * (buf.len() + 1), work <= 4096 * (self.inner.nlens.len() + 1) * (path.len() + 1) * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+        {
+            self.inner.dir_entry(path, idx, buf)
         }
     }
 }
