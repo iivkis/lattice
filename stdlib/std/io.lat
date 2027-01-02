@@ -1,0 +1,930 @@
+//! `std::io` — the standard-stream facade (SPEC §12.2 *I/O helpers and
+//! buffering*): the unbuffered handles `Stdin`/`Stdout`/`Stderr` over the
+//! sealed descriptor surface of `std::sys::stdio`.
+//!
+//! The facade split of §12.2: this module declares no bind of its own.
+//! Every byte goes through the `stdio` provider trait's methods on the
+//! `&mut Cap[stdio]` borrow, so this surface is written once for both
+//! instantiations (D-119 step 2): the sealed sys handler
+//! (`std::sys::stdio`) answers in the default one, a provider
+//! (`std::sim::stdio::Capture`/`Sink`) under `provides(stdio = …)`.
+//! The `print!` family follows the same door (D-119, 2027-01-02): with
+//! an elaborated provider value in scope the macros lower to its
+//! `write_to`, and only the sys instantiation takes the builtin write.
+//!
+//! Measured deviations from the SPEC text, forced by what the sys
+//! layer can cross today and value-preserving:
+//!
+//! * The handles are plain `Copy` values, not `own` tokens — the SPEC
+//!   constructors spell `io::stdin() -> own Stdin`. A standard stream
+//!   cannot be closed (the process owns descriptors 0/1/2 for its whole
+//!   life; `println!` writes to stdout behind a program's back), so an
+//!   `own` token would demand a consumption ritual with no syscall
+//!   behind it — and the derived-`Free` route does not splice from a
+//!   library module (`E1004`, the same wall `std::fs::close` records).
+//!   The capability gate is unaffected: every read and write still
+//!   takes the entry's `&mut Cap[stdio]` explicitly.
+//! * The generic layer over the traits has landed: `Read`/`Write` are
+//!   declared below and implemented for the three handles, the helpers
+//!   `read_to_end`/`read_exact_buf`/`write_all`/`copy` are generic free
+//!   functions over them, and `BufReader`/`BufWriter` (with `Lines`)
+//!   buffer over any `R: Read` / `W: Write`. Measured deviations from
+//!   the SPEC spellings, each forced by a measured wall:
+//! * The trait methods take the cap explicitly
+//!   (`read(&mut self, buf, cap: &mut Cap[stdio])`) where SPEC spells
+//!   no cap parameter — a trait method body otherwise has no provider
+//!   value to call. The `std::time::Instant::elapsed(&self, cap)`
+//!   precedent, as in `std::fs`.
+//! * The buffers' stage is a fixed 8192 bytes here, where SPEC spells
+//!   `BufReader[R, const cap: Nat]` (typically 8192). A generic
+//!   `ByteBuf[cap]` cannot be constructed today (`E5006` even when
+//!   instantiated), and the literal `own ByteBuf[8192]` may be spelled
+//!   only once across fields and signatures (`E7014 TYPE_REPEAT`) —
+//!   hence the shared `Stage` struct below carrying the single field.
+//! * `BufWriter` has no `into_inner`: returning the generic inner as
+//!   `Result[own W]` is refused at erasure (`E5006`, enum constructor
+//!   with no closed layout for the open payload). `close` — flush,
+//!   then free stage and inner — is the consumption spelling, with
+//!   `free` beside it under the `W: Free` bound.
+//! * `Lines` steps by `next_line`, not by an `Iterator` impl: SPEC
+//!   spells `lines()` by `Iterator::Item`, but `next` is a keyword
+//!   here and `Lines` is consumed back into its reader by
+//!   `into_reader` instead.
+//! * No `Seek` trait is declared in this module. SPEC names the trait
+//!   without a signature, and no type here is seekable — the handles
+//!   are process streams. `std::fs::File::seek` is inherent there;
+//!   the trait lands with `File`'s `Read`/`Write`/`Seek` impls.
+//!
+//! * The facade takes `&mut Cap[stdio]`, never a shared borrow: the
+//!   provider receiver is `&mut self` (the `rand`/`fs` precedent, landed
+//!   with `Capture`), because a provider's state advances on every call —
+//!   scripted input is consumed, output accumulates. The sys handler
+//!   ignores the state (the kernel holds the streams), but the signature
+//!   is the kind's and uniform over instantiations, so this facade says
+//!   `&mut` too.
+//!
+//! `StdioErr` here is this module's own (mirroring `std::fs::IoErr`'s
+//! shape): `UnexpectedEof` is produced by `read_exact_buf` when the
+//! stream ends before the buffer is full; every syscall refusal is
+//! `Failed` — the errno kind is not crossed (see `std::fs`). The name differs
+//! from SPEC's `IoErr` spelling for a measured reason: the standard
+//! type index keys types by bare name, first registration wins, and
+//! `std::fs::IoErr` registered first — a second `IoErr` enum here made
+//! every signature in this module resolve to the fs enum. Unifying the
+//! two into one `IoErr` waits for the index to key by qualified path.
+
+/// Why a stream operation failed.
+pub enum StdioErr {
+    /// The syscall refused (any cause — see the header on errno kinds).
+    Failed,
+    /// The operation needed more bytes than the stream had left. Produced
+    /// by the facade's own counting, never by a syscall.
+    UnexpectedEof,
+}
+
+/// The result of a byte-counting stream operation — spelled once, as
+/// the module's repeated composite type (§12.4 `TYPE_REPEAT`).
+pub type ResultU64StdioErr = Result[u64, StdioErr];
+
+/// The result of a stream operation with nothing to count — spelled
+/// once, as the module's repeated composite type (§12.4 `TYPE_REPEAT`).
+pub type ResultStdioErr = Result[(), StdioErr];
+
+/// The result of reading a stream to its end: every byte, owned —
+/// spelled once, as the module's repeated composite type (§12.4
+/// `TYPE_REPEAT`).
+pub type ResultOwnVecU8StdioErr = Result[own Vec[u8], StdioErr];
+
+/// The result of reading one line: the owned text — spelled once, as
+/// the module's repeated composite type (§12.4 `TYPE_REPEAT`).
+pub type ResultOwnStringStdioErr = Result[own String, StdioErr];
+
+/// One line of a `Lines` stream: the next line, or the end of input —
+/// spelled once, as the module's repeated composite type.
+pub type OptionResultOwnStringStdioErr = Option[ResultOwnStringStdioErr];
+
+
+/// The process's standard input (descriptor 0): unbuffered, shared with
+/// whoever else reads the process's stdin. Line buffering is
+/// `BufReader`'s business (below, over the `Read` trait); this handle is
+/// the raw stream underneath it.
+///
+/// No `#[example]` on the type: every way to use a handle splices the
+/// sys bind blocks, and a program that calls one is refused under
+/// default-options analysis (E5003 — see `std::sys`). The executing
+/// form is regression-tested in
+/// `bind_execution::stdio_facade_executes_over_sys`.
+#[derive(Free)]
+pub struct Stdin { fd: i32 }
+
+/// The process's standard output (descriptor 1): unbuffered. `flush`
+/// on it is a no-op that answers `Ok` — there is no userspace buffer to
+/// drain, and pretending otherwise would be the lie; the buffered
+/// `BufWriter`'s flush is the one that crosses.
+#[derive(Free)]
+pub struct Stdout { fd: i32 }
+
+/// The process's standard error (descriptor 2): unbuffered, like
+/// `Stdout`.
+#[derive(Free)]
+pub struct Stderr { fd: i32 }
+
+/// The standard input handle. Pure: constructing it crosses nothing,
+/// and using it is what takes `&Cap[stdio]`.
+pub fn stdin() -> Stdin eff() cost(time <= 4, work <= 4, mem = 0) {
+    Stdin { fd: 0i32 }
+}
+
+/// The standard output handle. See `stdin` on purity.
+pub fn stdout() -> Stdout eff() cost(time <= 4, work <= 4, mem = 0) {
+    Stdout { fd: 1i32 }
+}
+
+/// The standard error handle. See `stdin` on purity.
+pub fn stderr() -> Stderr eff() cost(time <= 4, work <= 4, mem = 0) {
+    Stderr { fd: 2i32 }
+}
+
+
+impl Stdin {
+    /// Read up to `buf.len()` bytes into `buf`: the count read (`0` at
+    /// end of input — an answer, not an error), or why the read failed.
+    fn read(&self, buf: &mut [u8], cap: &mut Cap[stdio]) -> ResultU64StdioErr
+        eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+    {
+        let n = cap.read_from(self.fd, buf);
+        if n >= 0i64 { Ok(n as u64) } else { Err(StdioErr::Failed) }
+    }
+}
+
+impl Stdout {
+    /// Write `buf`: the count written. A short count is possible — the
+    /// stream is not obliged to take every byte in one call — so a
+    /// caller that must write all of `buf` uses `write_all` below.
+    fn write(&self, buf: &[u8], cap: &mut Cap[stdio]) -> ResultU64StdioErr
+        eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+    {
+        let n = cap.write_to(self.fd, buf);
+        if n >= 0i64 { Ok(n as u64) } else { Err(StdioErr::Failed) }
+    }
+
+    /// Write all of `buf`, looping over short writes. A zero-progress
+    /// write answers `StdioErr::Failed` rather than spinning (the
+    /// `std::fs::File::write_all` rationale). The loop is spelled in
+    /// each output handle rather than factored into a module helper:
+    /// a private sibling called only from impl bodies is unreachable
+    /// from every policy root when this file is checked on its own
+    /// (E7001), so the spelling is duplicated here and in `Stderr`.
+    fn write_all(&self, buf: &[u8], cap: &mut Cap[stdio]) -> ResultStdioErr
+        eff(stdio) cost(time <= 128 * (buf.len() + 1), work <= 128 * (buf.len() + 1), mem <= 128 * (buf.len() + 1))
+    {
+        let n: u64 = buf.len();
+        fold (off = 0u64) meas(n - off, LINEAR) inv(off <= n) init by lia {
+            if off < n {
+                let w = cap.write_to(self.fd, &buf[off..]);
+                if w > 0i64 {
+                    let nxt = off + (w as u64);
+                    if nxt > off && nxt <= n {
+                        next off = nxt;
+                    } else {
+                        done Err(StdioErr::Failed);
+                    }
+                } else {
+                    done Err(StdioErr::Failed);
+                }
+            } else {
+                done Ok(());
+            }
+        }
+    }
+
+    /// Flush: a no-op that answers `Ok` — this handle is unbuffered, so
+    /// there is nothing to drain (see the type's doc comment).
+    fn flush(&self, cap: &mut Cap[stdio]) -> ResultStdioErr
+        eff(stdio) cost(time <= 4, work <= 4, mem = 0)
+    {
+        Ok(())
+    }
+}
+
+impl Stderr {
+    /// Write `buf`: the count written. See `Stdout::write`.
+    fn write(&self, buf: &[u8], cap: &mut Cap[stdio]) -> ResultU64StdioErr
+        eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+    {
+        let n = cap.write_to(self.fd, buf);
+        if n >= 0i64 { Ok(n as u64) } else { Err(StdioErr::Failed) }
+    }
+
+    /// Write all of `buf`, looping over short writes. See
+    /// `Stdout::write_all` on the spelling.
+    fn write_all(&self, buf: &[u8], cap: &mut Cap[stdio]) -> ResultStdioErr
+        eff(stdio) cost(time <= 128 * (buf.len() + 1), work <= 128 * (buf.len() + 1), mem <= 128 * (buf.len() + 1))
+    {
+        let n: u64 = buf.len();
+        fold (off = 0u64) meas(n - off, LINEAR) inv(off <= n) init by lia {
+            if off < n {
+                let w = cap.write_to(self.fd, &buf[off..]);
+                if w > 0i64 {
+                    let nxt = off + (w as u64);
+                    if nxt > off && nxt <= n {
+                        next off = nxt;
+                    } else {
+                        done Err(StdioErr::Failed);
+                    }
+                } else {
+                    done Err(StdioErr::Failed);
+                }
+            } else {
+                done Ok(());
+            }
+        }
+    }
+
+    /// Flush: a no-op that answers `Ok` — this handle is unbuffered.
+    fn flush(&self, cap: &mut Cap[stdio]) -> ResultStdioErr
+        eff(stdio) cost(time <= 4, work <= 4, mem = 0)
+    {
+        Ok(())
+    }
+}
+
+/// A byte source (SPEC §12.2 *trait-first*): `read` fills as much of
+/// `buf` as one underlying read offers — a short count is a normal
+/// answer, `0` is end of input, never an error. The deviations from
+/// the SPEC spelling are the ones this module's header records: the
+/// cap is an explicit parameter (the `Instant::elapsed` precedent —
+/// a trait method body otherwise has no provider value to call), and
+/// the error is `StdioErr`, this module's name for the SPEC's
+/// `IoErr` while the standard index keys types by bare name.
+pub trait Read {
+    /// Read up to `buf.len()` bytes into `buf`: the count read (`0` at
+    /// end of input), or why the read failed.
+    fn read(&mut self, buf: &mut [u8], cap: &mut Cap[stdio]) -> ResultU64StdioErr
+        eff(stdio) cost(time <= 128 * (buf.len() + 1), work <= 128 * (buf.len() + 1), mem <= 128 * (buf.len() + 1));
+}
+
+/// A byte sink (SPEC §12.2): `write` offers `buf` to the sink once —
+/// a short count is possible and the caller loops (`write_all`
+/// below); `0` with a non-empty buffer is a failure the loop refuses
+/// rather than spins on. Same cap/error deviations as `Read`.
+pub trait Write {
+    /// Write `buf`: the count written (possibly short), or why the
+    /// write failed.
+    fn write(&mut self, buf: &[u8], cap: &mut Cap[stdio]) -> ResultU64StdioErr
+        eff(stdio) cost(time <= 128 * (buf.len() + 1), work <= 128 * (buf.len() + 1), mem <= 128 * (buf.len() + 1));
+}
+
+impl Read for Stdin {
+    fn read(&mut self, buf: &mut [u8], cap: &mut Cap[stdio]) -> ResultU64StdioErr
+        eff(stdio) cost(time <= 128 * (buf.len() + 1), work <= 128 * (buf.len() + 1), mem <= 128 * (buf.len() + 1))
+    {
+        let n = cap.read_from(self.fd, buf);
+        if n >= 0i64 { Ok(n as u64) } else { Err(StdioErr::Failed) }
+    }
+}
+
+impl Write for Stdout {
+    fn write(&mut self, buf: &[u8], cap: &mut Cap[stdio]) -> ResultU64StdioErr
+        eff(stdio) cost(time <= 128 * (buf.len() + 1), work <= 128 * (buf.len() + 1), mem <= 128 * (buf.len() + 1))
+    {
+        let n = cap.write_to(self.fd, buf);
+        if n >= 0i64 { Ok(n as u64) } else { Err(StdioErr::Failed) }
+    }
+}
+
+impl Write for Stderr {
+    fn write(&mut self, buf: &[u8], cap: &mut Cap[stdio]) -> ResultU64StdioErr
+        eff(stdio) cost(time <= 128 * (buf.len() + 1), work <= 128 * (buf.len() + 1), mem <= 128 * (buf.len() + 1))
+    {
+        let n = cap.write_to(self.fd, buf);
+        if n >= 0i64 { Ok(n as u64) } else { Err(StdioErr::Failed) }
+    }
+}
+
+/// Write all of `buf` to `w`, looping over short writes (SPEC §12.2
+/// `io::write_all`). A zero-progress write answers
+/// `StdioErr::Failed` rather than spinning — the inherent
+/// `Stdout::write_all` rationale, and the reason the count is
+/// converted through `i64` here: the fold's proof needs the plain
+/// count the inherent loop's `write_to` already returns (a `Result`
+/// payload extracted through a branch loses the relation the
+/// measure decreases by).
+#[example(r#"use std::io::stdout;
+use std::io::write_all;
+use std::sim::stdio::sink;
+
+pub fn main() -> i64
+  provides(stdio = std::sim::stdio::Sink)
+  eff(stdio) cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let mut s = sink();
+  let mut out = stdout();
+  let mut b: own ByteBuf[2] = ByteBuf::new();
+  match b.try_push(104u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  match b.try_push(105u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  let code = match write_all(&mut out, b.as_bytes(), &mut s) {
+    Result::Ok(_) => 0i64,
+    Result::Err(_) => 1i64,
+  };
+  b.free();
+  code
+}"#)]
+pub fn write_all[W: Write](w: &mut W, buf: &[u8], cap: &mut Cap[stdio]) -> ResultStdioErr
+  eff(stdio) cost(time <= 128 * (buf.len() + 1), work <= 128 * (buf.len() + 1), mem <= 128 * (buf.len() + 1))
+{
+    let n: u64 = buf.len();
+    fold (off = 0u64) meas(n - off, LINEAR) inv(off <= n) init by lia {
+        if off < n {
+            let cnt: i64 = match w.write(&buf[off..], cap) {
+                Result::Ok(c) => { c as i64 }
+                Result::Err(_) => { -1i64 }
+            };
+            if cnt > 0i64 {
+                let nxt = off + (cnt as u64);
+                if nxt > off && nxt <= n {
+                    next off = nxt;
+                } else {
+                    done Err(StdioErr::Failed);
+                }
+            } else {
+                done Err(StdioErr::Failed);
+            }
+        } else {
+            done Ok(());
+        }
+    }
+}
+
+/// Read `r` to its end into an owned byte vector (SPEC §12.2
+/// `io::read_to_end`): repeated reads into a 512-byte stage (the
+/// `std::fs::File::read_to_end` shape) until a zero count. This
+/// facade's own loop rather than a shared one with `fs`: the
+/// providers differ (`stdio` here, `fs` there), and a private
+/// sibling in either module is unreachable from the other's roots
+/// when the file is checked on its own (E7001).
+#[example(r#"use std::io::stdin;
+use std::io::read_to_end;
+use std::sim::stdio::capture_with;
+
+pub fn main() -> i64
+  provides(stdio = std::sim::stdio::Capture)
+  eff(stdio) cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let mut inp_bytes: own ByteBuf[3] = ByteBuf::new();
+  match inp_bytes.try_push(97u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  match inp_bytes.try_push(98u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  match inp_bytes.try_push(99u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  let mut cap = capture_with(inp_bytes.as_bytes());
+  inp_bytes.free();
+  let mut inp = stdin();
+  let code = match read_to_end(&mut inp, &mut cap) {
+    Result::Ok(v) => {
+      let n = v.len();
+      v.free();
+      if n == 3u64 { 0i64 } else { 1i64 }
+    }
+    Result::Err(_) => 2i64,
+  };
+  cap.free();
+  code
+}"#)]
+pub fn read_to_end[R: Read](r: &mut R, cap: &mut Cap[stdio]) -> ResultOwnVecU8StdioErr
+  eff(stdio) cost(time <= 1000000, work <= 1000000, mem <= 1000000)
+{
+    let mut out: own Vec[u8] = Vec::new();
+    let mut chunk: own ByteBuf[512] = ByteBuf::new();
+    let mut i: u64 = 0u64;
+    while i < 512u64 {
+        match chunk.try_push(0u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+        i = i + 1u64;
+    }
+    let mut finished: bool = false;
+    while !finished {
+        let view = chunk.as_mut_bytes();
+        match r.read(view, cap) {
+            Result::Ok(0u64) => { finished = true; }
+            Result::Ok(n) => {
+                let cv = chunk.as_bytes();
+                fold (j = 0u64) meas(n - j, LINEAR) inv(j <= n) init by lia {
+                    if j < n {
+                        let byte: u8 = if j < cv.len() { cv[j] } else { 0u8 };
+                        out.push(byte);
+                        next j = j + 1u64;
+                    } else {
+                        done ();
+                    }
+                }
+            }
+            Result::Err(e) => {
+                chunk.free();
+                out.free();
+                return Err(e);
+            }
+        }
+    }
+    chunk.free();
+    Ok(out)
+}
+
+/// Read exactly `buf.len()` bytes from `r` into `buf` (SPEC §12.2
+/// `io::read_exact_buf`): loops over short reads until the buffer is
+/// full; end of input before full is `StdioErr::UnexpectedEof`,
+/// never a short success (the inherent `File::read_exact` shape).
+/// The count crosses as `i64` for the fold proof, as in `write_all`.
+#[example(r#"use std::io::stdin;
+use std::io::read_exact_buf;
+use std::sim::stdio::capture_with;
+
+pub fn main() -> i64
+  provides(stdio = std::sim::stdio::Capture)
+  eff(stdio) cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let mut inp_bytes: own ByteBuf[2] = ByteBuf::new();
+  match inp_bytes.try_push(97u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  match inp_bytes.try_push(98u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  let mut cap = capture_with(inp_bytes.as_bytes());
+  inp_bytes.free();
+  let mut inp = stdin();
+  let mut buf: own ByteBuf[4] = ByteBuf::new();
+  let mut i: u64 = 0u64;
+  while i < 4u64 {
+    match buf.try_push(0u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+    i = i + 1u64;
+  }
+  let view = buf.as_mut_bytes();
+  let code = match read_exact_buf(&mut inp, view, &mut cap) {
+    Result::Ok(_) => {
+      let bv = buf.as_bytes();
+      let blen = bv.len();
+      if blen > 0u64 {
+        if bv[0u64] == 97u8 { 0i64 } else { 1i64 }
+      } else { 1i64 }
+    }
+    Result::Err(_) => 2i64,
+  };
+  buf.free();
+  cap.free();
+  code
+}"#)]
+pub fn read_exact_buf[R: Read](r: &mut R, buf: &mut [u8], cap: &mut Cap[stdio]) -> ResultStdioErr
+  eff(stdio) cost(time <= 128 * (buf.len() + 1), work <= 128 * (buf.len() + 1), mem <= 128 * (buf.len() + 1))
+{
+    let n: u64 = buf.len();
+    fold (off = 0u64) meas(n - off, LINEAR) inv(off <= n) init by lia {
+        if off < n {
+            let cnt: i64 = match r.read(&mut buf[off..], cap) {
+                Result::Ok(c) => { c as i64 }
+                Result::Err(_) => { -1i64 }
+            };
+            if cnt > 0i64 {
+                let nxt = off + (cnt as u64);
+                if nxt > off && nxt <= n {
+                    next off = nxt;
+                } else {
+                    done Err(StdioErr::Failed);
+                }
+            } else {
+                let err = if cnt == 0i64 { StdioErr::UnexpectedEof } else { StdioErr::Failed };
+                done Err(err);
+            }
+        } else {
+            done Ok(());
+        }
+    }
+}
+
+/// Copy everything readable from `r` to `w` through a 512-byte stage,
+/// answering the byte count (SPEC §12.2 `io::copy`): reads until a
+/// zero count, each chunk written out in full by `write_all` above.
+#[example(r#"use std::io::stdin;
+use std::io::stdout;
+use std::io::copy;
+use std::sim::stdio::capture_with;
+
+pub fn main() -> i64
+  provides(stdio = std::sim::stdio::Capture)
+  eff(stdio) cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let mut inp_bytes: own ByteBuf[2] = ByteBuf::new();
+  match inp_bytes.try_push(104u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  match inp_bytes.try_push(105u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+  let mut cap = capture_with(inp_bytes.as_bytes());
+  inp_bytes.free();
+  let mut inp = stdin();
+  let mut out = stdout();
+  let code = match copy(&mut inp, &mut out, &mut cap) {
+    Result::Ok(n) => { if n == 2u64 { 0i64 } else { 1i64 } }
+    Result::Err(_) => 2i64,
+  };
+  cap.free();
+  code
+}"#)]
+pub fn copy[R: Read, W: Write](r: &mut R, w: &mut W, cap: &mut Cap[stdio]) -> ResultU64StdioErr
+  eff(stdio) cost(time <= 1000000, work <= 1000000, mem <= 1000000)
+{
+    let mut chunk: own ByteBuf[512] = ByteBuf::new();
+    let mut i: u64 = 0u64;
+    while i < 512u64 {
+        match chunk.try_push(0u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+        i = i + 1u64;
+    }
+    let mut total: u64 = 0u64;
+    let mut finished: bool = false;
+    while !finished {
+        let view = chunk.as_mut_bytes();
+        match r.read(view, cap) {
+            Result::Ok(0u64) => { finished = true; }
+            Result::Ok(n) => {
+                let cv = chunk.as_bytes();
+                let m: u64 = cv.len();
+                if n <= m {
+                    match write_all(w, &cv[0..n], cap) {
+                        Result::Ok(_) => { total = total + n; }
+                        Result::Err(e) => {
+                            chunk.free();
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    chunk.free();
+                    return Err(StdioErr::Failed);
+                }
+            }
+            Result::Err(e) => {
+                chunk.free();
+                return Err(e);
+            }
+        }
+    }
+    chunk.free();
+    Ok(total)
+}
+
+/// The staging buffer both buffered streams share: exactly 8192
+/// bytes of `ByteBuf` behind one field — written once, here (§12.4
+/// `TYPE_REPEAT` counts the literal spelling in signatures and
+/// fields, so two structs each spelling `own ByteBuf[8192]` would be
+/// refused, and an alias for it does not survive the downstream
+/// splice: a literal value does not check against an alias-typed
+/// field there). See the header on why the SPEC's `const cap`
+/// parameter is a fixed size here.
+#[derive(Free)]
+pub struct Stage {
+    buf: own ByteBuf[8192],
+}
+
+/// A buffered byte source (SPEC §12.2): reads ahead into an 8192-byte
+/// stage and serves `Read::read` from it, so short reads and one-byte
+/// consumers do not cross to the provider per byte. The deviations
+/// (fixed stage size, the explicit cap, consumption by `into_inner`
+/// or the `R: Free` block's `free`) are recorded in the module header.
+pub struct BufReader[R: Read] {
+    inner: own R,
+    stage: own Stage,
+    pos: u64,
+    end: u64,
+}
+
+impl[R: Read] BufReader[R] {
+    /// Wrap `inner` in an empty stage.
+    fn new(inner: own R) -> own Self eff() cost(time <= 1000000, work <= 1000000, mem <= 1000000) {
+        let mut b: own ByteBuf[8192] = ByteBuf::new();
+        let mut i: u64 = 0u64;
+        while i < 8192u64 {
+            match b.try_push(0u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+            i = i + 1u64;
+        }
+        let s = BufReader { inner: inner, stage: Stage { buf: b }, pos: 0u64, end: 0u64 };
+        s
+    }
+
+    /// The wrapped reader back, stage discarded unread bytes and all —
+    /// the consumption `free` cannot spell for a generic `R` without a
+    /// `Free` bound (the header's `R: Free` block is the other route).
+    fn into_inner(self: own Self) -> own R eff() cost(time <= 1000000, work <= 1000000, mem <= 1000000) {
+        let BufReader { inner, stage, pos, end } = self;
+        let Stage { buf } = stage;
+        buf.free();
+        inner
+    }
+
+    /// Top the stage up from the inner reader when it is drained:
+    /// the count now available (0 at end of input), or why it failed.
+    fn fill(&mut self, cap: &mut Cap[stdio]) -> ResultU64StdioErr
+        eff(stdio) cost(time <= 1000000, work <= 1000000, mem <= 1000000)
+    {
+        if self.pos < self.end {
+            Ok(self.end - self.pos)
+        } else {
+            let view = self.stage.buf.as_mut_bytes();
+            match self.inner.read(view, cap) {
+                Result::Ok(n) => {
+                    self.pos = 0u64;
+                    self.end = n;
+                    Ok(n)
+                }
+                Result::Err(e) => Err(e),
+            }
+        }
+    }
+
+    /// Append one line to `sink` — through and including its newline,
+    /// or to end of input — answering the byte count appended (0 when
+    /// already at end). Invalid UTF-8 in the line answers `Failed`
+    /// (this module's error has no invalid-data kind); bytes already
+    /// appended stay appended.
+    fn read_line(&mut self, sink: &mut String, cap: &mut Cap[stdio]) -> ResultU64StdioErr
+        eff(stdio) cost(time <= 1000000, work <= 1000000, mem <= 1000000)
+    {
+        let mut total: u64 = 0u64;
+        let mut finished: bool = false;
+        while !finished {
+            if self.pos >= self.end {
+                match self.fill(cap) {
+                    Result::Ok(0u64) => { finished = true; }
+                    Result::Ok(_) => {}
+                    Result::Err(e) => { return Err(e); }
+                }
+            }
+            if !finished {
+                let bv = self.stage.buf.as_bytes();
+                let blen = bv.len();
+                let lo = self.pos;
+                let mut upto = self.end;
+                let mut hit_nl: bool = false;
+                let mut k: u64 = self.pos;
+                let mut scanning: bool = true;
+                while scanning {
+                    if k < self.end {
+                        let byte: u8 = if k < blen { bv[k] } else { 0u8 };
+                        if byte == 10u8 {
+                            upto = k + 1u64;
+                            hit_nl = true;
+                            scanning = false;
+                        } else {
+                            k = k + 1u64;
+                        }
+                    } else {
+                        scanning = false;
+                    }
+                }
+                if upto <= blen && lo <= upto {
+                    match std::text::validate(&bv[lo..upto]) {
+                        Result::Ok(s) => { sink.push_str(s); }
+                        Result::Err(_) => { return Err(StdioErr::Failed); }
+                    }
+                    total = total + (upto - lo);
+                    self.pos = upto;
+                    if hit_nl { finished = true; }
+                } else {
+                    return Err(StdioErr::Failed);
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    /// This reader as a line stream (SPEC §12.2 `lines`).
+    fn lines(self: own Self) -> own Lines[R] eff() cost(time <= 1000000, work <= 1000000, mem <= 1000000) {
+        let BufReader { inner, stage, pos, end } = self;
+        let reader = BufReader { inner: inner, stage: stage, pos: pos, end: end };
+        let ls = Lines { reader: reader, finished: false };
+        ls
+    }
+}
+
+impl[R: Read] Read for BufReader[R] {
+    fn read(&mut self, buf: &mut [u8], cap: &mut Cap[stdio]) -> ResultU64StdioErr
+        eff(stdio) cost(time <= 1000000, work <= 1000000, mem <= 1000000)
+    {
+        if self.pos >= self.end {
+            match self.fill(cap) {
+                Result::Ok(_) => {}
+                Result::Err(e) => { return Err(e); }
+            }
+        }
+        let avail = self.end - self.pos;
+        let want = buf.len();
+        let take = if avail < want { avail } else { want };
+        let bv = self.stage.buf.as_bytes();
+        let blen = bv.len();
+        fold (j = 0u64) meas(take - j, LINEAR) inv(j <= take) init by lia {
+            if j < take {
+                let src = self.pos + j;
+                let byte: u8 = if src < blen { bv[src] } else { 0u8 };
+                if j < buf.len() { buf[j] = byte; }
+                next j = j + 1u64;
+            } else {
+                done ();
+            }
+        }
+        self.pos = self.pos + take;
+        Ok(take)
+    }
+}
+
+impl[R: Read + Free] BufReader[R] {
+    fn free(self: own Self) eff() cost(time <= 1000000, work <= 1000000, mem <= 1000000) {
+        let BufReader { inner, stage, pos, end } = self;
+        let Stage { buf } = stage;
+        buf.free();
+        inner.free();
+    }
+}
+
+/// The lines of a `BufReader` (SPEC §12.2): each `next_line` answers
+/// the next line as an owned `String` (newline included, a final
+/// unterminated line included), `None` at end of input. Consume it by
+/// `into_reader` to take the reader back (see the header).
+pub struct Lines[R: Read] {
+    reader: own BufReader[R],
+    finished: bool,
+}
+
+impl[R: Read] Lines[R] {
+    /// The next line, or `None` at end of input. (SPEC spells the
+    /// iterator step `next` — a keyword here, hence `next_line`.)
+    fn next_line(&mut self, cap: &mut Cap[stdio]) -> OptionResultOwnStringStdioErr
+        eff(stdio) cost(time <= 1000000, work <= 1000000, mem <= 1000000)
+    {
+        if self.finished {
+            Option::None
+        } else {
+            let mut s = String::new();
+            match self.reader.read_line(&mut s, cap) {
+                Result::Ok(0u64) => {
+                    self.finished = true;
+                    s.free();
+                    Option::None
+                }
+                Result::Ok(_) => { Option::Some(Result::Ok(s)) }
+                Result::Err(e) => {
+                    self.finished = true;
+                    s.free();
+                    Option::Some(Result::Err(e))
+                }
+            }
+        }
+    }
+
+    /// The reader back, lines unread discarded.
+    fn into_reader(self: own Self) -> own BufReader[R] eff() cost(time <= 1000000, work <= 1000000, mem <= 1000000) {
+        let Lines { reader, finished } = self;
+        reader
+    }
+}
+
+/// A buffered byte sink (SPEC §12.2): bytes stage in an 8192-byte
+/// buffer and cross to the inner writer on `flush`, on overflow, or
+/// when a single write is at least the stage — a short `Write::write`
+/// is buffered whole, never bypassed piecemeal. `close` flushes and
+/// frees the inner writer; the header records the deviations.
+pub struct BufWriter[W: Write] {
+    inner: own W,
+    stage: own Stage,
+    pos: u64,
+}
+
+impl[W: Write] BufWriter[W] {
+    /// Wrap `inner` in an empty stage.
+    fn new(inner: own W) -> own Self eff() cost(time <= 1000000, work <= 1000000, mem <= 1000000) {
+        let mut b: own ByteBuf[8192] = ByteBuf::new();
+        let mut i: u64 = 0u64;
+        while i < 8192u64 {
+            match b.try_push(0u8) { Result::Ok(_) => {} Result::Err(_) => {} }
+            i = i + 1u64;
+        }
+        let s = BufWriter { inner: inner, stage: Stage { buf: b }, pos: 0u64 };
+        s
+    }
+
+    /// `write_all` over the inner writer. The free `write_all` cannot
+    /// be reused here: `&mut self.inner` is a projection borrow, which
+    /// the language refuses (D-79) — a method call on the field is the
+    /// spelling that crosses.
+    fn write_all_inner(&mut self, buf: &[u8], cap: &mut Cap[stdio]) -> ResultStdioErr
+        eff(stdio) cost(time <= 1000000, work <= 1000000, mem <= 1000000)
+    {
+        let n: u64 = buf.len();
+        fold (off = 0u64) meas(n - off, LINEAR) inv(off <= n) init by lia {
+            if off < n {
+                let r = self.inner.write(&buf[off..], cap);
+                let cnt: i64 = match r {
+                    Result::Ok(c) => { c as i64 }
+                    Result::Err(_) => { -1i64 }
+                };
+                if cnt > 0i64 {
+                    let nxt = off + (cnt as u64);
+                    if nxt > off && nxt <= n {
+                        next off = nxt;
+                    } else {
+                        done Err(StdioErr::Failed);
+                    }
+                } else {
+                    done Err(StdioErr::Failed);
+                }
+            } else {
+                done Ok(());
+            }
+        }
+    }
+
+    /// Drain the stage into the inner writer; an empty stage is free.
+    fn flush(&mut self, cap: &mut Cap[stdio]) -> ResultStdioErr
+        eff(stdio) cost(time <= 1000000, work <= 1000000, mem <= 1000000)
+    {
+        if self.pos == 0u64 {
+            Ok(())
+        } else {
+            let bv = self.stage.buf.as_bytes();
+            let p = self.pos;
+            let blen = bv.len();
+            if p <= blen {
+                match self.write_all_inner(&bv[0..p], cap) {
+                    Result::Ok(_) => {
+                        self.pos = 0u64;
+                        Ok(())
+                    }
+                    Result::Err(e) => Err(e),
+                }
+            } else {
+                Err(StdioErr::Failed)
+            }
+        }
+    }
+}
+
+impl[W: Write] Write for BufWriter[W] {
+    fn write(&mut self, buf: &[u8], cap: &mut Cap[stdio]) -> ResultU64StdioErr
+        eff(stdio) cost(time <= 1000000, work <= 1000000, mem <= 1000000)
+    {
+        let blen = buf.len();
+        let bcap = self.stage.buf.as_bytes().len();
+        if blen == 0u64 {
+            Ok(0u64)
+        } else if blen >= bcap {
+            match self.flush(cap) {
+                Result::Ok(_) => {
+                    match self.write_all_inner(buf, cap) {
+                        Result::Ok(_) => Ok(blen),
+                        Result::Err(e) => Err(e),
+                    }
+                }
+                Result::Err(e) => Err(e),
+            }
+        } else {
+            if self.pos + blen > bcap {
+                match self.flush(cap) {
+                    Result::Ok(_) => {}
+                    Result::Err(e) => { return Err(e); }
+                }
+            }
+            let base = self.pos;
+            let mv = self.stage.buf.as_mut_bytes();
+            let mut j: u64 = 0u64;
+            while j < blen {
+                let byte: u8 = if j < blen { buf[j] } else { 0u8 };
+                let dst = base + j;
+                if dst < mv.len() { mv[dst] = byte; }
+                j = j + 1u64;
+            }
+            self.pos = self.pos + blen;
+            Ok(blen)
+        }
+    }
+}
+
+impl[W: Write + Free] BufWriter[W] {
+    /// Flush, then free the stage and the inner writer (SPEC §12.2
+    /// Close). A failed flush still frees both — the data is refused
+    /// either way, and leaking the writer on the error path would be
+    /// worse (the header records this).
+    fn close(self: own Self, cap: &mut Cap[stdio]) -> ResultStdioErr
+        eff(stdio) cost(time <= 1000000, work <= 1000000, mem <= 1000000)
+    {
+        match self.flush(cap) {
+            Result::Ok(_) => {
+                let BufWriter { inner, stage, pos } = self;
+                let Stage { buf } = stage;
+                buf.free();
+                inner.free();
+                Ok(())
+            }
+            Result::Err(e) => {
+                let BufWriter { inner, stage, pos } = self;
+                let Stage { buf } = stage;
+                buf.free();
+                inner.free();
+                Err(e)
+            }
+        }
+    }
+
+    fn free(self: own Self) eff() cost(time <= 1000000, work <= 1000000, mem <= 1000000) {
+        let BufWriter { inner, stage, pos } = self;
+        let Stage { buf } = stage;
+        buf.free();
+        inner.free();
+    }
+}

@@ -21,10 +21,7 @@ fn scratch(name: &str, src: &str) -> PathBuf {
 
 fn run(name: &str, src: &str) -> String {
     let p = scratch(name, src);
-    let o: Output = Command::new(BIN)
-        .args(["run", "--entry", "main", p.to_str().unwrap()])
-        .output()
-        .expect("run lat");
+    let o: Output = lattice_tool::driver::with_driver(BIN, |d| d.run(&["run", "--entry", "main", p.to_str().unwrap()], &[], None).into_output());
     assert_eq!(
         o.status.code(),
         Some(0),
@@ -36,10 +33,7 @@ fn run(name: &str, src: &str) -> String {
 
 fn check(name: &str, src: &str) -> (i32, String) {
     let p = scratch(name, src);
-    let o = Command::new(BIN)
-        .args(["check", p.to_str().unwrap()])
-        .output()
-        .expect("check lat");
+    let o = lattice_tool::driver::with_driver(BIN, |d| d.run(&["check", p.to_str().unwrap()], &[], None).into_output());
     (
         o.status.code().unwrap_or(-1),
         format!(

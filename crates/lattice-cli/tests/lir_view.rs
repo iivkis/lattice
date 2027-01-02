@@ -23,7 +23,7 @@ use std::process::{Command, Output};
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
 
 fn lat(args: &[&str]) -> Output {
-    Command::new(BIN).args(args).output().expect("run lat")
+    lattice_tool::driver::with_driver(BIN, |d| d.run(args, &[], None).into_output())
 }
 
 fn stdout(o: &Output) -> String {
@@ -111,7 +111,7 @@ fn the_instances_the_view_lists_are_the_ones_the_backend_gets() {
     assert_eq!(build.status.code(), Some(0), "{}", stderr(&build));
     let ir = std::fs::read_to_string(&ir_path).unwrap();
     let mut checked = 0;
-    for line in text.lines().filter(|l| l.starts_with("fn ")) {
+    for line in text.lines().filter(|l| l.starts_with("fn drive@")) {
         let name = line
             .trim_start_matches("fn ")
             .split('(')

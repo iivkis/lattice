@@ -103,6 +103,10 @@ pub struct ModuleTree {
     pub uses: Vec<UseEntry>,
     /// trait name → canonical trait path, and impls per trait
     pub impls: Vec<ImplEntry>,
+    /// How many extern blocks have been named so far (the `extern#N`
+    /// counter — a running count like `impl#N`'s, never a block's own
+    /// size: two one-function blocks in a module must not collide).
+    pub extern_blocks: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -114,6 +118,9 @@ pub struct ImplEntry {
     pub is_inherent: bool,
     /// Head of the trait's first type argument (`From[E]` → `E`).
     pub trait_arg: Option<String>,
+    /// Head of the self type's first type argument (`Cap[clock]` → `clock`):
+    /// the kind, when the self type is a kind-indexed family.
+    pub self_kind: Option<String>,
 }
 
 impl ModuleTree {
@@ -125,6 +132,7 @@ impl ModuleTree {
             items: Vec::new(),
             uses: Vec::new(),
             impls: Vec::new(),
+            extern_blocks: 0,
         }
     }
 
@@ -171,6 +179,16 @@ fn collect_into(
                 out,
                 module,
                 &s.name.name,
+                item.vis,
+                ItemClass::Struct,
+                item.span,
+                false,
+            ),
+            ItemKind::Field(f) => add(
+                tree,
+                out,
+                module,
+                &f.name.name,
                 item.vis,
                 ItemClass::Struct,
                 item.span,
@@ -271,6 +289,17 @@ fn collect_into(
                             _ => None,
                         })
                     }),
+                    self_kind: match &i.self_ty.kind {
+                        lattice_ast::surface::TypeKind::Path { args, .. } => {
+                            args.first().and_then(|a| match a {
+                                lattice_ast::surface::TypeArg::Type(t) => {
+                                    Some(crate::types::head_name(t))
+                                }
+                                _ => None,
+                            })
+                        }
+                        _ => None,
+                    },
                 };
                 tree.impls.push(entry);
                 add(
@@ -285,7 +314,14 @@ fn collect_into(
                 );
             }
             ItemKind::Extern(b) => {
-                let sym = format!("extern#{}", b.items.len());
+                // Numbered by a running count (like `impl#N` above), NOT
+                // by the block's own item count: two blocks with the same
+                // number of functions in one module (a one-function
+                // `fcntl.h` block and a one-function `stdio.h` block)
+                // used to collide as `extern#1` (DUPLICATE_ITEM, found by
+                // the `std::sys::fs` path surface).
+                tree.extern_blocks += 1;
+                let sym = format!("extern#{}", tree.extern_blocks);
                 add(
                     tree,
                     out,
@@ -476,6 +512,34 @@ pub fn check_coherence(tree: &ModuleTree, out: &mut Vec<Diagnostic>) {
                 .unwrap_or_default()
         });
         let self_ty = imp.self_ty_name.clone().unwrap_or_default();
+        // The sys handler types are sealed to `std::sys` (`docs/TESTABILITY.md`
+        // §2 rule 2): an `impl` on `Cap[k]` *is* the system instantiation of
+        // the kind, and a program that writes one in its own module shadows
+        // the handler a facade's `&Cap[k]` resolves to — the token would
+        // answer to a second, user-written implementation of the world. The
+        // sealed module is `std::sys` once linked; checked standalone (the
+        // library audit checks each `std` file as its own program) the same
+        // items sit under the kind's own module name, which is the same
+        // declaration seen without the link prefix — both are the handler's
+        // home, and a program module spelled exactly like it is mimicry the
+        // resolution order already answers (the spliced handler registers
+        // after the program's own items).
+        let sealed_home = (imp.module.len() >= 2
+            && imp.module[0] == "std"
+            && imp.module[1] == "sys")
+            || (imp.module.len() == 1 && imp.self_kind.as_deref() == Some(imp.module[0].as_str()));
+        if self_ty == "Cap" && !sealed_home {
+            out.push(
+                Diagnostic::new(
+                    ErrorCode::Name,
+                    imp.span,
+                    "an `impl` on `Cap[k]` is the sealed sys handler of the kind \
+                     (`std::sys`); a program may not implement on the capability token",
+                )
+                .with_subcode("COHERENCE"),
+            );
+            continue;
+        }
         if let Some(tn) = &trait_name {
             let trait_def = tree
                 .items
@@ -531,8 +595,13 @@ pub fn check_coherence(tree: &ModuleTree, out: &mut Vec<Diagnostic>) {
         } else if let Some(td) = tree
             .items
             .iter()
-            .find(|i| i.class.is_type_like() && i.name == self_ty)
+            .filter(|i| i.class.is_type_like() && i.name == self_ty)
+            .min_by_key(|i| i.module != imp.module)
         {
+            // The namesake defined beside the impl is the impl's type (the
+            // D-119 shadow: a user's `Mem` in a submodule beside the
+            // standard one, whose inherent impls splice in beside it);
+            // only when no namesake lives here is the impl misplaced.
             if td.module != imp.module {
                 out.push(
                     Diagnostic::new(
@@ -606,6 +675,37 @@ mod tests {
     #[test]
     fn impl_coherence_is_enforced() {
         let items = parse("trait T { }\nstruct S { x: u64 }\nmod other { impl T for S { } }\n");
+        let mut diags = Vec::new();
+        let tree = collect(&items, &[], &mut diags);
+        check_coherence(&tree, &mut diags);
+        assert!(
+            diags.iter().any(|d| d.subcode == Some("COHERENCE")),
+            "expected coherence diagnostic, got {diags:?}"
+        );
+    }
+
+    #[test]
+    fn inherent_impl_matches_its_own_namesake() {
+        // Two types share a short name in different modules (the D-119
+        // shadow: a user's `Mem` beside the standard one). The inherent
+        // impl belongs to the namesake defined in its own module, not to
+        // whichever type registered first.
+        let items = parse(
+            "mod inner { struct S { x: u64 } }\nmod home { struct S { y: u64 } impl S { fn m(&self) -> u64 { 0u64 } } }\n",
+        );
+        let mut diags = Vec::new();
+        let tree = collect(&items, &[], &mut diags);
+        check_coherence(&tree, &mut diags);
+        assert!(
+            !diags.iter().any(|d| d.subcode == Some("COHERENCE")),
+            "expected no coherence diagnostic, got {diags:?}"
+        );
+    }
+
+    #[test]
+    fn inherent_impl_away_from_every_namesake_is_refused() {
+        let items =
+            parse("struct S { x: u64 }\nmod other { impl S { fn m(&self) -> u64 { 0u64 } } }\n");
         let mut diags = Vec::new();
         let tree = collect(&items, &[], &mut diags);
         check_coherence(&tree, &mut diags);

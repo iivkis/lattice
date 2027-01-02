@@ -101,6 +101,58 @@ const EXAMPLE_BLOCKED: &[(&str, &str)] = &[
     ("std::sys::clock::now_nanos", "D-119/D-105"),
     ("std::sys::clock::now_sec", "D-119/D-105"),
     ("std::sys::clock::wall_clock", "D-119/D-105"),
+    ("std::sys::fs::open_ro", "D-119/D-105"),
+    ("std::sys::fs::open_create", "D-119/D-105"),
+    ("std::sys::fs::read_into", "D-119/D-105"),
+    ("std::sys::fs::write_from", "D-119/D-105"),
+    ("std::sys::fs::close_fd", "D-119/D-105"),
+    ("std::sys::fs::seek_to", "D-119/D-105"),
+    ("std::sys::fs::sync_fd", "D-119/D-105"),
+    ("std::sys::fs::stat_path", "D-119/D-105"),
+    ("std::sys::fs::stat_fd", "D-119/D-105"),
+    ("std::sys::fs::unlink_path", "D-119/D-105"),
+    ("std::sys::fs::rename_path", "D-119/D-105"),
+    ("std::sys::fs::mkdir_path", "D-119/D-105"),
+    ("std::sys::fs::dir_count", "D-119/D-105"),
+    ("std::sys::fs::dir_entry", "D-119/D-105"),
+    ("std::sys::fs::is_dot_name", "D-119/D-105"),
+    // `std::fs::close` is a module function (see its doc comment in
+    // `stdlib/std/fs.lat`), so unlike the inherent `File` methods it is
+    // enumerated here: its example would splice the sys bind blocks.
+    ("std::fs::close", "D-119/D-105"),
+    ("std::fs::create_dir_all", "D-119/D-105"),
+    // `std::net::close` likewise: a module function over the sys bind
+    // blocks (inherent socket methods are exempt); the executing form
+    // is `bind_execution::net_datagrams_execute_over_sys`.
+    ("std::net::close", "D-119/D-105"),
+    ("std::sys::net::udp_bind", "D-119/D-105"),
+    ("std::sys::net::udp_send", "D-119/D-105"),
+    ("std::sys::net::udp_recv", "D-119/D-105"),
+    ("std::sys::net::udp_close", "D-119/D-105"),
+    // `sockaddr_v4` returns the module-private repr(C) `SockaddrIn`:
+    // an example program can neither name the type nor read its
+    // fields, so nothing observable can be asserted — the executing
+    // form is the sys regression above. Its pure ingredients
+    // (`swap16`/`swap32`) carry examples of their own.
+    ("std::sys::net::sockaddr_v4", "D-119/D-105"),
+    ("std::fs::read", "D-119/D-105"),
+    ("std::fs::read_dir", "D-119/D-105"),
+    ("std::fs::read_to_string", "D-119/D-105"),
+    ("std::fs::write", "D-119/D-105"),
+    ("std::fs::exists", "D-119/D-105"),
+    ("std::fs::metadata", "D-119/D-105"),
+    ("std::fs::remove_file", "D-119/D-105"),
+    ("std::fs::rename", "D-119/D-105"),
+    ("std::sys::rand::fill_bytes", "D-119/D-105"),
+    ("std::rand::fill", "D-119/D-105"),
+    ("std::sys::stdio::read_from", "D-119/D-105"),
+    ("std::sys::stdio::write_to", "D-119/D-105"),
+    // The io constructors are pure, but any example that *uses* a handle
+    // splices the sys::stdio bind blocks; a construct-only example would
+    // be vacuous. Same exemption shape as the sys surface above.
+    ("std::io::stdin", "D-119/D-105"),
+    ("std::io::stdout", "D-119/D-105"),
+    ("std::io::stderr", "D-119/D-105"),
 ];
 
 /// Every public function has an `#[example]` — the §12.4 half that makes

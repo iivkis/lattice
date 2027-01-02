@@ -203,6 +203,14 @@ fn walk_item(item: &Item, f: &mut dyn FnMut(Sight)) {
                 walk_type(&field.ty, f);
             }
         }
+        ItemKind::Field(fd) => {
+            for column in &fd.columns {
+                walk_type(&column.ty, f);
+            }
+            if let lattice_ast::surface::FieldEdge::Fixed(v) = &fd.edge {
+                f(Sight::Expr(v));
+            }
+        }
         ItemKind::Enum(e) => {
             for variant in &e.variants {
                 for ty in &variant.payload {

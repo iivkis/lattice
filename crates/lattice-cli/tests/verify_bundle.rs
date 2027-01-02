@@ -14,7 +14,10 @@ use std::process::{Command, Output};
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
 
 fn lat(args: &[String]) -> Output {
-    Command::new(BIN).args(args).output().expect("run lat")
+    let flags: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+    lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(&flags, &[], None).into_output()
+    })
 }
 
 fn claim() -> Claim {

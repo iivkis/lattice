@@ -119,21 +119,19 @@ fn lat(sb: &Sandbox, cwd: &Path, args: &[&str]) -> Output {
 }
 
 fn lat_env(sb: &Sandbox, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_lat"));
-    cmd.current_dir(cwd)
-        .args(args)
-        .env("GIT_CONFIG_COUNT", "1")
-        .env(
-            "GIT_CONFIG_KEY_0",
-            format!("url.file://{}/.insteadOf", sb.fx.display()),
-        )
-        .env("GIT_CONFIG_VALUE_0", "https://github.com/")
-        .env("LATTICE_CACHE", &sb.cache)
-        .env_remove("LAT_OFFLINE");
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
-    cmd.output().unwrap()
+    let key0 = format!("url.file://{}/.insteadOf", sb.fx.display());
+    let cache = sb.cache.to_str().unwrap();
+    let mut all: Vec<(&str, &str)> = vec![
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", &key0),
+        ("GIT_CONFIG_VALUE_0", "https://github.com/"),
+        ("LATTICE_CACHE", cache),
+    ];
+    all.extend_from_slice(env);
+    lattice_tool::driver::with_driver(env!("CARGO_BIN_EXE_lat"), |d| {
+        d.run_full(args, &all, &["LAT_OFFLINE"], Some(cwd))
+            .into_output()
+    })
 }
 
 fn text(o: &Output) -> String {

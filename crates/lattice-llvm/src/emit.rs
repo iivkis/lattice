@@ -1054,6 +1054,42 @@ fn emit_vector_runtime(
                 return;
             }
         },
+        // `__lat_vec_data(v)`: the element block field (+16) as a pointer —
+        // the base a slice view is then taken over (D-123). The `at` arm
+        // below opens with the same field load and adds the index offset;
+        // here the loaded pointer is the whole answer.
+        "data" => match arg(0) {
+            Some((vector, _)) => {
+                let declared = rets.first().cloned().unwrap_or_else(|| LirTy::Ptr {
+                    to: Box::new(LirTy::u64()),
+                    mutable: false,
+                });
+                let Some(out) = dst.or_else(|| e.fresh_value()) else {
+                    e.fail("no fresh SSA id for a vector data block");
+                    return;
+                };
+                let Some(field) = e.fresh_value() else {
+                    e.fail("no fresh SSA id for the element block field");
+                    return;
+                };
+                let Some(base) = e.fresh_value() else {
+                    e.fail("no fresh SSA id for the element block");
+                    return;
+                };
+                let _ = writeln!(
+                    e.out,
+                    "  %v{field} = getelementptr inbounds i8, ptr %v{vector}, i64 16"
+                );
+                let _ = writeln!(e.out, "  %v{base} = load i64, ptr %v{field}, align 8");
+                let _ = writeln!(e.out, "  %v{out} = inttoptr i64 %v{base} to ptr");
+                e.types.insert(out, declared);
+                return;
+            }
+            _ => {
+                e.fail("`__lat_vec_data` needs a vector");
+                return;
+            }
+        },
         // Element access is emitted inline: the object carries the element
         // block, so element `i` lives at `data + i * elem_size`. A scalar is
         // loaded at its own width; an aggregate's LIR value *is* its address, so
@@ -1248,6 +1284,17 @@ fn emit_vector_runtime(
                 return;
             }
         },
+        "clone" => match arg(0) {
+            Some((vector, _)) => (
+                e.need_intrinsic("lat_vec_clone", "ptr", &["ptr"]),
+                "ptr",
+                vec![format!("ptr %v{vector}")],
+            ),
+            None => {
+                e.fail("`Vec::clone` needs a receiver");
+                return;
+            }
+        },
         "len" => match arg(0) {
             Some((vector, _)) => (
                 e.need_intrinsic("lat_vec_len", "i64", &["ptr"]),
@@ -1356,6 +1403,28 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
     };
     let (symbol, ret, arguments): (String, &str, Vec<String>) = match operation {
         "new" => (e.need_intrinsic("lat_str_new", "ptr", &[]), "ptr", vec![]),
+        "clone" => match arg(0) {
+            Some(src) => (
+                e.need_intrinsic("lat_str_clone", "ptr", &["ptr"]),
+                "ptr",
+                vec![src],
+            ),
+            None => {
+                e.fail("`String::clone` needs a receiver");
+                return;
+            }
+        },
+        "from_u32" => match num(0) {
+            Some(a) => (
+                e.need_intrinsic("lat_char_from_u32", "i32", &["i32"]),
+                "i32",
+                vec![a],
+            ),
+            None => {
+                e.fail("`char::from_u32` needs a code point");
+                return;
+            }
+        },
         "push_buf" => match (arg(0), arg(1), num(2), num(3)) {
             (Some(acc), Some(base), Some(shift), Some(len)) => (
                 e.need_intrinsic("lat_str_push_buf", "ptr", &["ptr", "ptr", "i64", "i64"]),
@@ -1400,6 +1469,22 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
             }
             None => {
                 e.fail("`String::from_str` needs a `&str` operand");
+                return;
+            }
+        },
+        "from_utf8" => match args.first() {
+            Some((value, ty)) => {
+                let Some((p, n)) = text_parts(e, *value, ty) else {
+                    return;
+                };
+                (
+                    e.need_intrinsic("lat_str_from_utf8", "i64", &["ptr", "i64"]),
+                    "i64",
+                    vec![p, n],
+                )
+            }
+            None => {
+                e.fail("`str::from_utf8` needs a `&[u8]` operand");
                 return;
             }
         },
@@ -1566,6 +1651,10 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
         (Some(dst), "i64") => {
             let _ = writeln!(e.out, "  %v{dst} = call i64 {call}");
             e.types.insert(dst, LirTy::u64());
+        }
+        (Some(dst), "i32") => {
+            let _ = writeln!(e.out, "  %v{dst} = call i32 {call}");
+            e.types.insert(dst, LirTy::int(32, false));
         }
         (Some(dst), "{ ptr, i64 }") => {
             let _ = writeln!(e.out, "  %v{dst} = call {{ ptr, i64 }} {call}");
@@ -2844,6 +2933,10 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 emit_string_runtime(e, operation, args, dst);
                 return;
             }
+            if let Some(operation) = target.strip_prefix("__lat_char_") {
+                emit_string_runtime(e, operation, args, dst);
+                return;
+            }
             if target == "__lat_io_write" {
                 emit_io_write(e, args, dst);
                 return;
@@ -2858,20 +2951,19 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             }
             // A bind call crosses to the C symbol (§7.2, D-105): declare it
             // once from the bind table and call it by its own name, not the
-            // mangled internal one. Slice-shaped arguments and multi-result
-            // binds have no C spelling on this leg yet and are refused here
-            // rather than emitted as a plausible-looking wrong call.
+            // mangled internal one. A slice *parameter* crosses as its
+            // address — the spelling carries the length as an explicit count
+            // parameter, exactly as the C prototype does — while a slice
+            // *result* or a multi-result bind has no such spelling and is
+            // refused here rather than emitted as a plausible-looking wrong
+            // call.
             let bind = e.binds.get(target).cloned();
             if let Some(bf) = &bind {
-                let bad_shape = bf.rets.len() > 1
-                    || bf
-                        .params
-                        .iter()
-                        .chain(bf.rets.iter())
-                        .any(|t| matches!(t, LirTy::Slice { .. }));
+                let bad_shape =
+                    bf.rets.len() > 1 || bf.rets.iter().any(|t| matches!(t, LirTy::Slice { .. }));
                 if bad_shape {
                     e.fail(format!(
-                        "bind `{}` has a slice/multi-result signature the native backend cannot spell yet",
+                        "bind `{}` has a slice-result/multi-result signature the native backend cannot spell yet",
                         bf.name
                     ));
                     return;
@@ -2881,7 +2973,17 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     .first()
                     .map(ir_ty)
                     .unwrap_or_else(|| "void".to_string());
-                let params: Vec<String> = bf.params.iter().map(ir_ty).collect();
+                let params: Vec<String> = bf
+                    .params
+                    .iter()
+                    .map(|t| {
+                        if matches!(t, LirTy::Slice { .. }) {
+                            "ptr".to_string()
+                        } else {
+                            ir_ty(t)
+                        }
+                    })
+                    .collect();
                 let refs: Vec<&str> = params.iter().map(|s| s.as_str()).collect();
                 e.declare(&bf.symbol, &ret, &refs);
             }
@@ -2908,14 +3010,26 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             // multi-return calls already use this path; the aggregate flag is
             // what makes the reduced case explicit instead of guessing from a
             // scalar LIR type.
-            let internal_aggregate = export_name.is_none()
-                && e.internal_returns.get(target).is_some_and(|signature| {
-                    matches!(signature.as_slice(), [LirTy::Struct { .. }])
-                });
-            let flattened_aggregate =
-                export_return.is_none() && (internal_aggregate || *aggregate || rets.len() > 1);
+            let sig_rets = e.internal_returns.get(target).cloned().unwrap_or_default();
+            let internal_aggregate =
+                export_name.is_none() && matches!(sig_rets.as_slice(), [LirTy::Struct { .. }]);
+            // Erasure drops an aggregate return from the call's own `rets`
+            // (it travels through the hidden result pointer), so a call to a
+            // struct-returning generic instance — a constructor rewritten
+            // at instantiation, whose call-site annotation still names the
+            // template type — arrives with `rets` empty while the callee
+            // signature is `[Struct]`. The signature is then the only place
+            // the aggregate survives; use it for the result layout and the
+            // slot typing below (which indexes the first return type).
+            let effective_rets: &[LirTy] = if rets.is_empty() && internal_aggregate {
+                &sig_rets
+            } else {
+                rets
+            };
+            let flattened_aggregate = export_return.is_none()
+                && (internal_aggregate || *aggregate || effective_rets.len() > 1);
             let result_slots = if flattened_aggregate {
-                let Some(layout) = multi_return_layout(rets) else {
+                let Some(layout) = multi_return_layout(effective_rets) else {
                     e.fail("aggregate call has no computable result layout");
                     return;
                 };
@@ -2936,6 +3050,9 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 _ => "void".to_string(),
             };
             let mut a: Vec<String> = Vec::new();
+            // NUL-terminated copies made for `&str` bind arguments (see the
+            // slice-argument branch below); freed once the call is emitted.
+            let mut cstr_temps: Vec<String> = Vec::new();
             for (x, ty) in args {
                 if export_name.is_some() {
                     if let LirTy::Struct { name, .. } = ty {
@@ -2956,6 +3073,45 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                         a.push(format!("{} %v{temp}", llvm_struct_name(name)));
                         continue;
                     }
+                }
+                if bind.is_some() && matches!(ty, LirTy::Slice { .. }) {
+                    if let LirTy::Slice {
+                        text: true,
+                        mutable: false,
+                        ..
+                    } = ty
+                    {
+                        // A `&str` crossing: C wants a NUL-terminated
+                        // `char*`, and a lattice text view carries no
+                        // terminator (the byte past its end is the next
+                        // character of the producer, or allocator slack
+                        // past a block the length exactly fills). Copy it
+                        // (`lat_cstr_copy`); the copy is freed right after
+                        // the call below. Mutable views never take this
+                        // path — a callee may write through them.
+                        let Some((p_arg, l_arg)) = text_parts(e, *x, ty) else {
+                            return;
+                        };
+                        let f = e.need_intrinsic("lat_cstr_copy", "ptr", &["ptr", "i64"]);
+                        let Some(tag) = e.fresh_temp() else {
+                            e.fail("no fresh temporary for a bind text argument");
+                            return;
+                        };
+                        let _ = writeln!(e.out, "  %cstr{tag} = call ptr @{f}({p_arg}, {l_arg})");
+                        cstr_temps.push(format!("%cstr{tag}"));
+                        a.push(format!("ptr %cstr{tag}"));
+                        continue;
+                    }
+                    // The declaration above spelled this parameter `ptr`;
+                    // the slice value itself is a `{ptr, i64}` pair, so the
+                    // call passes its address field (see `operand_ptr`).
+                    let Some(tag) = e.fresh_temp() else {
+                        e.fail("no fresh temporary for a bind slice argument");
+                        return;
+                    };
+                    let p = operand_ptr(e, *x, &tag.to_string());
+                    a.push(format!("ptr {p}"));
+                    continue;
                 }
                 a.push(format!("{} %v{x}", ir_ty(ty)));
             }
@@ -2996,7 +3152,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 ));
                 if let Some(dst) = dst {
                     if internal_aggregate {
-                        e.types.insert(dst, rets[0].clone());
+                        e.types.insert(dst, effective_rets[0].clone());
                     } else {
                         e.types.insert(
                             dst,
@@ -3056,6 +3212,12 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     e.types.insert(dst, rets[0].clone());
                 }
                 let _ = writeln!(e.out, "  {v} = call {ret} @{sym}({})", a.join(", "));
+            }
+            if !cstr_temps.is_empty() {
+                let f = e.need_intrinsic("lat_free", "void", &["ptr"]);
+                for t in &cstr_temps {
+                    let _ = writeln!(e.out, "  call void @{f}(ptr {t})");
+                }
             }
         }
         LirInstr::Zeroize(v0) => {

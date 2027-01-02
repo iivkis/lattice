@@ -28,10 +28,7 @@ fn scratch(name: &str, src: &str) -> PathBuf {
 
 fn check(name: &str, src: &str) -> Output {
     let p = scratch(name, src);
-    Command::new(BIN)
-        .args(["check", p.to_str().unwrap()])
-        .output()
-        .expect("run lat check")
+    lattice_tool::driver::with_driver(BIN, |d| d.run(&["check", p.to_str().unwrap()], &[], None).into_output())
 }
 
 fn assert_accepted(name: &str, src: &str) {

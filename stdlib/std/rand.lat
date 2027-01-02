@@ -1,0 +1,49 @@
+//! `std::rand` — the system random source facade (SPEC §12.2 *Crypto/
+//! metadata honesty*): `fill` over the sealed `getrandom` of
+//! `std::sys::rand`.
+//!
+//! The facade split of §12.2: this module declares no bind of its own.
+//! Every byte comes through the `rand` provider trait's `fill` on the
+//! `&mut Cap[rand]` borrow, so this surface is written once for both
+//! instantiations (D-119): the sealed sys handler (`std::sys::rand`)
+//! answers in the default one, a provider (`std::sim::rand::Tape`, seeded
+//! and replayable) under `provides(rand = …)`. What a program must not
+//! mistake is the two answers: in the default instantiation this facade
+//! is the kernel's entropy, nondeterministic by design, and a test that
+//! needs the same bytes twice seeds a `Tape` instead.
+//!
+//! Two measured deviations from the SPEC schematic. `fill` answers
+//! `Result[(), RandErr]` rather than nothing, because a refused fill must
+//! be visible — a silently short or zero buffer in a fill whose whole job
+//! is unpredictability is a lie by omission (`RandErr` has the one variant
+//! `Failed` today: the errno kind is not crossed, see `std::fs`). And the
+//! token arrives as `&mut Cap[rand]`, not the schematic `&Cap[rand]`: a
+//! fill advances the source, the trait's methods take `&mut self`, and a
+//! provider behind a shared borrow could not advance at all. In the
+//! default instantiation the mutable borrow is still the injected token.
+
+/// Why a fill failed. One variant today — see the file header for the
+/// errno(kind) deviation this records honestly instead of hiding.
+pub enum RandErr { Failed }
+
+/// Fill `buf` with bytes from the kind's source (SPEC §12.2
+/// `std::rand::fill`): the kernel's entropy in the default instantiation,
+/// a root's provider under `provides(rand = …)`. On `Err` the buffer may
+/// hold bytes granted before the refusal; a caller that sees `Err`
+/// discards the buffer either way.
+///
+/// No `#[example]`: calling this function in the default instantiation
+/// splices the sys bind block, and a bind boundary that has not passed
+/// the header preflight is refused under default-options analysis
+/// (E5003 — see `std::sys`). The executing forms are regression-tested
+/// in `bind_execution::rand_facade_executes_over_sys` and
+/// `bind_execution::rand_facade_executes_over_sim_provider`.
+pub fn fill(buf: &mut [u8], cap: &mut Cap[rand]) -> Result[(), RandErr]
+    eff(rand) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+{
+    if cap.fill(buf) == 0i64 {
+        Ok(())
+    } else {
+        Err(RandErr::Failed)
+    }
+}

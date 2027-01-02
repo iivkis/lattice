@@ -65,6 +65,11 @@ pub const MODULES: &[(&str, &str)] = &[
     ("std::sort", include_str!("../../../stdlib/std/sort.lat")),
     ("std::sys", include_str!("../../../stdlib/std/sys.lat")),
     ("std::time", include_str!("../../../stdlib/std/time.lat")),
+    ("std::fs", include_str!("../../../stdlib/std/fs.lat")),
+    ("std::rand", include_str!("../../../stdlib/std/rand.lat")),
+    ("std::io", include_str!("../../../stdlib/std/io.lat")),
+    ("std::net", include_str!("../../../stdlib/std/net.lat")),
+    ("std::text", include_str!("../../../stdlib/std/text.lat")),
 ];
 
 fn source(module: &str) -> Option<&'static str> {
@@ -72,6 +77,23 @@ fn source(module: &str) -> Option<&'static str> {
         .iter()
         .find(|(path, _)| *path == module)
         .map(|(_, src)| *src)
+}
+
+/// Parsed stdlib module items, parsed once per process: `splice` runs per
+/// linking round and `nominal` per constructor lookup, and both re-parsed
+/// the whole file on every call. Every module `source` answers for is in
+/// `MODULES`, so the cache built from the same table cannot miss one.
+fn parsed_module(module: &'static str) -> &'static Vec<Item> {
+    static PARSED: std::sync::OnceLock<std::collections::BTreeMap<&'static str, Vec<Item>>> =
+        std::sync::OnceLock::new();
+    let all = PARSED.get_or_init(|| {
+        MODULES
+            .iter()
+            .map(|(path, src)| (*path, lattice_parser::parse_program(0, src).program.items))
+            .collect()
+    });
+    all.get(module)
+        .expect("`MODULES` holds every module `source` answers for")
 }
 
 /// The key of a `core`/`std` struct, enum or alias that `key` names, when the
@@ -86,9 +108,9 @@ fn source(module: &str) -> Option<&'static str> {
 /// a nested module (`std::ser::json`) asks no new question.
 pub fn nominal(key: &str) -> Option<String> {
     let (module, path) = locate(key)?;
-    let src = source(module)?;
-    let items = lattice_parser::parse_program(0, src).program.items;
-    let item = find_item(&items, &path)?;
+    source(module)?;
+    let items = parsed_module(module);
+    let item = find_item(items, &path)?;
     matches!(
         item.kind,
         ItemKind::Struct(_) | ItemKind::Enum(_) | ItemKind::TypeAlias(_)
@@ -188,11 +210,26 @@ fn declares_trait(items: &[Item], path: &[String]) -> bool {
 ///
 /// The type and its impl live in the same module — the same rule `impls_for`
 /// follows — so the search starts at the scope the path names and walks down
-/// through nested inline modules. A trait impl is not a hit: its methods are
-/// the trait's declarations, handled by `declares_trait`.
-fn find_impl_method(items: &[Item], path: &[String]) -> Option<(Vec<String>, Item)> {
+/// through nested inline modules. A trait impl is not a hit in the inherent
+/// search: its methods are the trait's declarations, handled by
+/// `declares_trait` when the key names the trait itself. With `want_trait`
+/// the search is the mirror image — a key that names a *concrete* owner
+/// (`std::sys::clock::Cap::now_nanos`, the sys handler on the token;
+/// `std::sim::clock::Fixed::now_nanos`, a provider) finds the trait impl
+/// that supplies the method, and lands it whole on the same terms.
+fn find_impl_method(
+    items: &[Item],
+    path: &[String],
+    want_trait: bool,
+) -> Option<(Vec<String>, Item)> {
     use lattice_ast::surface::ImplItem;
     let (method, owner_path) = path.split_last()?;
+    // A trait method's demand key is its qualified symbol, which carries
+    // the `@Trait` suffix since trait and inherent methods of one name
+    // must not share a symbol (`Stdin::read` vs `Read::read` for
+    // `Stdin`); the source method name never contains `@`, so the
+    // suffix is stripped before matching impl items.
+    let method = method.split('@').next().unwrap_or(method.as_str());
     let (type_name, dirs) = owner_path.split_last()?;
     let mut scope = items;
     for step in dirs {
@@ -206,11 +243,12 @@ fn find_impl_method(items: &[Item], path: &[String]) -> Option<(Vec<String>, Ite
         at: &mut Vec<String>,
         type_name: &str,
         method: &str,
+        want_trait: bool,
     ) -> Option<(Vec<String>, Item)> {
         for item in items {
             match &item.kind {
                 ItemKind::Impl(im) => {
-                    if im.trait_ref.is_none()
+                    if im.trait_ref.is_some() == want_trait
                         && impl_self_name(item).as_deref() == Some(type_name)
                         && im.items.iter().any(|it| {
                             matches!(
@@ -227,7 +265,7 @@ fn find_impl_method(items: &[Item], path: &[String]) -> Option<(Vec<String>, Ite
                 ItemKind::Mod(m) => {
                     if let Some(inner) = &m.items {
                         at.push(m.name.name.clone());
-                        let hit = walk(inner, at, type_name, method);
+                        let hit = walk(inner, at, type_name, method, want_trait);
                         at.pop();
                         if hit.is_some() {
                             return hit;
@@ -240,7 +278,7 @@ fn find_impl_method(items: &[Item], path: &[String]) -> Option<(Vec<String>, Ite
         None
     }
     let mut at: Vec<String> = dirs.to_vec();
-    walk(scope, &mut at, type_name, method)
+    walk(scope, &mut at, type_name, method, want_trait)
 }
 
 /// Insert `item` at `path`, creating the `pub mod` blocks it needs.
@@ -255,10 +293,19 @@ fn insert(items: &mut Vec<Item>, path: &[String], item: Item) -> bool {
         return true;
     };
     if rest.is_empty() {
-        if items
-            .iter()
-            .any(|existing| existing.name().as_deref() == Some(first.as_str()))
-        {
+        // «Already linked» is the same declaration twice, not the same name
+        // twice. An `impl`'s name is its self type (`PathBuf` for
+        // `impl PathBuf`), so an impl landed whole by the inherent-method
+        // branch occupied the type's name before the named-type chase
+        // reached the declaration — the declaration was then silently
+        // never spliced, downstream code typed the type from the library
+        // table alone, and a derived impl (`#[derive(Free)]` on the
+        // declaration) had no declaration to generate from: `p.free()` was
+        // `E1004` downstream while the inherent methods worked (D-127).
+        if items.iter().any(|existing| {
+            existing.name().as_deref() == Some(first.as_str())
+                && std::mem::discriminant(&existing.kind) == std::mem::discriminant(&item.kind)
+        }) {
             return true; // already linked: splicing twice is not an error
         }
         // An anonymous bind block is keyed by the functions it declares, not
@@ -315,20 +362,16 @@ fn insert(items: &mut Vec<Item>, path: &[String], item: Item) -> bool {
 /// exists to close), and the linking loop must not retry it.
 pub fn splice(items: &mut Vec<Item>, keys: &BTreeSet<String>) -> Vec<String> {
     let mut missing = Vec::new();
-    let mut parsed: std::collections::BTreeMap<&'static str, Vec<Item>> =
-        std::collections::BTreeMap::new();
     for key in keys {
         let Some((module, path)) = locate(key) else {
             missing.push(key.clone());
             continue;
         };
-        let Some(src) = source(module) else {
+        if source(module).is_none() {
             missing.push(key.clone());
             continue;
-        };
-        let file = parsed
-            .entry(module)
-            .or_insert_with(|| lattice_parser::parse_program(0, src).program.items);
+        }
+        let file = parsed_module(module);
         let Some(item) = find_item(file, &path) else {
             // A trait method is a declaration the implementing type supplies
             // (`core::fmt::Display::fmt`): there is no library body to link, and
@@ -341,11 +384,31 @@ pub fn splice(items: &mut Vec<Item>, keys: &BTreeSet<String>) -> Vec<String> {
             // reach. The impl is landed whole — its methods call each other
             // through values, so a method-at-a-time splice would strand the
             // siblings — and the closure over its own calls is chased the
-            // same way as for any spliced body.
-            if let Some((type_at, impl_item)) = find_impl_method(file, &path) {
+            // same way as for any spliced body. A key naming a concrete owner
+            // of a trait impl (`std::sys::clock::Cap::now_nanos` — the sys
+            // handler the expansion synthesises handler keys for) lands the
+            // same way: by owner and method, whole.
+            let inherent = find_impl_method(file, &path, false);
+            let trait_impl = if inherent.is_none() {
+                find_impl_method(file, &path, true)
+            } else {
+                None
+            };
+            if let Some((type_at, impl_item)) = inherent.or(trait_impl) {
                 let prefix = module_segments(module);
                 let mut segments = prefix.clone();
-                segments.extend(type_at.iter().cloned());
+                // An impl lands in the module that declares it — the scope
+                // the owner's name was found at, without the owner: its
+                // bodies call that module's siblings by bare name (the sys
+                // handler's `now_nanos(self)` is the sealed read beside it),
+                // which a nesting under the owner would strand. Keeping the
+                // owner segment (the old inherent branch) created a phantom
+                // `mod Duration` beside `struct Duration` — duplicate-name
+                // and coherence rejections whenever the struct landed first
+                // (a narrow `use std::time::Instant;`), and a silently
+                // missing struct when the phantom landed first.
+                let land_scope: &[String] = &type_at[..type_at.len().saturating_sub(1)];
+                segments.extend(land_scope.iter().cloned());
                 land_anonymous(items, &segments, impl_item.clone());
                 let scope = type_at[..type_at.len().saturating_sub(1)].to_vec();
                 let mut pending: Vec<(Vec<String>, Item)> = Vec::new();
@@ -360,6 +423,27 @@ pub fn splice(items: &mut Vec<Item>, keys: &BTreeSet<String>) -> Vec<String> {
                             decl.kind,
                             ItemKind::TypeAlias(_) | ItemKind::Struct(_) | ItemKind::Enum(_)
                         ) {
+                            pending.push((found, decl));
+                        }
+                    }
+                }
+                // The owner's own declaration is a dependency of the same
+                // kind: `named_type_paths` walks method signatures, which
+                // spell `Self`, never the owner by name, so a type reached
+                // only through a method key (`BufReader::new`) never chased
+                // its declaration — and with it the `impls_for` chase in
+                // `splice_pending` never landed the owner's *trait* impls.
+                // A trait-dispatch call on the type (`br.read(..)`) then
+                // named a function no spliced body supplied, the generic
+                // inherent bodies that called it were never instantiated,
+                // and erasure met them uninstantiated (E5006 in `fill`).
+                // Landing the declaration next to its impl puts method-key
+                // and type-name arrivals on the same footing.
+                if let Some(type_name) = type_at.last() {
+                    if let Some((found, decl)) =
+                        find_scoped(file, &scope, std::slice::from_ref(type_name))
+                    {
+                        if matches!(decl.kind, ItemKind::Struct(_) | ItemKind::Enum(_)) {
                             pending.push((found, decl));
                         }
                     }
@@ -572,7 +656,15 @@ fn same_bind_block(a: &Item, b: &Item) -> bool {
 fn same_impl(a: &Item, b: &Item) -> bool {
     match (&a.kind, &b.kind) {
         (ItemKind::Impl(x), ItemKind::Impl(y)) => {
+            // The generics are part of the identity: `impl[W: Write]
+            // BufWriter[W]` and `impl[W: Write + Free] BufWriter[W]` share
+            // self type and (absent) trait, but they are different blocks
+            // carrying different methods (`close`/`free` live in the
+            // bounded one) — collapsing them stranded those methods
+            // downstream (`BufWriter::close` unknown, `BufReader::free`
+            // likewise).
             x.self_ty.describe() == y.self_ty.describe()
+                && x.generics == y.generics
                 && x.trait_ref.as_ref().map(|(p, _, _)| p.text())
                     == y.trait_ref.as_ref().map(|(p, _, _)| p.text())
         }
@@ -677,7 +769,33 @@ fn splice_pending(
             // The impls belong where the declaration lives, which is the item's
             // own module — not the module the key was spelled from.
             let scope = &segments[..segments.len().saturating_sub(1)];
+            // An impl landed beside its declaration is landed *whole*, exactly
+            // as one landed through `find_impl_method`: its methods' bodies
+            // call siblings and their signatures name the module's aliases, so
+            // both chases apply here too. Without them, a program that reaches
+            // the type through a constructor (`io::stdout()`, naming `Stdout`
+            // only as a return type) got the impl but neither the private
+            // helper its methods call nor the `Result…` aliases its signatures
+            // spell — the signatures then checked against the library table
+            // alone, where the alias never expands, and every match on the
+            // result was a type mismatch against the unexpanded name.
+            let file_scope = at[..at.len().saturating_sub(1)].to_vec();
             for im in impls_for(file, &name) {
+                for callee in called_paths(&im) {
+                    if let Some(found) = find_scoped(file, &file_scope, &callee) {
+                        pending.push(found);
+                    }
+                }
+                for named in named_type_paths(&im) {
+                    if let Some((found, decl)) = find_scoped(file, &file_scope, &named) {
+                        if matches!(
+                            decl.kind,
+                            ItemKind::TypeAlias(_) | ItemKind::Struct(_) | ItemKind::Enum(_)
+                        ) {
+                            pending.push((found, decl));
+                        }
+                    }
+                }
                 land_anonymous(items, scope, im);
             }
             for trait_decl in impl_traits(file, &name) {
@@ -903,7 +1021,8 @@ mod tests {
             );
             if find_item(&file.program.items, &path).is_none()
                 && !declares_trait(&file.program.items, &path)
-                && find_impl_method(&file.program.items, &path).is_none()
+                && find_impl_method(&file.program.items, &path, false).is_none()
+                && find_impl_method(&file.program.items, &path, true).is_none()
             {
                 missing.push(symbol.clone());
             }
@@ -949,6 +1068,54 @@ mod tests {
             .map(|n| Box::leak(n.into_boxed_str()) as &str)
             .collect();
         assert_eq!(linked, ["is_even"]);
+    }
+
+    /// The inherent-method splice lands the impl whole *and* the type
+    /// declaration it belongs to (D-127). The impl's name is its self type,
+    /// so an insert keyed on the name alone mistook the landed impl for
+    /// the declaration and silently never spliced it — downstream code
+    /// then typed `PathBuf` from the library table alone, a derived
+    /// `Free` had no declaration to generate from, and a downstream
+    /// `Vec[own PathBuf]` could not be freed by its holder.
+    #[test]
+    fn an_inherent_key_lands_the_declaration_beside_its_impl() {
+        let mut items = Vec::new();
+        let keys: BTreeSet<String> = ["std::fs::PathBuf::from_str".to_string()].into();
+        assert!(splice(&mut items, &keys).is_empty());
+        let names = linked_names(&items, "fs");
+        let has = |name: &str| names.iter().any(|n| n == name);
+        assert!(has("PathBuf"), "the declaration must land: {names:?}");
+        // `linked_names` reads `Item::name`, and an impl's name is its self
+        // type — so one `PathBuf` is ambiguous in that list. Walk the kinds:
+        // both the struct and its impl must be present.
+        fn collect_kinds(items: &[Item], module: &str, out: &mut Vec<String>) {
+            for item in items {
+                match &item.kind {
+                    ItemKind::Mod(m) if m.name.name == module => {
+                        if let Some(inner) = &m.items {
+                            for inner_item in inner {
+                                out.push(match &inner_item.kind {
+                                    ItemKind::Struct(_) => "struct".to_string(),
+                                    ItemKind::Impl(_) => "impl".to_string(),
+                                    ItemKind::Fn(_) => "fn".to_string(),
+                                    _ => "other".to_string(),
+                                });
+                            }
+                        }
+                    }
+                    ItemKind::Mod(m) => {
+                        if let Some(inner) = &m.items {
+                            collect_kinds(inner, module, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut kinds = Vec::new();
+        collect_kinds(&items, "fs", &mut kinds);
+        assert!(kinds.iter().any(|k| k == "struct"), "kinds: {kinds:?}");
+        assert!(kinds.iter().any(|k| k == "impl"), "kinds: {kinds:?}");
     }
 
     /// A spliced body that calls a sibling brings the sibling with it: the

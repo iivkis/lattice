@@ -85,6 +85,11 @@ pub fn monomorphise_for_execution(functions: &[CoreFn], types: &TypeTable) -> Mo
         templates,
         generic_names,
         derive_declarations: types.derive_declarations.clone(),
+        method_symbols: types
+            .impl_methods
+            .iter()
+            .map(|(bare, sig)| (bare.clone(), sig.symbol.clone()))
+            .collect(),
         instance_names: BTreeMap::new(),
         instance_functions: BTreeMap::new(),
         instance_order: Vec::new(),
@@ -287,6 +292,13 @@ struct Monomorphiser {
     templates: BTreeMap<String, Template>,
     generic_names: BTreeSet<String>,
     derive_declarations: Vec<lattice_ast::surface::Item>,
+    /// Bare `Head::method` → qualified symbol, from the type table's impl
+    /// registry. A trait call on a type parameter is rewritten at
+    /// instantiation to the concrete head (`T::free` → `PathBuf::free`);
+    /// without the qualification the rewritten name is a phantom symbol
+    /// no backend can call (the definition is `std::fs::PathBuf::free`)
+    /// — the VM's suffix lookup hid it, native rejected the IR (D-127).
+    method_symbols: BTreeMap<String, String>,
     instance_names: BTreeMap<String, String>,
     instance_functions: BTreeMap<String, CoreFn>,
     instance_order: Vec<String>,
@@ -427,7 +439,7 @@ impl Monomorphiser {
         let mut function = template.function.clone();
         function.name = instance_name.clone();
         let mut helpers = BTreeMap::new();
-        substitute_function(&mut function, args, &mut helpers);
+        substitute_function(&mut function, args, &mut helpers, &self.method_symbols);
         self.rewrite_calls(&mut function);
         let declarations = self.derive_declarations.clone();
         specialize_derived_schemas(&mut function, &declarations);
@@ -467,7 +479,7 @@ impl Monomorphiser {
         let mut function = source;
         function.name = instance_name.clone();
         let mut helpers = BTreeMap::new();
-        substitute_function(&mut function, args, &mut helpers);
+        substitute_function(&mut function, args, &mut helpers, &self.method_symbols);
         self.rewrite_calls(&mut function);
         let declarations = self.derive_declarations.clone();
         specialize_derived_schemas(&mut function, &declarations);
@@ -507,6 +519,38 @@ fn complete_args(
             infer_types(formal, actual, &names, args);
         }
         actual_index += 1;
+    }
+    // A method's receiver is the one formal the FnSignature spells as a
+    // bare `self` (no type to infer from), yet it is where the impl's
+    // generics live: `impl[R] Read for BR[R]` records a trait call's
+    // receiver argument under "Self", never under `R`, and the call
+    // signature's receiver actual is the unresolved `?` — so the call
+    // (`r.read(..)` with `r: &mut BR[Stdin]`) stayed an uninstantiated
+    // template (the VM reached an unreachable, native emitted the
+    // template into the caller). The template CoreFn's own params carry
+    // the self type (`&mut BR[R]`); infer the impl generics from it
+    // against the call's actual receiver — the recorded "Self" argument
+    // when the actual is `?` (insert-only, so a call-site argument
+    // already recorded always wins).
+    for (param, actual) in template.function.params.iter().zip(&signature.params) {
+        let unresolved = matches!(
+            &actual.kind,
+            TypeKind::Path { path, args } if args.is_empty()
+                && path.segments.len() == 1
+                && path.segments[0].name == "?"
+        );
+        let self_actual = if unresolved {
+            match args.get("Self") {
+                Some(TypeArg::Type(t)) => Some(t.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match &self_actual {
+            Some(t) => infer_types(&param.ty, t, &names, args),
+            None => infer_types(&param.ty, actual, &names, args),
+        }
     }
     if signature.params.is_empty() {
         for (formal, actual) in template.signature.params.iter().zip(&signature.rets) {
@@ -628,7 +672,11 @@ fn replace_identifier(text: &str, name: &str, replacement: &str) -> String {
     out
 }
 
-fn substitute_op(op: &mut Op, map: &BTreeMap<String, TypeArg>) {
+fn substitute_op(
+    op: &mut Op,
+    map: &BTreeMap<String, TypeArg>,
+    method_symbols: &BTreeMap<String, String>,
+) {
     // A trait call on a type parameter (`T::default()` from a derived `Default`
     // body) is a statically dispatched call on that parameter. At a closed
     // instance the parameter is gone, so the callee name must be rewritten
@@ -644,7 +692,15 @@ fn substitute_op(op: &mut Op, map: &BTreeMap<String, TypeArg>) {
                 if let TypeArg::Type(ty) = &arg {
                     let head = crate::types::head_name(&substitute(ty, map));
                     if !head.is_empty() && head != owner {
-                        *target = format!("{head}::{rest}");
+                        // The bare head is not the callee's symbol: a
+                        // spliced type's impl is `std::fs::PathBuf::free`,
+                        // and `PathBuf::free` is a phantom no backend can
+                        // call (D-127). The type table's impl registry maps
+                        // the bare key to the qualified symbol; a head with
+                        // no registry entry (a scalar trait call, folded
+                        // below) keeps the bare rewrite.
+                        let bare = format!("{head}::{rest}");
+                        *target = method_symbols.get(&bare).cloned().unwrap_or(bare);
                     }
                 }
             }
@@ -772,6 +828,7 @@ fn substitute_function(
     function: &mut CoreFn,
     map: &BTreeMap<String, TypeArg>,
     helpers: &mut BTreeMap<String, Type>,
+    method_symbols: &BTreeMap<String, String>,
 ) {
     for param in &mut function.params {
         param.ty = substitute(&param.ty, map);
@@ -790,7 +847,7 @@ fn substitute_function(
             if let Some(signature) = &mut ins.signature {
                 substitute_signature(signature, map);
             }
-            substitute_op(&mut ins.op, map);
+            substitute_op(&mut ins.op, map, method_symbols);
             fold_scalar_default(ins);
             fold_scalar_trait(ins, helpers);
         }

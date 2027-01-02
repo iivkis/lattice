@@ -1,12 +1,14 @@
 //! `std::sim` — deterministic providers a test can name (SPEC §4.4, §12;
 //! `docs/TESTABILITY.md`).
 //!
-//! A capability in LATTICE is a *permission*: `eff(fs)` needs a reachable
-//! `&Cap[fs]`, and the token is minted by entry injection from the manifest, so
-//! the only reachable world is the real one. That is the right default and it is
-//! what makes `E3005/CAP_MISSING` a rejection rather than a request. It is also
-//! why a test today cannot answer "what does `page_size` do when the file says
-//! 50" without writing a file on the machine that runs it.
+//! A capability in LATTICE is an *instance of the kind's handler*
+//! (`docs/TESTABILITY.md` §2): `&Cap[fs]` is a borrow of the one object
+//! serving `fs` in this instantiation — by default the sealed sys token
+//! minted by entry injection, under a root's `provides(fs = …)` the
+//! provider value this module builds. Owning that borrow is the
+//! permission (`E3005/CAP_MISSING` when no borrow is reachable), so a
+//! test answers "what does `page_size` do when the file says 50" by
+//! naming a table that says 50, never by touching the machine.
 //!
 //! This module is the other half of the same idea: a *provider* a root can name
 //! instead of the OS table. Nothing here is a mock object and nothing is
@@ -17,18 +19,27 @@
 //! reaching it needs a `&Cap[k]` the provider is never given.
 //!
 //! What lives here today is what the checker and both executors already run:
-//! providers over scalars (`clock`, `rand`) and a filesystem (`fs::Mem` — size,
-//! directory-ness, "no such file", and the bytes at an offset). A file's content
-//! is an `own Vec[u8]`, so a test declares it and a program reads it. `write`,
-//! `net` and `stdio` are not here yet; that is `DEVIATIONS.md` D-119, not a
-//! silent omission.
+//! providers over scalars (`clock`, `rand`), a filesystem (`fs::Mem` — size,
+//! directory-ness, "no such file", the bytes at an offset, and the whole
+//! descriptor surface: opens mint slot descriptors, positions advance,
+//! writes splice, create truncates), the standard streams
+//! (`stdio::Sink` — writes count and vanish, reads end; `stdio::Capture`
+//! — scripted input, output kept for assertions) and datagrams
+//! (`net::Loopback` — bound sockets and queued datagrams, delivery by
+//! address match, nothing blocks).
+//! A file's content is an `own Vec[u8]`, so a test declares it and a program
+//! reads and writes it. What is not here yet is recorded in
+//! `DEVIATIONS.md` D-119, not left as a silent omission.
 //!
-//! Three limits are worth knowing before reading `fs`: a provider is reached
-//! through a constructor (`mem`, `fixed`, `seeded`) because a program names a
-//! library *type* only in a `provides` clause; the table is four fields rather
-//! than an `Arr[Entry, 4]` because an executor cannot yet run an aggregate whose
-//! element holds a string constant; and `Mem` is a one-shot value (`own`), given
-//! back with `drop_mem`, because it owns the four vectors that hold the content.
+//! Three limits are worth knowing before reading `fs`: a provider value is
+//! built through a constructor (`mem`, `fixed`, `seeded`) and, under a
+//! root's `provides(k = …)`, passed wherever `&Cap[k]` is declared — that
+//! elaboration is what makes the borrow check (`docs/TESTABILITY.md` §2);
+//! `Mem`'s rows are parallel columns rather than a vector of entries
+//! because a `Vec` of an aggregate holding a string constant does not
+//! run on the native leg yet (`E5006`, stated at the struct); and `Mem`
+//! is a one-shot value (`own`), released with the derived `free`,
+//! because it owns the vectors that hold the content.
 
 /// Deterministic time (§12.3 `std::time`): a clock a test can pin.
 pub mod clock {
@@ -39,11 +50,24 @@ pub mod clock {
     /// `#[provider(clock)]` is what makes this the trait a root's
     /// `provides(clock = …)` may name (`docs/TESTABILITY.md` §2a): the kind and
     /// its trait are associated by declaration, not by spelling.
+    ///
+    /// The methods declare `eff(clock)` — the interface belongs to the kind,
+    /// and the sys handler (`std::sys::clock`, over the `clock_gettime`
+    /// bind) implements it at exactly that effect; a provider discharges
+    /// less (`eff()`), because a pinned number touches no world. Which impl
+    /// a call on `&Cap[clock]` reaches is the elaboration's decision, taken
+    /// once per expansion (D-119).
     #[provider(clock)]
     pub trait Clock {
         /// Nanoseconds since the epoch the provider was created with.
         fn now_nanos(&self) -> u64
-            eff() cost(time <= 1, work <= 1, mem = 0);
+            eff(clock) cost(time <= 16, work <= 16, mem = 0);
+
+        /// The wall clock as one read: whole seconds since the epoch and
+        /// the nanosecond remainder, so the two halves can never disagree
+        /// (`std::time::SystemTime` is built from the pair).
+        fn wall(&self) -> (i64, u64)
+            eff(clock) cost(time <= 16, work <= 16, mem = 0);
     }
 
     /// A clock that never moves: every read answers `at`.
@@ -58,6 +82,78 @@ pub mod clock {
         {
             self.at
         }
+
+        /// The pinned instant read as a wall clock: the same `at`, split
+        /// once, so a test that pins time pins both readings together.
+        fn wall(&self) -> (i64, u64)
+            eff() cost(time <= 4, work <= 4, mem = 0)
+        {
+            ((self.at / 1_000_000_000u64) as i64, self.at % 1_000_000_000u64)
+        }
+    }
+
+    /// A clock the test moves by hand.
+    ///
+    /// Reads answer the state; `advance` jumps it forward — the
+    /// virtual-time discipline (`docs/TESTABILITY.md` §6): time passes only
+    /// where the test says so, jumped straight to the next interesting
+    /// instant, so a duration assertion is about the program's arithmetic
+    /// and never about the machine's speed. The trait reads are `&self`;
+    /// advancing is the inherent `&mut self` step the test calls between
+    /// handing out borrows, so no interior mutability is needed.
+    /// `advance` saturates at `u64::MAX` rather than wrapping: time does
+    /// not wrap, and the reading stays monotonic at the cap.
+    pub struct Virtual { pub now: u64 }
+
+    impl Virtual {
+        /// Jump the clock forward by `dt` nanoseconds; answers the new
+        /// reading (saturated at `u64::MAX`).
+        fn advance(&mut self, dt: u64) -> u64
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            if dt > 18446744073709551615u64 - self.now {
+                self.now = 18446744073709551615u64;
+            } else {
+                self.now = self.now + dt;
+            }
+            self.now
+        }
+    }
+
+    impl Clock for Virtual {
+        fn now_nanos(&self) -> u64
+            eff() cost(time <= 1, work <= 1, mem = 0)
+        {
+            self.now
+        }
+
+        /// The virtual instant read as a wall clock: the same split
+        /// `Fixed::wall` performs, so both readings pin together.
+        fn wall(&self) -> (i64, u64)
+            eff() cost(time <= 4, work <= 4, mem = 0)
+        {
+            ((self.now / 1_000_000_000u64) as i64, self.now % 1_000_000_000u64)
+        }
+    }
+
+    /// A virtual clock at `at`, as a function so a caller need not name the type.
+    #[example(r#"use std::sim::clock::Clock;
+use std::sim::clock::virtual;
+
+pub fn main() -> i64
+  eff() cost(time <= 16, work <= 16, mem = 0)
+{
+  let mut v = virtual(500u64);
+  let at = v.advance(1u64);
+  if at == 501u64 && v.now_nanos() == 501u64 { 0 } else { 1 }
+}
+"#)]
+    pub fn virtual(at: u64) -> Virtual
+        requires true
+        ensures true
+        eff() cost(time <= 1, work <= 1, mem = 0)
+    {
+        Virtual { now: at }
     }
 
     /// A fixed clock at `at`, as a function so a caller need not name the type.
@@ -85,11 +181,26 @@ pub mod rand {
     /// A source of pseudo-random words. The receiver is `&mut self` because a
     /// draw advances the source — the state is the provider's, not the
     /// environment's. `#[provider(rand)]`: served by `provides(rand = …)`.
+    ///
+    /// The methods declare `eff(rand)` — the interface belongs to the kind,
+    /// and the sys handler (`std::sys::rand`, over the `getrandom` bind)
+    /// implements it at exactly that effect; a provider discharges less
+    /// (`eff()`), because a seeded tape touches no world. Which impl a call
+    /// on `&Cap[rand]` reaches is the elaboration's decision (D-119).
     #[provider(rand)]
     pub trait Draw {
         /// The next word.
         fn draw(&mut self) -> u64
-            eff() cost(time <= 8, work <= 8, mem = 0);
+            eff(rand) cost(time <= 8, work <= 8, mem = 0);
+
+        /// Fill `buf` entirely from the source: `0` when every byte was
+        /// filled, `-1` when the source refused. This is the facade's one
+        /// question (`std::rand::fill`): the sys handler answers it with
+        /// the sealed `getrandom` loop, a tape with its draws — short
+        /// grants looped over here, in the provider, exactly as the sealed
+        /// module loops over short kernel grants.
+        fn fill(&mut self, buf: &mut [u8]) -> i64
+            eff(rand) cost(time <= 32 * (buf.len() + 1), work <= 32 * (buf.len() + 1), mem = 0);
     }
 
     /// A xorshift64 tape: a word of state, no allocation, no effect.
@@ -109,6 +220,29 @@ pub mod rand {
             let w = z ^ (z << 17u64);
             self.state = w;
             w
+        }
+
+        /// The tape's fill: the low byte of each draw, in order. Wasteful
+        /// of bits (seven of eight bytes per word are thrown away) and
+        /// exact about it: the bytes are a function of `(seed, draws)`
+        /// alone, which is the whole point of a replayable source.
+        fn fill(&mut self, buf: &mut [u8]) -> i64
+            eff() cost(time <= 32 * (buf.len() + 1), work <= 32 * (buf.len() + 1), mem = 0)
+        {
+            fold (off = 0u64) meas(buf.len() - off, LINEAR) inv(off <= buf.len()) init by lia {
+                if off < buf.len() {
+                    let w = self.draw();
+                    let b = w % 256u64;
+                    if b < 256u64 {
+                        buf[off] = b as u8;
+                    } else {
+                        buf[off] = 0u8;
+                    }
+                    next off = off + 1u64;
+                } else {
+                    done 0i64;
+                }
+            }
         }
     }
 
@@ -151,26 +285,32 @@ pub fn main() -> i64
 /// answer is a function of the table and the question asked, which is what makes
 /// the test reproducible on every executor.
 ///
-/// Capacity is in the type: four slots. A file's content is an `own Vec[u8]`, so
-/// its length *is* its size — there is no second place for a size to live and
-/// disagree — and the caller owns what it reads. What `Mem` does not do yet is
-/// *write*: `read_at` answers one byte and `stat` answers the size; a program
-/// that wants the whole file loops, which is what a real read does too. `write`
-/// needs `Mem` to replace a slot it owns, and `sim::fs::Trace`
-/// (`docs/TESTABILITY.md` §4) sits on top of these two methods.
+/// Capacity is a row count, not a type: the table is parallel columns
+/// (names, kinds, regions, positions, flags) over one flat byte store, so a
+/// test writes down as many files as it has questions, and `open_create`
+/// mints a new name the way a real filesystem does. A file's size is its
+/// row's length field, and every read is bounded by it — there is no second
+/// place for a size to live and disagree. Writes append: a rewritten file's
+/// next image lands past the store's end and the row is pointed at it, so
+/// the bytes a test declared are never moved under it. `sim::fs::Trace`
+/// (`docs/TESTABILITY.md` §4) sits on top of the descriptor surface.
 ///
-/// Two shapes below are forced, not chosen, and both are named so the next
-/// change knows what it is looking at:
+/// The columns are forced, not chosen, and named so the next change knows
+/// what it is looking at:
 ///
-/// * the impl spells every slot out instead of calling a helper. An `impl` body
-///   is spliced into a program *alone* — the linker follows calls from
-///   functions, not from methods — so a private module function called from
-///   `Fs::stat` would be missing in exactly the program that used it
-///   (`E1004/unknown name`). Splitting the impl into `impl Entry` blocks has the
-///   same problem; the four branches are the price of item-granular linking.
-/// * `Mem` holds four fields rather than `Arr[Entry, 4]`, because an executor
-///   cannot yet run an aggregate whose element holds a string constant
-///   (`E5005/VM`).
+/// * not `Vec[Entry]`, and not `Vec[&str]` either: the language reads a
+///   vector's elements only by copy or by move (`get` / `pop`), and an
+///   `Entry` owns its bytes, so an `&self` query (`stat`, `read_at`) could
+///   not answer about one at all (D-01.2) — and a vector of slices is
+///   refused outright on the native leg, which stores no slice elements
+///   in vectors (E5006). Parallel `Copy` columns over the byte store are
+///   the shape both receivers and both executors can read; element
+///   writes go through a guarded local handle (D-98). Names are bytes in
+///   the store like contents are, compared byte by byte.
+/// * a descriptor is a row number, and a row has one position: a second
+///   open of the same name rewinds the shared position rather than minting
+///   an independent one — the simplification an in-memory table states
+///   honestly.
 pub mod fs {
     /// What a file is, as far as a program's control flow can depend on it.
     pub struct Stat {
@@ -300,24 +440,112 @@ pub fn main() -> i64
         /// does not have, `IsDir` for a directory, `Eof` past the last byte.
         fn read_at(&self, path: &str, off: u64) -> ByteResult
             eff() cost(time <= 8, work <= 8, mem = 0);
+
+        // The descriptor surface below is the seam the `std::fs` facade
+        // crosses in both instantiations (D-119 step 2): these methods
+        // mirror the sealed substrate of `std::sys::fs` one-to-one
+        // (descriptor numbers and byte counts, `-1` on refusal) and
+        // declare `eff(fs)` — the interface belongs to the kind, the sys
+        // handler implements it at exactly that effect, a provider
+        // discharges less (`eff()`). The receiver is `&mut self`: an open
+        // table has positions, and a position moves when bytes move; the
+        // facade therefore carries `&mut Cap[fs]`, as `std::rand`'s
+        // advancing source already does. `stat`/`read_at` above stay the
+        // provider's `&self` queries (`eff()`): they answer about the
+        // table, they do not cross it.
+        /// Open `path` for reading: a descriptor, or `-1`.
+        fn open_ro(&mut self, path: &str) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// Open `path` for writing, creating or truncating: a descriptor,
+        /// or `-1`.
+        fn open_create(&mut self, path: &str) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// Read up to `buf.len()` bytes from `fd` into `buf`: the count
+        /// (`0` at end of file), or `-1` on error.
+        fn read_into(&mut self, fd: i32, buf: &mut [u8]) -> i64
+            eff(fs) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1));
+
+        /// Write `buf` to `fd`: the count written (possibly short), or
+        /// `-1` on error.
+        fn write_from(&mut self, fd: i32, buf: &[u8]) -> i64
+            eff(fs) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1));
+
+        /// Close `fd`: `0`, or `-1`.
+        fn close_fd(&mut self, fd: i32) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// Move `fd`'s position (`0` start, `1` current, `2` end): the new
+        /// position, or `-1`.
+        fn seek_to(&mut self, fd: i32, offset: i64, whence: i32) -> i64
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// Flush `fd`: `0`, or `-1`.
+        fn sync_fd(&mut self, fd: i32) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// Metadata of `path`: `(rc, len, is_dir, is_file, mtime_sec,
+        /// mtime_nsec)` — a nonzero `rc` refuses and the rest answer
+        /// zero/false. `mtime_sec` is `i64` minimum when the provider
+        /// keeps no timestamps (a fixture table has no clock to ask):
+        /// the facade reads that as `modified = None`, never as a date.
+        fn stat_path(&mut self, path: &str) -> (i32, u64, bool, bool, i64, u64)
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// The same answers for an open descriptor `fd`.
+        fn stat_fd(&mut self, fd: i32) -> (i32, u64, bool, bool, i64, u64)
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// Remove the file `path`: `0`, or `-1` — missing, or a
+        /// directory (`unlink` refuses those; a directory is removed
+        /// whole or not at all, and this surface has no `rmdir` verb).
+        fn unlink_path(&mut self, path: &str) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// Rename `from` to `to`, replacing a file there: `0`, or `-1`.
+        fn rename_path(&mut self, from: &str, to: &str) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// Create the single directory `path`: `0`, or `-1` when the
+        /// name is taken. The facade's `create_dir_all` is a prefix walk
+        /// over this one-step verb.
+        fn mkdir_path(&mut self, path: &str) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// How many entries sit directly in the directory `path`
+        /// (`.`/`..` never counted): the count, or `-1` when `path` is
+        /// missing or not a directory. The facade's `read_dir` walks
+        /// `0..count` through `dir_entry` and sorts — the order a
+        /// substrate enumerates in is nobody's contract.
+        fn dir_count(&mut self, path: &str) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// The name of the `idx`-th entry directly in `path`, copied
+        /// into `buf`: the name's byte count, or `-1` — no such entry,
+        /// or a name longer than `buf`. Only the name crosses (never a
+        /// separator); `idx` counts in the substrate's own enumeration
+        /// order, the same order `dir_count` counted.
+        fn dir_entry(&mut self, path: &str, idx: u64, buf: &mut [u8]) -> i64
+            eff(fs) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1));
     }
 
-    /// A directory written down in a test: four slots, named at construction.
+    /// A directory written down in a test: named rows, added at construction
+    /// and by `open_create` as the program runs.
     ///
     /// The table is the *input* of the test, not a file on the machine that runs
     /// it, so the question "what does this do when the file says 50" has an
     /// answer that does not depend on the filesystem, the working directory, or
     /// the order tests run in.
     #[example(r#"use std::sim::fs::Fs;
-use std::sim::fs::drop_mem;
 use std::sim::fs::file;
-use std::sim::fs::mem;
+use std::sim::fs::mem4;
 
 pub fn main() -> i64
   provides(fs = std::sim::fs::Mem)
   eff(fs) cost(time <= 64, work <= 64, mem <= 32)
 {
-  let m = mem(
+  let m = mem4(
     file("a.txt", 50u64),
     file("b.txt", 7u64),
     file("empty.txt", 0u64),
@@ -331,66 +559,96 @@ pub fn main() -> i64
     Result::Err(std::sim::fs::FsErr::Eof) => true,
     _ => false,
   };
-  drop_mem(m);
+  m.free();
   if last == 0u8 && past_the_end { 0 } else { 1 }
 }
 "#)]
     #[derive(Free)]
     pub struct Mem {
-        /// First slot of the table.
-        pub a: Entry,
-        /// Second slot.
-        pub b: Entry,
-        /// Third slot.
-        pub c: Entry,
-        /// Fourth slot.
-        pub d: Entry,
+        /// The name store: every row's name bytes, concatenated. Row `i`'s
+        /// name is `ndata[noffs[i] .. noffs[i] + nlens[i]]`, compared byte
+        /// by byte — a `Vec[&str]` column is refused on the native leg
+        /// (no slice elements in vectors, E5006), and a name's bytes are
+        /// nobody's business but its row's.
+        pub ndata: own Vec[u8],
+        /// Per row: where the row's name starts in `ndata`.
+        pub noffs: own Vec[u64],
+        /// Per row: how many bytes the row's name has. All per-row columns
+        /// have this length; a descriptor is a row index into them.
+        pub nlens: own Vec[u64],
+        /// Per row: whether the entry is a directory.
+        pub dirs: own Vec[bool],
+        /// Per row: where the entry's bytes start in `data`.
+        pub offs: own Vec[u64],
+        /// Per row: how many bytes the entry has (zero for a directory);
+        /// every read is bounded by it.
+        pub lens: own Vec[u64],
+        /// The flat byte store: row `i` is
+        /// `data[offs[i] .. offs[i] + lens[i]]`. Writes append; a superseded
+        /// image stays as dead space no row points at.
+        pub data: own Vec[u8],
+        /// Per row: the open descriptor's read/write position.
+        pub pos: own Vec[u64],
+        /// Per row: whether the descriptor is currently open.
+        pub open: own Vec[bool],
+        /// Per row: whether the descriptor was opened for writing.
+        pub w: own Vec[bool],
+        /// Per row: whether the row was removed (`unlink`) or replaced
+        /// away (`rename` onto it). A dead row's bytes stay in the store
+        /// (the table is append-only; a name once given may be minted
+        /// again as a fresh row), but no lookup, descriptor, or query
+        /// reaches it — which is also why an open descriptor to a
+        /// removed name dies with the unlink here, where POSIX would
+        /// keep the inode alive behind the descriptor. The fixture
+        /// states the simplification instead of simulating inodes.
+        pub dead: own Vec[bool],
     }
 
-    /// Give back a `Mem` table.
-    ///
-    /// `Mem` owns four vectors, so it is a one-shot value: a caller that is done
-    /// with it releases it, and this is the name to call. It is a function
-    /// because a program cannot spell a library type — only the `provides` clause
-    /// can, and that is a type position, not an expression.
-    #[example(r#"use std::sim::fs::drop_mem;
-use std::sim::fs::file;
+
+    /// An empty `Mem` table: no rows yet. A program that wants a table of a
+    /// size it does not know in advance starts here and adds entries with
+    /// `add_entry`; `open_create` mints further rows as the program runs.
+    #[example(r#"use std::sim::fs::Fs;
 use std::sim::fs::mem;
 
 pub fn main() -> i64
-  eff() cost(time <= 32, work <= 32, mem <= 32)
+  provides(fs = std::sim::fs::Mem)
+  eff(fs) cost(time <= 64, work <= 64, mem <= 32)
 {
-  let m = mem(
-    file("a.txt", 1u64),
-    file("b.txt", 2u64),
-    file("c.txt", 3u64),
-    file("d.txt", 4u64)
-  );
-  drop_mem(m);
-  0
+  let m = mem();
+  let missing = match m.stat("a.txt") {
+    Result::Ok(_) => false,
+    _ => true,
+  };
+  m.free();
+  if missing { 0 } else { 1 }
 }
 "#)]
-    pub fn drop_mem(m: own Mem)
+    pub fn mem() -> Mem
         requires true
         ensures true
-        eff() cost(time <= 8, work <= 8, mem = 0)
+        eff() cost(time <= 16, work <= 16, mem <= 32)
     {
-        m.free();
+        Mem {
+            ndata: Vec::new(), noffs: Vec::new(), nlens: Vec::new(), dirs: Vec::new(), offs: Vec::new(), lens: Vec::new(),
+            data: Vec::new(), pos: Vec::new(), open: Vec::new(), w: Vec::new(), dead: Vec::new(),
+        }
     }
 
-    /// A `Mem` table over four slots. A program reaches a library type through
-    /// its functions — the type itself stays the provider's business, exactly as
-    /// `fixed`/`seeded` hide `Fixed`/`Tape` — and `Mem` is named only in the
-    /// `provides` clause, which is a type position.
+    /// A `Mem` table over four named entries. A program reaches a library type
+    /// through its functions — the type itself stays the provider's business,
+    /// exactly as `fixed`/`seeded` hide `Fixed`/`Tape` — and `Mem` is named
+    /// only in the `provides` clause, which is a type position. For a table
+    /// of any other size, start from `mem()` and `add_entry`.
     #[example(r#"use std::sim::fs::Fs;
-use std::sim::fs::drop_mem;
 use std::sim::fs::file_of;
-use std::sim::fs::mem;
+use std::sim::fs::mem4;
 
 pub fn main() -> i64
-  eff() cost(time <= 64, work <= 64, mem <= 32)
+  provides(fs = std::sim::fs::Mem)
+  eff(fs) cost(time <= 64, work <= 64, mem <= 32)
 {
-  let m = mem(
+  let m = mem4(
     file_of("a.txt", 0x2au8, 50u64),
     file_of("b.txt", 1u8, 7u64),
     file_of("c.txt", 2u8, 0u64),
@@ -400,100 +658,1692 @@ pub fn main() -> i64
     Result::Ok(s) => s.size,
     _ => 0u64,
   };
-  drop_mem(m);
+  m.free();
   if size == 50u64 { 0 } else { 1 }
 }
 "#)]
-    pub fn mem(a: Entry, b: Entry, c: Entry, d: Entry) -> Mem
+    pub fn mem4(a: Entry, b: Entry, c: Entry, d: Entry) -> Mem
         requires true
         ensures true
-        eff() cost(time <= 4, work <= 4, mem <= 8)
+        eff() cost(time <= 64, work <= 64, mem <= 32)
     {
-        Mem { a: a, b: b, c: c, d: d }
+        let mut m = mem();
+        m.add_entry(a);
+        m.add_entry(b);
+        m.add_entry(c);
+        m.add_entry(d);
+        m
+    }
+
+    /// The row operations the trait methods are written in terms of.
+    ///
+    /// They live on `Mem` itself so that the spliced `impl Fs for Mem`
+    /// carries its callees with it: an `impl` body travels into a program
+    /// on its own, and the helpers it calls are part of the same block.
+    impl Mem {
+        /// Add the entry a test wrote down: its name becomes a row and its
+        /// bytes are copied into the store. The entry is spent either way —
+        /// the table keeps the bytes, not the `Entry`.
+        fn add_entry(&mut self, e: Entry)
+            eff() cost(time <= 64 * (e.bytes.len() + self.data.len() + 1), work <= 64 * (e.bytes.len() + self.data.len() + 1), mem <= 64 * (e.bytes.len() + self.data.len() + 1))
+        {
+            let off = self.data.len();
+            let noff = self.ndata.len();
+            let n = e.bytes.len();
+            let nm = e.name;
+            let is_dir = e.is_dir;
+            if !is_dir {
+                let mut k: u64 = 0u64;
+                while k < n {
+                    match e.bytes.get(k) {
+                        Option::Some(b) => { self.data.push(b); }
+                        Option::None => { self.data.push(0u8); }
+                    }
+                    k = k + 1u64;
+                }
+            }
+            let mut k: u64 = 0u64;
+            while k < nm.len() {
+                self.ndata.push(nm[k]);
+                k = k + 1u64;
+            }
+            self.noffs.push(noff);
+            self.nlens.push(nm.len());
+            self.dirs.push(is_dir);
+            self.offs.push(off);
+            self.lens.push(if is_dir { 0u64 } else { n });
+            self.pos.push(0u64);
+            self.open.push(false);
+            self.w.push(false);
+            self.dead.push(false);
+            e.free();
+        }
+
+        /// Whether row `slot`'s name is `path`, byte by byte. A row past
+        /// the table's end has no name, so it matches nothing.
+        fn name_eq(&self, slot: u64, path: &str) -> bool
+            eff() cost(time <= 64 * (path.len() + 1), work <= 64 * (path.len() + 1), mem = 0)
+        {
+            let n = match self.nlens.get(slot) {
+                Option::Some(x) => x,
+                Option::None => 0u64,
+            };
+            let hit = n == path.len();
+            if !hit {
+                false
+            } else {
+                let off = match self.noffs.get(slot) {
+                    Option::Some(x) => x,
+                    Option::None => 0u64,
+                };
+                let mut ok: bool = true;
+                let mut k: u64 = 0u64;
+                while k < path.len() {
+                    match self.ndata.get(off + k) {
+                        Option::Some(b) => {
+                            if b != path[k] { ok = false; }
+                        }
+                        Option::None => { ok = false; }
+                    }
+                    k = k + 1u64;
+                }
+                ok
+            }
+        }
+
+        /// Byte `k` of row `slot`'s name, `0` past its end (or for a
+        /// slot the table does not have): the guarded read every
+        /// name scan below shares.
+        fn name_byte(&self, slot: u64, k: u64) -> u8
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let n = match self.nlens.get(slot) {
+                Option::Some(x) => x,
+                Option::None => 0u64,
+            };
+            if k < n {
+                let off = match self.noffs.get(slot) {
+                    Option::Some(x) => x,
+                    Option::None => 0u64,
+                };
+                match self.ndata.get(off + k) {
+                    Option::Some(b) => b,
+                    Option::None => 0u8,
+                }
+            } else {
+                0u8
+            }
+        }
+
+        /// Whether row `slot`'s name begins with `path`, byte by byte
+        /// (the name may continue past it). A name shorter than the
+        /// prefix matches nothing.
+        fn prefix_eq(&self, slot: u64, path: &str) -> bool
+            eff() cost(time <= 64 * (path.len() + 1), work <= 64 * (path.len() + 1), mem = 0)
+        {
+            let n = match self.nlens.get(slot) {
+                Option::Some(x) => x,
+                Option::None => 0u64,
+            };
+            if n < path.len() {
+                false
+            } else {
+                let m: u64 = path.len();
+                fold (k = 0u64, ok = true)
+                  meas(m - k, LINEAR) inv(k <= m) init by lia
+                {
+                    if k < m {
+                        let pb: u8 = path[k];
+                        let nb: u8 = self.name_byte(slot, k);
+                        next k = k + 1u64, ok = ok && nb == pb;
+                    } else {
+                        done ok;
+                    }
+                }
+            }
+        }
+
+        /// Whether a `/` occurs in row `slot`'s name at or after
+        /// `start`: the "no further separator" half of the direct-child
+        /// test.
+        fn slash_from(&self, slot: u64, start: u64) -> bool
+            eff() cost(time <= 64 * (self.nlens.len() + 1), work <= 64 * (self.nlens.len() + 1), mem = 0)
+        {
+            let n = match self.nlens.get(slot) {
+                Option::Some(x) => x,
+                Option::None => 0u64,
+            };
+            fold (k = 0u64, hit = false)
+              meas(n - k, LINEAR) inv(k <= n) init by lia
+            {
+                if k < n {
+                    if k >= start && self.name_byte(slot, k) == 47u8 {
+                        next k = k + 1u64, hit = true;
+                    } else {
+                        next k = k + 1u64, hit = hit;
+                    }
+                } else {
+                    done hit;
+                }
+            }
+        }
+
+        /// Where row `slot`'s basename starts if the row sits directly
+        /// in the directory `path` spells, else `-1`. The rules are the
+        /// table's own (rows are keyed by spelled path, nothing is
+        /// normalised): the empty path and `.` name the root — rows
+        /// whose name carries no `/` at all; `/` names rows under the
+        /// root slash; any other `path` must prefix the name and be
+        /// followed by `/` with no further separator behind it. The
+        /// directory's own row never counts (its remainder is empty).
+        fn child_base(&self, slot: u64, path: &str) -> i64
+            eff() cost(time <= 64 * (self.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.nlens.len() + 1) * (path.len() + 1), mem = 0)
+        {
+            let n = match self.nlens.get(slot) {
+                Option::Some(x) => x,
+                Option::None => 0u64,
+            };
+            if n == 0u64 {
+                -1i64
+            } else if path.len() == 0u64 {
+                if self.slash_from(slot, 0u64) { -1i64 } else { 0i64 }
+            } else {
+                let c0: u8 = if path.len() == 1u64 { path[0u64] } else { 0u8 };
+                if path.len() == 1u64 && c0 == 46u8 {
+                    if self.slash_from(slot, 0u64) { -1i64 } else { 0i64 }
+                } else if path.len() == 1u64 && c0 == 47u8 {
+                    if self.name_byte(slot, 0u64) == 47u8 && n > 1u64 && !self.slash_from(slot, 1u64) { 1i64 } else { -1i64 }
+                } else if self.prefix_eq(slot, path) && n > path.len() + 1u64 && self.name_byte(slot, path.len()) == 47u8 && !self.slash_from(slot, path.len() + 1u64) {
+                    (path.len() + 1u64) as i64
+                } else {
+                    -1i64
+                }
+            }
+        }
+
+        /// Whether `path` names a directory row of the table — the
+        /// existence half of `dir_count`'s refusal. The root spellings
+        /// (empty, `.`) always name the table's top level, which is
+        /// not a row; `/` is a row like any other spelling here.
+        fn dir_exists(&self, path: &str) -> bool
+            eff() cost(time <= 64 * (self.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.nlens.len() + 1) * (path.len() + 1), mem = 0)
+        {
+            if path.len() == 0u64 {
+                true
+            } else {
+                let dot: bool = if path.len() == 1u64 { path[0u64] == 46u8 } else { false };
+                if dot {
+                    true
+                } else {
+                    let s: i64 = self.slot(path);
+                    if s >= 0i64 { self.is_dir_at(s as u64) } else { false }
+                }
+            }
+        }
+
+        /// The row a path names, or `-1`: the linear scan every query
+        /// starts with. The table is a test's fixture, not a database.
+        /// A removed row (`dead`) is skipped: its name is free again,
+        /// and a later `open_create`/`mkdir` mints a new row for it.
+        fn slot(&self, path: &str) -> i64
+            eff() cost(time <= 64 * (self.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.nlens.len() + 1) * (path.len() + 1), mem = 0)
+        {
+            let n = self.nlens.len();
+            fold (i = 0u64) meas(n - i, LINEAR) inv(i <= n) init by lia {
+                if i < n && !self.dead_at(i) && self.name_eq(i, path) {
+                    done (i as i64);
+                } else if i < n {
+                    next i = i + 1u64;
+                } else {
+                    done -1i64;
+                }
+            }
+        }
+
+        /// The row a descriptor names, or `-1` when it is not a row —
+        /// or is a removed row: an unlink kills the descriptor with the
+        /// name here (see the `dead` column's note on the simplification).
+        fn row_of(&self, fd: i32) -> i64
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let f = fd as i64;
+            if f >= 0i64 && (f as u64) < self.nlens.len() && !self.dead_at(f as u64) { f } else { -1i64 }
+        }
+
+        fn is_dir_at(&self, slot: u64) -> bool
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.dirs.get(slot) {
+                Option::Some(d) => d,
+                Option::None => false,
+            }
+        }
+
+        fn len_at(&self, slot: u64) -> u64
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.lens.get(slot) {
+                Option::Some(n) => n,
+                Option::None => 0u64,
+            }
+        }
+
+        fn off_at(&self, slot: u64) -> u64
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.offs.get(slot) {
+                Option::Some(n) => n,
+                Option::None => 0u64,
+            }
+        }
+
+        fn pos_at(&self, slot: u64) -> u64
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.pos.get(slot) {
+                Option::Some(n) => n,
+                Option::None => 0u64,
+            }
+        }
+
+        fn open_at(&self, slot: u64) -> bool
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.open.get(slot) {
+                Option::Some(b) => b,
+                Option::None => false,
+            }
+        }
+
+        fn w_at(&self, slot: u64) -> bool
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.w.get(slot) {
+                Option::Some(b) => b,
+                Option::None => false,
+            }
+        }
+
+        fn dead_at(&self, slot: u64) -> bool
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.dead.get(slot) {
+                Option::Some(b) => b,
+                Option::None => false,
+            }
+        }
+
+        // Element writes go through a guarded local handle: a field path
+        // would rebuild the enclosing value (D-98), and the guard is on
+        // the handle itself, which is what the solver tracks.
+        fn set_len(&mut self, slot: u64, x: u64)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let lens = &mut self.lens;
+            if slot < lens.len() {
+                lens[slot] = x;
+            }
+        }
+
+        fn set_off(&mut self, slot: u64, x: u64)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let offs = &mut self.offs;
+            if slot < offs.len() {
+                offs[slot] = x;
+            }
+        }
+
+        fn set_pos(&mut self, slot: u64, x: u64)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let pos = &mut self.pos;
+            if slot < pos.len() {
+                pos[slot] = x;
+            }
+        }
+
+        fn set_open(&mut self, slot: u64, x: bool)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let open = &mut self.open;
+            if slot < open.len() {
+                open[slot] = x;
+            }
+        }
+
+        fn set_w(&mut self, slot: u64, x: bool)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let w = &mut self.w;
+            if slot < w.len() {
+                w[slot] = x;
+            }
+        }
+
+        fn set_dead(&mut self, slot: u64)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let dead = &mut self.dead;
+            if slot < dead.len() {
+                dead[slot] = true;
+            }
+        }
+
+        fn set_noff(&mut self, slot: u64, x: u64)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let noffs = &mut self.noffs;
+            if slot < noffs.len() {
+                noffs[slot] = x;
+            }
+        }
+
+        fn set_nlen(&mut self, slot: u64, x: u64)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let nlens = &mut self.nlens;
+            if slot < nlens.len() {
+                nlens[slot] = x;
+            }
+        }
+
+        /// Append a named file that does not exist yet and open it for
+        /// writing: the row `open_create` mints for a new name.
+        fn create(&mut self, path: &str) -> i64
+            eff() cost(time <= 64 * (self.data.len() + self.nlens.len() + 1), work <= 64 * (self.data.len() + self.nlens.len() + 1), mem <= 64 * (self.nlens.len() + 1))
+        {
+            let row = self.nlens.len();
+            let noff = self.ndata.len();
+            let mut k: u64 = 0u64;
+            while k < path.len() {
+                self.ndata.push(path[k]);
+                k = k + 1u64;
+            }
+            self.noffs.push(noff);
+            self.nlens.push(path.len());
+            self.dirs.push(false);
+            self.offs.push(self.data.len());
+            self.lens.push(0u64);
+            self.pos.push(0u64);
+            self.open.push(true);
+            self.w.push(true);
+            self.dead.push(false);
+            row as i64
+        }
+
+        /// Mint a directory row for `path` and answer its row number:
+        /// the row `mkdir_path` adds when the name is free. The table's
+        /// names are flat strings — a `a/b` row does not consult an `a`
+        /// row — so one-step creation here needs no parent walk; the
+        /// facade's `create_dir_all` mints the prefixes itself, in
+        /// order, and each lands as its own row.
+        fn mkdir_row(&mut self, path: &str) -> i64
+            eff() cost(time <= 64 * (path.len() + 1), work <= 64 * (path.len() + 1), mem <= 64 * (self.nlens.len() + 1))
+        {
+            let row = self.nlens.len();
+            let noff = self.ndata.len();
+            let mut k: u64 = 0u64;
+            while k < path.len() {
+                self.ndata.push(path[k]);
+                k = k + 1u64;
+            }
+            self.noffs.push(noff);
+            self.nlens.push(path.len());
+            self.dirs.push(true);
+            self.offs.push(self.data.len());
+            self.lens.push(0u64);
+            self.pos.push(0u64);
+            self.open.push(false);
+            self.w.push(false);
+            self.dead.push(false);
+            row as i64
+        }
     }
 
     impl Fs for Mem {
         fn stat(&self, path: &str) -> StatResult
-            eff() cost(time <= 16, work <= 16, mem = 0)
+            eff() cost(time <= 64 * (self.nlens.len() + 1), work <= 64 * (self.nlens.len() + 1), mem = 0)
         {
-            if path == self.a.name {
-                Result::Ok(Stat {
-                    size: if self.a.is_dir { 0u64 } else { self.a.bytes.len() as u64 },
-                    is_dir: self.a.is_dir,
-                })
+            let s = self.slot(path);
+            if s < 0i64 {
+                Result::Err(FsErr::NotFound)
             } else {
-            if path == self.b.name {
+                let i = s as u64;
+                let isd = self.is_dir_at(i);
+                let n = self.len_at(i);
                 Result::Ok(Stat {
-                    size: if self.b.is_dir { 0u64 } else { self.b.bytes.len() as u64 },
-                    is_dir: self.b.is_dir,
+                    size: if isd { 0u64 } else { n },
+                    is_dir: isd,
                 })
-            } else {
-            if path == self.c.name {
-                Result::Ok(Stat {
-                    size: if self.c.is_dir { 0u64 } else { self.c.bytes.len() as u64 },
-                    is_dir: self.c.is_dir,
-                })
-            } else {
-            if path == self.d.name {
-                Result::Ok(Stat {
-                    size: if self.d.is_dir { 0u64 } else { self.d.bytes.len() as u64 },
-                    is_dir: self.d.is_dir,
-                })
-            } else {
-                                                Result::Err(FsErr::NotFound)
-                                                }
-                                    }
-                        }
             }
         }
 
         fn read_at(&self, path: &str, off: u64) -> ByteResult
-            eff() cost(time <= 24, work <= 24, mem = 0)
+            eff() cost(time <= 64 * (self.nlens.len() + 1), work <= 64 * (self.nlens.len() + 1), mem = 0)
         {
-            if path == self.a.name {
-                if self.a.is_dir {
-                    Result::Err(FsErr::IsDir)
-                } else {
-                    match self.a.bytes.get(off as usize) {
+            let s = self.slot(path);
+            if s < 0i64 {
+                Result::Err(FsErr::NotFound)
+            } else if self.is_dir_at(s as u64) {
+                Result::Err(FsErr::IsDir)
+            } else {
+                let i = s as u64;
+                let n = self.len_at(i);
+                if off < n {
+                    match self.data.get(self.off_at(i) + off) {
                         Option::Some(b) => Result::Ok(b),
                         Option::None => Result::Err(FsErr::Eof),
                     }
-                }
-            } else {
-            if path == self.b.name {
-                if self.b.is_dir {
-                    Result::Err(FsErr::IsDir)
                 } else {
-                    match self.b.bytes.get(off as usize) {
-                        Option::Some(b) => Result::Ok(b),
-                        Option::None => Result::Err(FsErr::Eof),
-                    }
+                    Result::Err(FsErr::Eof)
                 }
+            }
+        }
+
+        // The descriptor surface (D-119 step 2). A descriptor is a row
+        // number; a row has one position and one open flag, so a second
+        // open of the same name rewinds the shared position rather than
+        // minting an independent one — the simplification the table states
+        // honestly. `open_create` truncates the row it names, or mints a
+        // new row for a name the table does not have yet: the table starts
+        // as the test's fixture and then grows the way a real directory
+        // does. Writes append the entry's next image past the store's end
+        // and point the row at it (`write_from`).
+
+        fn open_ro(&mut self, path: &str) -> i32
+            eff() cost(time <= 64 * (self.nlens.len() + 1), work <= 64 * (self.nlens.len() + 1), mem = 0)
+        {
+            let s = self.slot(path);
+            if s < 0i64 || s >= 2147483648i64 {
+                -1i32
             } else {
-            if path == self.c.name {
-                if self.c.is_dir {
-                    Result::Err(FsErr::IsDir)
+                let i = s as u64;
+                self.set_pos(i, 0u64);
+                self.set_open(i, true);
+                self.set_w(i, false);
+                s as i32
+            }
+        }
+
+        fn open_create(&mut self, path: &str) -> i32
+            eff() cost(time <= 64 * (self.data.len() + self.nlens.len() + 1), work <= 64 * (self.data.len() + self.nlens.len() + 1), mem <= 64 * (self.nlens.len() + 1))
+        {
+            let s = self.slot(path);
+            if s >= 2147483648i64 {
+                -1i32
+            } else if s >= 0i64 {
+                if self.is_dir_at(s as u64) {
+                    -1i32
                 } else {
-                    match self.c.bytes.get(off as usize) {
-                        Option::Some(b) => Result::Ok(b),
-                        Option::None => Result::Err(FsErr::Eof),
-                    }
+                    let i = s as u64;
+                    self.set_len(i, 0u64);
+                    self.set_pos(i, 0u64);
+                    self.set_open(i, true);
+                    self.set_w(i, true);
+                    s as i32
                 }
             } else {
-            if path == self.d.name {
-                if self.d.is_dir {
-                    Result::Err(FsErr::IsDir)
+                let r = self.create(path);
+                if r < 2147483648i64 { r as i32 } else { -1i32 }
+            }
+        }
+
+        fn read_into(&mut self, fd: i32, buf: &mut [u8]) -> i64
+            eff() cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem = 0)
+        {
+            let s = self.row_of(fd);
+            if s < 0i64 {
+                -1i64
+            } else {
+                let i = s as u64;
+                if !self.open_at(i) || self.is_dir_at(i) {
+                    -1i64
                 } else {
-                    match self.d.bytes.get(off as usize) {
-                        Option::Some(b) => Result::Ok(b),
-                        Option::None => Result::Err(FsErr::Eof),
-                    }
-                }
-            } else {
-                                                Result::Err(FsErr::NotFound)
-                                                }
-                                    }
+                    let pos = self.pos_at(i);
+                    let base = self.off_at(i);
+                    let elen = self.len_at(i);
+                    let avail = if pos < elen { elen - pos } else { 0u64 };
+                    let count = if avail < buf.len() { avail } else { buf.len() };
+                    fold (k = 0u64) meas(buf.len() - k, LINEAR) inv(k <= buf.len()) init by lia {
+                        if k < buf.len() && k < count {
+                            match self.data.get(base + pos + k) {
+                                Option::Some(v) => { buf[k] = v; }
+                                Option::None => { buf[k] = 0u8; }
+                            }
+                            next k = k + 1u64;
+                        } else {
+                            done 0i64;
                         }
+                    };
+                    self.set_pos(i, pos + count);
+                    count as i64
+                }
+            }
+        }
+
+        fn write_from(&mut self, fd: i32, buf: &[u8]) -> i64
+            eff() cost(time <= 64 * (self.data.len() + buf.len() + 1), work <= 64 * (self.data.len() + buf.len() + 1), mem <= 64 * (self.data.len() + buf.len() + 1))
+        {
+            let s = self.row_of(fd);
+            if s < 0i64 {
+                -1i64
+            } else {
+                let i = s as u64;
+                if !self.open_at(i) || !self.w_at(i) || self.is_dir_at(i) {
+                    -1i64
+                } else {
+                    let pos = self.pos_at(i);
+                    let base = self.off_at(i);
+                    let elen = self.len_at(i);
+                    let blen = buf.len();
+                    let end = pos + blen;
+                    let new_len = if end > elen { end } else { elen };
+                    // Append-only: the entry's next image is written past
+                    // the store's current end — the kept prefix, a zero
+                    // gap up to the position, then the new bytes — and
+                    // the row is pointed at it. Reads below the old water
+                    // line only touch indices < `fresh`, which the pushes
+                    // never move, and the superseded bytes stay as dead
+                    // space no row reads (`lens` bounds every read).
+                    let fresh = self.data.len();
+                    let keep = if pos < elen { pos } else { elen };
+                    let mut k: u64 = 0u64;
+                    while k < keep {
+                        match self.data.get(base + k) {
+                            Option::Some(b) => { self.data.push(b); }
+                            Option::None => { self.data.push(0u8); }
+                        }
+                        k = k + 1u64;
+                    }
+                    while self.data.len() < fresh + pos {
+                        self.data.push(0u8);
+                    }
+                    while self.data.len() < fresh + end {
+                        let idx = self.data.len() - fresh - pos;
+                        let byte: u8 = if idx < buf.len() { buf[idx] } else { 0u8 };
+                        self.data.push(byte);
+                    }
+                    self.set_off(i, fresh);
+                    self.set_len(i, new_len);
+                    self.set_pos(i, end);
+                    blen as i64
+                }
+            }
+        }
+
+        fn close_fd(&mut self, fd: i32) -> i32
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let s = self.row_of(fd);
+            if s < 0i64 {
+                -1i32
+            } else {
+                let i = s as u64;
+                if self.open_at(i) {
+                    self.set_open(i, false);
+                    self.set_w(i, false);
+                    self.set_pos(i, 0u64);
+                    0i32
+                } else {
+                    -1i32
+                }
+            }
+        }
+
+        fn seek_to(&mut self, fd: i32, offset: i64, whence: i32) -> i64
+            eff() cost(time <= 16, work <= 16, mem = 0)
+        {
+            let s = self.row_of(fd);
+            if s < 0i64 {
+                -1i64
+            } else {
+                let i = s as u64;
+                if self.open_at(i) {
+                    let cur = self.pos_at(i) as i64;
+                    let elen = self.len_at(i) as i64;
+                    let target = if whence == 0i32 { offset } else if whence == 1i32 { cur + offset } else if whence == 2i32 { elen + offset } else { -1i64 };
+                    let answer = if target >= 0i64 { target } else { -1i64 };
+                    if target >= 0i64 {
+                        self.set_pos(i, target as u64);
+                    }
+                    answer
+                } else {
+                    -1i64
+                }
+            }
+        }
+
+        fn sync_fd(&mut self, fd: i32) -> i32
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let s = self.row_of(fd);
+            if s >= 0i64 && self.open_at(s as u64) { 0i32 } else { -1i32 }
+        }
+
+        // The path surface (the rest of `std::fs`'s inventory): the same
+        // answers the sys handler gives, over the table. Timestamps do
+        // not exist here — a fixture has no clock — so every stat answers
+        // the `i64` minimum sentinel the facade reads as `modified =
+        // None`.
+
+        fn stat_path(&mut self, path: &str) -> (i32, u64, bool, bool, i64, u64)
+            eff() cost(time <= 64 * (self.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.nlens.len() + 1) * (path.len() + 1), mem = 0)
+        {
+            let s = self.slot(path);
+            if s < 0i64 {
+                (-1i32, 0u64, false, false, i64::MIN, 0u64)
+            } else {
+                let i = s as u64;
+                let isd = self.is_dir_at(i);
+                (0i32, if isd { 0u64 } else { self.len_at(i) }, isd, !isd, i64::MIN, 0u64)
+            }
+        }
+
+        fn stat_fd(&mut self, fd: i32) -> (i32, u64, bool, bool, i64, u64)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let s = self.row_of(fd);
+            if s < 0i64 {
+                (-1i32, 0u64, false, false, i64::MIN, 0u64)
+            } else {
+                let i = s as u64;
+                let isd = self.is_dir_at(i);
+                (0i32, if isd { 0u64 } else { self.len_at(i) }, isd, !isd, i64::MIN, 0u64)
+            }
+        }
+
+        fn unlink_path(&mut self, path: &str) -> i32
+            eff() cost(time <= 64 * (self.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.nlens.len() + 1) * (path.len() + 1), mem = 0)
+        {
+            let s = self.slot(path);
+            if s < 0i64 {
+                -1i32
+            } else if self.is_dir_at(s as u64) {
+                -1i32
+            } else {
+                let i = s as u64;
+                self.set_dead(i);
+                self.set_open(i, false);
+                0i32
+            }
+        }
+
+        fn rename_path(&mut self, from: &str, to: &str) -> i32
+            eff() cost(time <= 64 * (self.nlens.len() + 1) * (from.len() + to.len() + 1), work <= 64 * (self.nlens.len() + 1) * (from.len() + to.len() + 1), mem <= 64 * (to.len() + 1))
+        {
+            let s = self.slot(from);
+            if s < 0i64 {
+                -1i32
+            } else {
+                let i = s as u64;
+                let t = self.slot(to);
+                if t >= 0i64 && (self.is_dir_at(i) || self.is_dir_at(t as u64)) {
+                    -1i32
+                } else {
+                    if t >= 0i64 {
+                        self.set_dead(t as u64);
+                    }
+                    let noff = self.ndata.len();
+                    let mut k: u64 = 0u64;
+                    while k < to.len() {
+                        self.ndata.push(to[k]);
+                        k = k + 1u64;
+                    }
+                    self.set_noff(i, noff);
+                    self.set_nlen(i, to.len());
+                    0i32
+                }
+            }
+        }
+
+        fn mkdir_path(&mut self, path: &str) -> i32
+            eff() cost(time <= 64 * (self.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.nlens.len() + 1) * (path.len() + 1), mem <= 64 * (self.nlens.len() + path.len() + 1))
+        {
+            let s = self.slot(path);
+            if s >= 0i64 {
+                -1i32
+            } else {
+                let r = self.mkdir_row(path);
+                if r < 2147483648i64 { 0i32 } else { -1i32 }
+            }
+        }
+
+        fn dir_count(&mut self, path: &str) -> i32
+            eff() cost(time <= 64 * (self.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.nlens.len() + 1) * (path.len() + 1), mem = 0)
+        {
+            if !self.dir_exists(path) {
+                -1i32
+            } else {
+                let n: u64 = self.nlens.len();
+                let cnt: u64 = fold (i = 0u64, c = 0u64)
+                  meas(n - i, LINEAR) inv(i <= n) init by lia
+                {
+                    if i < n {
+                        if !self.dead_at(i) && self.child_base(i, path) >= 0i64 {
+                            next i = i + 1u64, c = c + 1u64;
+                        } else {
+                            next i = i + 1u64, c = c;
+                        }
+                    } else {
+                        done c;
+                    }
+                };
+                if cnt <= 2147483647u64 { cnt as i32 } else { -1i32 }
+            }
+        }
+
+        fn dir_entry(&mut self, path: &str, idx: u64, buf: &mut [u8]) -> i64
+            eff() cost(time <= 4096 * (self.nlens.len() + 1) * (path.len() + 1) * (buf.len() + 1), work <= 4096 * (self.nlens.len() + 1) * (path.len() + 1) * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+        {
+            let n: u64 = self.nlens.len();
+            let mut row: i64 = -1i64;
+            let mut seen: u64 = 0u64;
+            let mut i: u64 = 0u64;
+            while i < n {
+                if row < 0i64 {
+                    if !self.dead_at(i) && self.child_base(i, path) >= 0i64 {
+                        if seen == idx {
+                            row = i as i64;
+                        } else {
+                            seen = seen + 1u64;
+                        }
+                    }
+                }
+                i = i + 1u64;
+            }
+            if row < 0i64 {
+                -1i64
+            } else {
+                let r: u64 = row as u64;
+                let base: u64 = self.child_base(r, path) as u64;
+                let total: u64 = match self.nlens.get(r) {
+                    Option::Some(x) => x,
+                    Option::None => 0u64,
+                };
+                let blen: u64 = total - base;
+                if blen > buf.len() {
+                    -1i64
+                } else {
+                    let mut j: u64 = 0u64;
+                    while j < blen {
+                        if j < buf.len() {
+                            buf[j] = self.name_byte(r, base + j);
+                        }
+                        j = j + 1u64;
+                    }
+                    blen as i64
+                }
+            }
+        }
+    }
+
+    /// A `Mem` table with a scratch-name supply: `fresh_name` hands out
+    /// `tmp0`, `tmp1`, … — names the table does not have yet — so a test can
+    /// create files under names it invents at run time, the way a real
+    /// scratch directory allows. The names are the whole trick: nothing
+    /// here touches a real directory, and two fresh names from one `TmpDir`
+    /// never collide. Everything else is `Mem`'s, delegated whole.
+    #[derive(Free)]
+    pub struct TmpDir {
+        /// The table the names refer to.
+        pub inner: Mem,
+        /// How many fresh names have been handed out so far.
+        pub counter: u64,
+    }
+
+    impl TmpDir {
+        /// A scratch name that does not exist in the table yet: `tmp0`,
+        /// `tmp1`, in order. The name is only a name until someone creates
+        /// it — `open_create` (or the `std::fs` facade) on a fresh name
+        /// mints the row.
+        fn fresh_name(&mut self) -> own String
+            eff() cost(time <= 32, work <= 32, mem <= 32)
+        {
+            let s = format!("tmp{}", self.counter);
+            self.counter = self.counter + 1u64;
+            s
+        }
+    }
+
+    /// An empty `TmpDir`: a table with no rows and the name counter at
+    /// zero.
+    #[example(r#"use std::sim::fs::tmpdir;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem <= 32)
+{
+  let d = tmpdir();
+  d.free();
+  0
+}
+"#)]
+    pub fn tmpdir() -> TmpDir
+        requires true
+        ensures true
+        eff() cost(time <= 32, work <= 32, mem <= 32)
+    {
+        TmpDir { inner: mem(), counter: 0u64 }
+    }
+
+
+    impl Fs for TmpDir {
+        fn stat(&self, path: &str) -> StatResult
+            eff() cost(time <= 64 * (self.inner.nlens.len() + 1), work <= 64 * (self.inner.nlens.len() + 1), mem = 0)
+        {
+            self.inner.stat(path)
+        }
+
+        fn read_at(&self, path: &str, off: u64) -> ByteResult
+            eff() cost(time <= 64 * (self.inner.nlens.len() + 1), work <= 64 * (self.inner.nlens.len() + 1), mem = 0)
+        {
+            self.inner.read_at(path, off)
+        }
+
+        fn open_ro(&mut self, path: &str) -> i32
+            eff() cost(time <= 64 * (self.inner.nlens.len() + 1), work <= 64 * (self.inner.nlens.len() + 1), mem = 0)
+        {
+            self.inner.open_ro(path)
+        }
+
+        fn open_create(&mut self, path: &str) -> i32
+            eff() cost(time <= 64 * (self.inner.data.len() + self.inner.nlens.len() + 1), work <= 64 * (self.inner.data.len() + self.inner.nlens.len() + 1), mem <= 64 * (self.inner.nlens.len() + 1))
+        {
+            self.inner.open_create(path)
+        }
+
+        fn read_into(&mut self, fd: i32, buf: &mut [u8]) -> i64
+            eff() cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem = 0)
+        {
+            self.inner.read_into(fd, buf)
+        }
+
+        fn write_from(&mut self, fd: i32, buf: &[u8]) -> i64
+            eff() cost(time <= 64 * (self.inner.data.len() + buf.len() + 1), work <= 64 * (self.inner.data.len() + buf.len() + 1), mem <= 64 * (self.inner.data.len() + buf.len() + 1))
+        {
+            self.inner.write_from(fd, buf)
+        }
+
+        fn close_fd(&mut self, fd: i32) -> i32
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            self.inner.close_fd(fd)
+        }
+
+        fn seek_to(&mut self, fd: i32, offset: i64, whence: i32) -> i64
+            eff() cost(time <= 16, work <= 16, mem = 0)
+        {
+            self.inner.seek_to(fd, offset, whence)
+        }
+
+        fn sync_fd(&mut self, fd: i32) -> i32
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            self.inner.sync_fd(fd)
+        }
+
+        fn stat_path(&mut self, path: &str) -> (i32, u64, bool, bool, i64, u64)
+            eff() cost(time <= 64 * (self.inner.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.inner.nlens.len() + 1) * (path.len() + 1), mem = 0)
+        {
+            self.inner.stat_path(path)
+        }
+
+        fn stat_fd(&mut self, fd: i32) -> (i32, u64, bool, bool, i64, u64)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            self.inner.stat_fd(fd)
+        }
+
+        fn unlink_path(&mut self, path: &str) -> i32
+            eff() cost(time <= 64 * (self.inner.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.inner.nlens.len() + 1) * (path.len() + 1), mem = 0)
+        {
+            self.inner.unlink_path(path)
+        }
+
+        fn rename_path(&mut self, from: &str, to: &str) -> i32
+            eff() cost(time <= 64 * (self.inner.nlens.len() + 1) * (from.len() + to.len() + 1), work <= 64 * (self.inner.nlens.len() + 1) * (from.len() + to.len() + 1), mem <= 64 * (to.len() + 1))
+        {
+            self.inner.rename_path(from, to)
+        }
+
+        fn mkdir_path(&mut self, path: &str) -> i32
+            eff() cost(time <= 64 * (self.inner.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.inner.nlens.len() + 1) * (path.len() + 1), mem <= 64 * (self.inner.nlens.len() + path.len() + 1))
+        {
+            self.inner.mkdir_path(path)
+        }
+
+        fn dir_count(&mut self, path: &str) -> i32
+            eff() cost(time <= 64 * (self.inner.nlens.len() + 1) * (path.len() + 1), work <= 64 * (self.inner.nlens.len() + 1) * (path.len() + 1), mem = 0)
+        {
+            self.inner.dir_count(path)
+        }
+
+        fn dir_entry(&mut self, path: &str, idx: u64, buf: &mut [u8]) -> i64
+            eff() cost(time <= 4096 * (self.inner.nlens.len() + 1) * (path.len() + 1) * (buf.len() + 1), work <= 4096 * (self.inner.nlens.len() + 1) * (path.len() + 1) * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+        {
+            self.inner.dir_entry(path, idx, buf)
+        }
+    }
+}
+
+/// Deterministic standard streams (§12.2 `std::io`): a sink a test can
+/// name instead of the process's own descriptors.
+pub mod stdio {
+    /// The standard streams as the facade sees them: descriptor reads and
+    /// writes, answered by the kind's handler. The receiver is `&mut self`
+    /// — the `rand`/`fs` precedent, for the same reason: a provider here
+    /// is stateful (a capture's scripted input is consumed, its output
+    /// accumulates), and the signature is the kind's, uniform over
+    /// instantiations. The sys handler ignores the state — the kernel
+    /// holds the stream position — but answers at the same receiver, so
+    /// the facade is written once for both instantiations.
+    /// `#[provider(stdio)]`: served by `provides(stdio = …)`.
+    ///
+    /// The methods declare `eff(stdio)` — the interface belongs to the
+    /// kind, and the sys handler (`std::sys::stdio`) implements it at
+    /// exactly that effect; a provider discharges less (`eff()`).
+    #[provider(stdio)]
+    pub trait Stdio {
+        /// Read up to `buf.len()` bytes from `fd` into `buf`: the byte
+        /// count (`0` at end of input), or `-1` on error.
+        fn read_from(&mut self, fd: i32, buf: &mut [u8]) -> i64
+            eff(stdio) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// Write `buf` to `fd`: the byte count written (possibly short),
+        /// or `-1` on error.
+        fn write_to(&mut self, fd: i32, buf: &[u8]) -> i64
+            eff(stdio) cost(time <= 32, work <= 32, mem <= 32);
+    }
+
+    /// A stream that goes nowhere: writes count every byte and keep
+    /// none, reads answer end-of-input at once. This is the stdio a test
+    /// names when the question is control flow ("did the write loop
+    /// finish, how many bytes did it claim to write") rather than the
+    /// bytes themselves — for the bytes, `Capture` below. (Both sit on
+    /// the `&mut self` receiver the trait now declares; `Sink` simply
+    /// has no state to advance.)
+    pub struct Sink {}
+
+    impl Stdio for Sink {
+        fn read_from(&mut self, fd: i32, buf: &mut [u8]) -> i64
+            eff() cost(time <= 2, work <= 2, mem = 0)
+        {
+            0i64
+        }
+
+        fn write_to(&mut self, fd: i32, buf: &[u8]) -> i64
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            buf.len() as i64
+        }
+    }
+
+    /// The sink, as a function so a caller need not name the type.
+    #[example(r#"use std::io::stdin;
+use std::sim::stdio::sink;
+
+pub fn main() -> i64
+  provides(stdio = std::sim::stdio::Sink)
+  eff(stdio) cost(time <= 128, work <= 128, mem <= 64)
+{
+  let mut s = sink();
+  let inp = stdin();
+  let mut buf: own ByteBuf[4] = ByteBuf::new();
+  let mut i: u64 = 0u64;
+  while i < 4u64 {
+    match buf.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+    i = i + 1u64;
+  }
+  let view = buf.as_mut_bytes();
+  let code = match inp.read(view, &mut s) {
+    Result::Ok(n) => { if n == 0u64 { 0i64 } else { 1i64 } }
+    Result::Err(_) => 2i64,
+  };
+  buf.free();
+  code
+}"#)]
+    pub fn sink() -> Sink
+        requires true
+        ensures true
+        eff() cost(time <= 1, work <= 1, mem = 0)
+    {
+        Sink {}
+    }
+
+    /// A stream that remembers: reads serve the scripted input in order,
+    /// writes accumulate into the captured output, which the test then
+    /// asserts on (`written_len`/`written_byte`/`output_is` below). This
+    /// is the recording provider `Sink`'s doc comment said was waiting on
+    /// mutable state; the trait's `&mut self` receiver (the `rand`/`fs`
+    /// precedent) is what made the state ordinary fields.
+    ///
+    /// Two honest boundaries, stated here rather than discovered by a
+    /// failing assertion:
+    ///
+    /// * stdout and stderr merge into one buffer, in call order. One
+    ///   provider serves the kind; a test that must tell the streams
+    ///   apart asserts on the merged order, which is the order the
+    ///   program actually wrote in.
+    /// * The `print!`/`println!`/`eprint!`/`eprintln!` macros lower to
+    ///   this trait's `write_to` (descriptor 1 or 2) whenever an
+    ///   elaborated provider value is in scope — the `&Cap[stdio]`
+    ///   parameter under `provides(stdio = …)`, or a provider value held
+    ///   locally. Only a program with no reachable provider value (the
+    ///   sys instantiation's sealed token) takes the builtin write.
+    ///   A print inside a library function that holds no provider
+    ///   binding still takes the builtin — such a function cannot name
+    ///   `eff(stdio)` without a reachable `&Cap`, so in practice the
+    ///   macro's write follows the same reachability as the effect.
+    #[derive(Free)]
+    pub struct Capture {
+        /// The scripted input, served in order from descriptor 0.
+        pub input: own Vec[u8],
+        /// How much of `input` reads have consumed.
+        pub pos: u64,
+        /// Everything written to descriptors 1 and 2, in call order.
+        pub written: own Vec[u8],
+    }
+
+    impl Capture {
+        /// Bytes captured so far.
+        fn written_len(&self) -> u64
+            eff() cost(time <= 2, work <= 2, mem = 0)
+        {
+            self.written.len()
+        }
+
+        /// The byte at `i` of the captured output; `0` past the end (the
+        /// `None` arm of `Vec::get` — assert `written_len` first, as the
+        /// `Vec::get` examples everywhere in this library do).
+        fn written_byte(&self, i: u64) -> u8
+            eff() cost(time <= 4, work <= 4, mem = 0)
+        {
+            match self.written.get(i) {
+                Option::Some(b) => b,
+                Option::None => 0u8,
+            }
+        }
+
+        /// Whether the captured output is exactly `expect`, byte for byte.
+        /// A `fold`: the index is a loop variable, and only the fold's
+        /// measure/invariant puts `expect[i]` inside the supported
+        /// fragment (D-01.6) — a `while` over the slice length is refused.
+        fn output_is(&self, expect: &[u8]) -> bool
+            eff() cost(time <= 64 * (expect.len() + 1), work <= 64 * (expect.len() + 1), mem = 0)
+        {
+            fold (i = 0u64, eq = self.written.len() == expect.len())
+              meas(expect.len() - i, LINEAR) inv(i <= expect.len()) init by lia
+            {
+                if i < expect.len() {
+                    match self.written.get(i) {
+                        Option::Some(b) => {
+                            next i = i + 1u64,
+                                 eq = eq && b == expect[i];
+                        }
+                        Option::None => {
+                            next i = i + 1u64,
+                                 eq = false;
+                        }
+                    }
+                } else { done eq; }
+            }
+        }
+    }
+
+    impl Stdio for Capture {
+        fn read_from(&mut self, fd: i32, buf: &mut [u8]) -> i64
+            eff() cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem = 0)
+        {
+            if fd == 0i32 {
+                let pos = self.pos;
+                let ilen = self.input.len();
+                let avail = if pos < ilen { ilen - pos } else { 0u64 };
+                let count = if avail < buf.len() { avail } else { buf.len() };
+                fold (i = 0u64) meas(buf.len() - i, LINEAR) inv(i <= buf.len()) init by lia {
+                    if i < buf.len() && i < count {
+                        match self.input.get(pos + i) {
+                            Option::Some(v) => { buf[i] = v; }
+                            Option::None => { buf[i] = 0u8; }
+                        }
+                        next i = i + 1u64;
+                    } else {
+                        done 0i64;
+                    }
+                };
+                self.pos = pos + count;
+                count as i64
+            } else {
+                -1i64
+            }
+        }
+
+        fn write_to(&mut self, fd: i32, buf: &[u8]) -> i64
+            eff() cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+        {
+            if fd == 1i32 || fd == 2i32 {
+                // Append by rebuild — the `Mem::write_from` shape verbatim
+                // (prefix, then the new bytes, then clear + push back): a
+                // `while` over a slice length with a loop-variable index
+                // sits outside the solver's fragment (D-01.6), and this
+                // spelling is the one the checker already accepts.
+                let start = self.written.len();
+                let blen = buf.len();
+                let mut tmp: own Vec[u8] = Vec::new();
+                let mut j: u64 = 0u64;
+                while j < start {
+                    match self.written.get(j) {
+                        Option::Some(b) => { tmp.push(b); }
+                        Option::None => { tmp.push(0u8); }
+                    }
+                    j = j + 1u64;
+                }
+                while tmp.len() < start + blen {
+                    let idx = tmp.len() - start;
+                    let byte: u8 = if idx < buf.len() { buf[idx] } else { 0u8 };
+                    tmp.push(byte);
+                }
+                let tbound = tmp.len();
+                self.written.clear();
+                let mut t: u64 = 0u64;
+                while t < tbound {
+                    match tmp.get(t) {
+                        Option::Some(b) => { self.written.push(b); }
+                        Option::None => { self.written.push(0u8); }
+                    }
+                    t = t + 1u64;
+                }
+                tmp.free();
+                blen as i64
+            } else {
+                -1i64
+            }
+        }
+    }
+
+    /// An empty capture: reads answer end-of-input at once, writes
+    /// accumulate from nothing.
+    #[example(r#"use std::io::stdout;
+use std::sim::stdio::capture;
+
+pub fn main() -> i64
+  provides(stdio = std::sim::stdio::Capture)
+  eff(stdio) cost(time <= 512, work <= 512, mem <= 256)
+{
+  let mut cap = capture();
+  let out = stdout();
+  let mut b: own ByteBuf[2] = ByteBuf::new();
+  match b.try_push(111u8) { Ok(_) => {} Err(_) => {} }
+  match b.try_push(107u8) { Ok(_) => {} Err(_) => {} }
+  let w = match out.write_all(b.as_bytes(), &mut cap) {
+    Result::Ok(_) => 1u64,
+    Result::Err(_) => 0u64,
+  };
+  b.free();
+  let ok = w == 1u64 && cap.written_len() == 2u64 && cap.written_byte(0u64) == 111u8 && cap.written_byte(1u64) == 107u8;
+  cap.free();
+  if ok { 0i64 } else { 1i64 }
+}
+"#)]
+    pub fn capture() -> Capture
+        requires true
+        ensures true
+        eff() cost(time <= 4, work <= 4, mem <= 16)
+    {
+        Capture { input: Vec::new(), pos: 0u64, written: Vec::new() }
+    }
+
+    /// A capture that serves `input` on descriptor 0 before answering
+    /// EOF: the bytes are copied, the caller's slice is not retained.
+    #[example(r#"use std::io::stdin;
+use std::sim::stdio::capture_with;
+
+pub fn main() -> i64
+  provides(stdio = std::sim::stdio::Capture)
+  eff(stdio) cost(time <= 512, work <= 512, mem <= 256)
+{
+  let mut script: own ByteBuf[2] = ByteBuf::new();
+  match script.try_push(97u8) { Ok(_) => {} Err(_) => {} }
+  match script.try_push(98u8) { Ok(_) => {} Err(_) => {} }
+  let mut cap = capture_with(script.as_bytes());
+  script.free();
+  let inp = stdin();
+  let mut b: own ByteBuf[2] = ByteBuf::new();
+  match b.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+  match b.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+  let v = b.as_mut_bytes();
+  let n = match inp.read(v, &mut cap) {
+    Result::Ok(n) => n,
+    Result::Err(_) => 99u64,
+  };
+  let content_ok = if b.len() >= 2u64 {
+    let view = b.as_bytes();
+    view.len() == 2u64 && view[0] == 97u8 && view[1] == 98u8
+  } else { false };
+  b.free();
+  cap.free();
+  if n == 2u64 && content_ok { 0i64 } else { 1i64 }
+}
+"#)]
+    pub fn capture_with(input: &[u8]) -> Capture
+        requires true
+        ensures true
+        eff() cost(time <= 64 * (input.len() + 1), work <= 64 * (input.len() + 1), mem <= 64 * (input.len() + 1))
+    {
+        let mut c = Capture { input: Vec::new(), pos: 0u64, written: Vec::new() };
+        fold (i = 0u64) meas(input.len() - i, LINEAR) inv(i <= input.len()) init by lia {
+            if i < input.len() {
+                c.input.push(input[i]);
+                next i = i + 1u64;
+            } else {
+                done 0u64;
+            }
+        };
+        c
+    }
+}
+
+/// Deterministic datagrams (SPEC §12.2 `std::net`): a network a test can
+/// name. The fifth provider kind (clock, rand, fs, stdio, net): the
+/// trait `Net` below is the surface the `std::net` facade crosses in
+/// both instantiations, the sys handler of `std::sys::net` implements
+/// it over POSIX datagram binds in the default one, and `Loopback`
+/// answers here from flat tables — bound sockets as rows, datagrams as
+/// rows in a byte store, delivery by address match. Nothing here can
+/// block: a receive with nothing queued refuses (script the arrival
+/// with `add_datagram`, or send first and receive after — single
+/// thread, in order, the way a test reads), which is the deterministic
+/// shape a test wants and the one place the sim honestly differs from
+/// the kernel.
+pub mod net {
+    /// The datagram surface of the kind: descriptor numbers and byte
+    /// counts, `-1` on refusal — the `fs` substrate's shape, for the
+    /// same reason (numbers cross both instantiations unchanged).
+    /// IPv4 only: `ip` travels packed `a<<24 | b<<16 | c<<8 | d`, the
+    /// port in host order; IPv6 addresses are the facade's `Failed`
+    /// before the trait is ever asked (the adapter's capability table
+    /// in `std::net` says so). The receiver is `&mut self`: queues
+    /// advance when datagrams move, so the facade carries
+    /// `&mut Cap[net]` — the `fs`/`rand` precedent.
+    #[provider(net)]
+    pub trait Net {
+        /// Bind a UDP socket to `(ip, port)`: a descriptor, or `-1`.
+        fn udp_bind(&mut self, ip: u32, port: u16) -> i32
+            eff(net) cost(time <= 32, work <= 32, mem <= 32);
+
+        /// Send `data` from socket `fd` to `(ip, port)`: the count sent
+        /// (possibly short), or `-1`.
+        fn udp_send(&mut self, fd: i32, ip: u32, port: u16, data: &[u8]) -> i64
+            eff(net) cost(time <= 64 * (data.len() + 1), work <= 64 * (data.len() + 1), mem <= 64 * (data.len() + 1));
+
+        /// Receive one datagram on socket `fd` into `buf`:
+        /// `(count, src_ip, src_port)`; count `-1` refuses (no datagram
+        /// queued for this socket, or it is not open). A datagram longer
+        /// than `buf` is truncated to `buf` and the rest is lost —
+        /// `recvfrom`'s behaviour, and the facade's `RecvMeta` says so.
+        fn udp_recv(&mut self, fd: i32, buf: &mut [u8]) -> (i64, u32, u16)
+            eff(net) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1));
+
+        /// Close socket `fd`: `0`, or `-1`.
+        fn udp_close(&mut self, fd: i32) -> i32
+            eff(net) cost(time <= 32, work <= 32, mem <= 32);
+    }
+
+    /// An in-memory datagram network.
+    ///
+    /// Bound sockets are rows (`sips`/`sports`/`sopen`); datagrams are
+    /// rows in the flat byte store (`data` with per-row `offs`/`lens`
+    /// and the destination/source addresses they were sent between),
+    /// consumed oldest-first per destination address. The stated
+    /// simplifications, against the kernel: a second bind of the same
+    /// address is allowed here and refused there (`EADDRINUSE`) — a
+    /// test must not lean on either; a datagram sent to an address
+    /// nobody bound is recorded and dropped, and the send still
+    /// answers its length, as a send into an unbound loopback port
+    /// does; and nothing blocks (see the module note).
+    ///
+    /// No `#[example]` on the type: the executing forms are the
+    /// `loopback()` examples below and the
+    /// `bind_execution` regressions over `std::net`.
+    #[derive(Free)]
+    pub struct Loopback {
+        /// Per bound socket: its IPv4 address, packed.
+        pub sips: own Vec[u32],
+        /// Per bound socket: its port.
+        pub sports: own Vec[u16],
+        /// Per bound socket: whether it is still open.
+        pub sopen: own Vec[bool],
+        /// The byte store: datagram `i` is
+        /// `data[offs[i] .. offs[i] + lens[i]]`.
+        pub data: own Vec[u8],
+        /// Per datagram: the destination IPv4 address it was sent to.
+        pub dstip: own Vec[u32],
+        /// Per datagram: the destination port.
+        pub dstport: own Vec[u16],
+        /// Per datagram: the source IPv4 address it was sent from.
+        pub srcip: own Vec[u32],
+        /// Per datagram: the source port.
+        pub srcport: own Vec[u16],
+        /// Per datagram: where its bytes start in `data`.
+        pub offs: own Vec[u64],
+        /// Per datagram: how many bytes it carries. All per-datagram
+        /// columns have this length.
+        pub lens: own Vec[u64],
+        /// Per datagram: whether a receive has consumed it.
+        pub used: own Vec[bool],
+    }
+
+    /// An empty datagram network: no sockets bound, nothing in flight.
+    #[example(r#"use std::sim::net::Net;
+use std::sim::net::loopback;
+
+pub fn main() -> i64
+  provides(net = std::sim::net::Loopback)
+  eff(net) cost(time <= 64, work <= 64, mem <= 32)
+{
+  let mut l = loopback();
+  let fd = l.udp_bind(2130706433u32, 8080u16);
+  l.free();
+  if fd == 0i32 { 0 } else { 1 }
+}"#)]
+    pub fn loopback() -> Loopback
+        requires true
+        ensures true
+        eff() cost(time <= 16, work <= 16, mem <= 32)
+    {
+        Loopback {
+            sips: Vec::new(), sports: Vec::new(), sopen: Vec::new(),
+            data: Vec::new(), dstip: Vec::new(), dstport: Vec::new(),
+            srcip: Vec::new(), srcport: Vec::new(), offs: Vec::new(),
+            lens: Vec::new(), used: Vec::new(),
+        }
+    }
+
+
+    /// The row operations the trait methods and the test-facing queries
+    /// are written in terms of (the `Mem` pattern: helpers on the type,
+    /// so the spliced `impl Net for Loopback` carries its callees).
+    impl Loopback {
+        /// The socket row a descriptor names, or `-1` when it is not an
+        /// open bound socket.
+        fn socket_row(&self, fd: i32) -> i64
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let f = fd as i64;
+            if f >= 0i64 && (f as u64) < self.sips.len() {
+                let i = f as u64;
+                match self.sopen.get(i) {
+                    Option::Some(true) => f,
+                    _ => -1i64,
+                }
+            } else {
+                -1i64
+            }
+        }
+
+        fn set_open(&mut self, slot: u64, x: bool)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let sopen = &mut self.sopen;
+            if slot < sopen.len() {
+                sopen[slot] = x;
+            }
+        }
+
+        fn set_used(&mut self, slot: u64)
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let used = &mut self.used;
+            if slot < used.len() {
+                used[slot] = true;
+            }
+        }
+
+        /// Append one datagram row: bytes copied into the store, the
+        /// addresses it travels between recorded whole — the row both
+        /// delivery and the test-facing queries read.
+        fn append_datagram(&mut self, dst_ip: u32, dst_port: u16, src_ip: u32, src_port: u16, data: &[u8])
+            eff() cost(time <= 64 * (data.len() + 1), work <= 64 * (data.len() + 1), mem <= 64 * (data.len() + 1))
+        {
+            let off = self.data.len();
+            let mut k: u64 = 0u64;
+            while k < data.len() {
+                self.data.push(data[k]);
+                k = k + 1u64;
+            }
+            self.dstip.push(dst_ip);
+            self.dstport.push(dst_port);
+            self.srcip.push(src_ip);
+            self.srcport.push(src_port);
+            self.offs.push(off);
+            self.lens.push(data.len());
+            self.used.push(false);
+        }
+
+        /// Script an arrival: a datagram from `(src_ip, src_port)` to
+        /// `(dst_ip, dst_port)` is queued before any socket binds or
+        /// sends — the deterministic stand-in for "the packet was
+        /// already on its way when the test started". The next receive
+        /// on a socket bound to the destination address takes it,
+        /// oldest first.
+        fn add_datagram(&mut self, dst_ip: u32, dst_port: u16, src_ip: u32, src_port: u16, data: &[u8])
+            eff() cost(time <= 64 * (data.len() + 1), work <= 64 * (data.len() + 1), mem <= 64 * (data.len() + 1))
+        {
+            self.append_datagram(dst_ip, dst_port, src_ip, src_port, data);
+        }
+
+        /// How many datagrams have ever been sent or scripted here.
+        fn datagram_count(&self) -> u64
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            self.lens.len()
+        }
+
+        /// The oldest queued datagram addressed to `(want_ip,
+        /// want_port)`, or `lens.len()` when none is queued — the
+        /// `slot` shape: the first match exits the scan.
+        fn find_row(&self, want_ip: u32, want_port: u16) -> u64
+            eff() cost(time <= 64 * (self.lens.len() + 1), work <= 64 * (self.lens.len() + 1), mem = 0)
+        {
+            let nrows = self.lens.len();
+            fold (q = 0u64) meas(nrows - q, LINEAR) inv(q <= nrows) init by lia {
+                if q < nrows && !self.used_at(q) && self.dstip_at(q) == want_ip && self.dstport_at(q) == want_port {
+                    done q;
+                } else if q < nrows {
+                    next q = q + 1u64;
+                } else {
+                    done nrows;
+                }
+            }
+        }
+
+
+        /// Whether datagram `i` was already received (`true` out of range).
+        fn used_at(&self, i: u64) -> bool
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.used.get(i) {
+                Option::Some(u) => u,
+                Option::None => true,
+            }
+        }
+
+        /// The destination address datagram `i` was queued for.
+        fn dstip_at(&self, i: u64) -> u32
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.dstip.get(i) {
+                Option::Some(x) => x,
+                Option::None => 0u32,
+            }
+        }
+
+        /// The destination port datagram `i` was queued for.
+        fn dstport_at(&self, i: u64) -> u16
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.dstport.get(i) {
+                Option::Some(x) => x,
+                Option::None => 0u16,
+            }
+        }
+
+        /// How many bytes datagram `i` carries (`0` past the last row).
+        fn datagram_len(&self, i: u64) -> u64
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.lens.get(i) {
+                Option::Some(n) => n,
+                Option::None => 0u64,
+            }
+        }
+
+        /// Byte `k` of datagram `i` (`0` outside the row).
+        fn datagram_byte(&self, i: u64, k: u64) -> u8
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let off = match self.offs.get(i) {
+                Option::Some(n) => n,
+                Option::None => 0u64,
+            };
+            let n = self.datagram_len(i);
+            if k < n {
+                match self.data.get(off + k) {
+                    Option::Some(b) => b,
+                    Option::None => 0u8,
+                }
+            } else {
+                0u8
+            }
+        }
+
+        fn datagram_src_ip(&self, i: u64) -> u32
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.srcip.get(i) {
+                Option::Some(x) => x,
+                Option::None => 0u32,
+            }
+        }
+
+        fn datagram_dst_ip(&self, i: u64) -> u32
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.dstip.get(i) {
+                Option::Some(x) => x,
+                Option::None => 0u32,
+            }
+        }
+
+        fn datagram_src_port(&self, i: u64) -> u16
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.srcport.get(i) {
+                Option::Some(x) => x,
+                Option::None => 0u16,
+            }
+        }
+
+        fn datagram_dst_port(&self, i: u64) -> u16
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            match self.dstport.get(i) {
+                Option::Some(x) => x,
+                Option::None => 0u16,
+            }
+        }
+    }
+
+    impl Net for Loopback {
+        fn udp_bind(&mut self, ip: u32, port: u16) -> i32
+            eff() cost(time <= 8, work <= 8, mem <= 32)
+        {
+            let row = self.sips.len();
+            self.sips.push(ip);
+            self.sports.push(port);
+            self.sopen.push(true);
+            if row < 2147483648u64 { row as i32 } else { -1i32 }
+        }
+
+        fn udp_send(&mut self, fd: i32, ip: u32, port: u16, data: &[u8]) -> i64
+            eff() cost(time <= 64 * (data.len() + 1), work <= 64 * (data.len() + 1), mem <= 64 * (data.len() + 1))
+        {
+            let s = self.socket_row(fd);
+            if s < 0i64 {
+                -1i64
+            } else {
+                let i = s as u64;
+                let src_ip = match self.sips.get(i) {
+                    Option::Some(x) => x,
+                    Option::None => 0u32,
+                };
+                let src_port = match self.sports.get(i) {
+                    Option::Some(x) => x,
+                    Option::None => 0u16,
+                };
+                self.append_datagram(ip, port, src_ip, src_port, data);
+                data.len() as i64
+            }
+        }
+
+        fn udp_recv(&mut self, fd: i32, buf: &mut [u8]) -> (i64, u32, u16)
+            eff() cost(time <= 64 * (buf.len() + self.lens.len() + 1), work <= 64 * (buf.len() + self.lens.len() + 1), mem = 0)
+        {
+            let s = self.socket_row(fd);
+            if s < 0i64 {
+                (-1i64, 0u32, 0u16)
+            } else {
+                let i = s as u64;
+                let want_ip = match self.sips.get(i) {
+                    Option::Some(x) => x,
+                    Option::None => 0u32,
+                };
+                let want_port = match self.sports.get(i) {
+                    Option::Some(x) => x,
+                    Option::None => 0u16,
+                };
+                let found_row = self.find_row(want_ip, want_port);
+                if found_row < self.lens.len() {
+                    let off = match self.offs.get(found_row) {
+                        Option::Some(x) => x,
+                        Option::None => 0u64,
+                    };
+                    let dlen = self.datagram_len(found_row);
+                    let count = if dlen < buf.len() { dlen } else { buf.len() };
+                    let sip = match self.srcip.get(found_row) {
+                        Option::Some(x) => x,
+                        Option::None => 0u32,
+                    };
+                    let sport = match self.srcport.get(found_row) {
+                        Option::Some(x) => x,
+                        Option::None => 0u16,
+                    };
+                    self.set_used(found_row);
+                    fold (k = 0u64) meas(count - k, LINEAR) inv(k <= count) init by lia {
+                        if k < count && k < buf.len() {
+                            match self.data.get(off + k) {
+                                Option::Some(v) => { buf[k] = v; }
+                                Option::None => { buf[k] = 0u8; }
+                            }
+                            next k = k + 1u64;
+                        } else {
+                            done (count as i64, sip, sport);
+                        }
+                    }
+                } else {
+                    (-1i64, 0u32, 0u16)
+                }
+            }
+        }
+
+        fn udp_close(&mut self, fd: i32) -> i32
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let s = self.socket_row(fd);
+            if s < 0i64 {
+                -1i32
+            } else {
+                self.set_open(s as u64, false);
+                0i32
             }
         }
     }

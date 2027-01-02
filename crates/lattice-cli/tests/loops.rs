@@ -15,7 +15,7 @@ use std::process::{Command, Output};
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
 
 fn lat(args: &[&str]) -> Output {
-    Command::new(BIN).args(args).output().expect("run lat")
+    lattice_tool::driver::with_driver(BIN, |d| d.run(args, &[], None).into_output())
 }
 
 fn stdout(o: &Output) -> String {
@@ -316,6 +316,144 @@ pub fn f(k: u64) -> u64
 "#;
     assert_eq!(run("d64_while", src, "f", &["0"]), "0");
     assert_eq!(run("d64_while", src, "f", &["3"]), "3");
+}
+
+/// D-125: a `while` whose condition short-circuits (`&&`, `||`, a nested
+/// pair, an if-expression arm) splits the loop-head region while the
+/// condition is lowered. The head branch must leave from the region the
+/// condition ended in, or it overwrites the short-circuit branch: the body
+/// then never runs on the VM and the native leg emits a phi with no entry
+/// edge. The carried locals advance at different rates so a body skipped
+/// (or run the wrong number of times) shows up as a wrong number, and the
+/// exit test that ends the loop is the *second* conjunct in one case and
+/// the first in another.
+#[test]
+fn a_while_with_a_short_circuit_condition_runs() {
+    let and_src = r#"
+pub fn f() -> i64
+  eff() cost(time <= 1000000, work <= 1000000, mem <= 100000)
+{
+  let mut i: u64 = 0u64;
+  let mut acc: i64 = 0i64;
+  while acc < 3i64 && i < 10u64 {
+    acc = acc + 1i64;
+    i = i + 2u64;
+  }
+  acc * 100i64 + (i as i64)
+}
+"#;
+    // Ends on the first conjunct: acc = 3, i = 6.
+    assert_eq!(run("d125_and", and_src, "f", &[]), "306");
+
+    let or_src = r#"
+pub fn f() -> i64
+  eff() cost(time <= 1000000, work <= 1000000, mem <= 100000)
+{
+  let mut i: u64 = 0u64;
+  let mut acc: i64 = 0i64;
+  while i < 3u64 || acc < 2i64 {
+    acc = acc + 1i64;
+    i = i + 1u64;
+  }
+  acc * 100i64 + (i as i64)
+}
+"#;
+    assert_eq!(run("d125_or", or_src, "f", &[]), "303");
+
+    let nested_src = r#"
+pub fn f() -> i64
+  eff() cost(time <= 1000000, work <= 1000000, mem <= 100000)
+{
+  let mut i: u64 = 0u64;
+  let mut acc: i64 = 0i64;
+  while i < 10u64 && (acc < 100i64 && i < 5u64) {
+    acc = acc + 1i64;
+    i = i + 1u64;
+  }
+  acc * 100i64 + (i as i64)
+}
+"#;
+    assert_eq!(run("d125_nested", nested_src, "f", &[]), "505");
+
+    let slot_src = r#"
+pub fn s(n: u64) -> u64
+  eff() cost(time <= 4 * (n + 1), work <= 4 * (n + 1), mem = 0)
+{
+  let mut i: u64 = 0;
+  while (i < n) && (n > 0) with (i = 0) meas (n - i, i) inv (i <= n) {
+    i = i + 1;
+  }
+  i
+}
+"#;
+    assert_eq!(run("d125_slot", slot_src, "s", &["3"]), "3");
+    assert_eq!(run("d125_slot", slot_src, "s", &["0"]), "0");
+}
+
+/// Build `src` (a zero-argument `main`) for the native leg and return its
+/// exit status. A native exit status is eight bits, so callers keep the
+/// expected value inside 0..256 and compare it exactly.
+fn native_main(name: &str, src: &str) -> i64 {
+    let p = scratch(name, src);
+    let exe = p.with_extension("native");
+    let o = lat(&[
+        "build",
+        p.to_str().unwrap(),
+        "--target",
+        "llvm",
+        "-o",
+        exe.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&o),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    Command::new(exe)
+        .status()
+        .expect("run native program")
+        .code()
+        .map(|c| c as i64)
+        .unwrap_or(-1)
+}
+
+/// D-125, native leg: the same short-circuit conditions on the second
+/// executor. Pre-fix the native build was *rejected* (invalid IR: the head
+/// phi had no entry edge), so a green build plus the right answer is the
+/// regression.
+#[test]
+fn a_while_with_a_short_circuit_condition_agrees_on_both_legs() {
+    let and_src = r#"
+pub fn main() -> i64
+  eff() cost(time <= 1000000, work <= 1000000, mem <= 100000)
+{
+  let mut i: u64 = 0u64;
+  let mut acc: i64 = 0i64;
+  while i < 10u64 && acc < 100i64 {
+    acc = acc + 1i64;
+    i = i + 1u64;
+  }
+  acc * 16i64 + (i as i64)
+}
+"#;
+    assert_eq!(native_main("d125_and_native", and_src), 170);
+
+    let or_src = r#"
+pub fn main() -> i64
+  eff() cost(time <= 1000000, work <= 1000000, mem <= 100000)
+{
+  let mut i: u64 = 0u64;
+  let mut acc: i64 = 0i64;
+  while i < 3u64 || acc < 2i64 {
+    acc = acc + 1i64;
+    i = i + 1u64;
+  }
+  acc * 16i64 + (i as i64)
+}
+"#;
+    assert_eq!(native_main("d125_or_native", or_src), 51);
 }
 
 /// The same for `for`, including the loop's own `with (…)` slots: the carried

@@ -17,10 +17,7 @@ fn corpus_dir() -> PathBuf {
 
 /// First diagnostic as `CODE` / `CODE:subcode`, or `clean`.
 fn first_code(path: &Path) -> String {
-    let out = Command::new(BIN)
-        .args(["check", path.to_str().unwrap(), "--json"])
-        .output()
-        .expect("run lat check");
+    let out = lattice_tool::driver::with_driver(BIN, |d| d.run(&["check", path.to_str().unwrap(), "--json"], &[], None).into_output());
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     // `--json` prints an array of diagnostics; an empty array means accepted.
     if !text.contains("\"code\":") {

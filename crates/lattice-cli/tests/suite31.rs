@@ -17,7 +17,7 @@ use std::process::{Command, Output};
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
 
 fn lat(args: &[&str]) -> Output {
-    Command::new(BIN).args(args).output().expect("run lat")
+    lattice_tool::driver::with_driver(BIN, |d| d.run(args, &[], None).into_output())
 }
 
 fn stdout(o: &Output) -> String {
@@ -92,9 +92,9 @@ fn the_suite_31_table_holds() {
         Row {
             file: "c_macro_expr.lat",
             args: &[],
-            exit: 1,
-            want: "E1003/UNEXPANDED",
-            why: "an expression-level invocation is recognised but not expanded (D-25)",
+            exit: 0,
+            want: "",
+            why: "an expression-level invocation expands (§3.4, D-25 closed)",
         },
         // §2.1 — soft keywords as ordinary names.
         Row {

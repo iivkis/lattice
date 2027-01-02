@@ -2,8 +2,10 @@
 //!
 //! Macros are a *front-end convenience*: expansion is bounded (depth 64, token
 //! and node budgets), hygienic for introduced binders, and may not touch the
-//! filesystem, environment or network. An unexpanded invocation that reaches
-//! lowering is rejected (`E1004/UNEXPANDED`), never guessed at.
+//! filesystem, environment or network. Item invocations expand here; an
+//! expression invocation is expanded by lowering through `expand_tokens`
+//! and re-parsed with the expression grammar (D-25) — an invocation that
+//! cannot be expanded is rejected with the macro subcodes, never guessed at.
 
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{Item, ItemKind, MacroDecl, TokenTree};
@@ -69,7 +71,7 @@ impl MacroTable {
     }
 
     /// Expand one invocation to the token stream of its body.
-    fn expand_tokens(
+    pub(crate) fn expand_tokens(
         &self,
         name: &str,
         args: &[TokenTree],
@@ -329,19 +331,19 @@ fn match_seq(pat: &[TokenTree], input: &[TokenTree], binds: &mut Bindings) -> bo
     let after = &pat[idx + used..];
 
     let mut prefix = binds.clone();
-    let Some(mut pos) = match_fixed_consumed(before, input, &mut prefix) else {
+    let Some(mut pos) = match_fixed_consumed(before, input, &mut prefix, false) else {
         return false;
     };
     let mut slices: Vec<&[TokenTree]> = Vec::new();
     loop {
         // Can the fixed tail cover exactly the rest, with the repetitions bound?
         let mut probe = prefix.clone();
-        let tail_fits = matches!(match_fixed_consumed(after, &input[pos..], &mut probe), Some(n) if n == input.len() - pos);
+        let tail_fits = matches!(match_fixed_consumed(after, &input[pos..], &mut probe, false), Some(n) if n == input.len() - pos);
         if tail_fits {
             let mut all = prefix.clone();
             let mut ok = true;
             for slice in &slices {
-                match match_fixed_consumed(rep.body, slice, &mut all) {
+                match match_fixed_consumed(rep.body, slice, &mut all, false) {
                     Some(m) if m == slice.len() => {}
                     _ => {
                         ok = false;
@@ -376,7 +378,7 @@ fn take_group(body: &[TokenTree], input: &[TokenTree]) -> Option<usize> {
         return None;
     }
     let mut probe = Bindings::new();
-    match_fixed_consumed(body, &input[..n], &mut probe)
+    match_fixed_consumed(body, &input[..n], &mut probe, false)
 }
 
 /// Match a fixed pattern against a prefix of `input`; return tokens consumed.
@@ -384,6 +386,7 @@ fn match_fixed_consumed(
     pat: &[TokenTree],
     input: &[TokenTree],
     binds: &mut Bindings,
+    greedy_tail: bool,
 ) -> Option<usize> {
     let mut i = 0;
     let mut j = 0;
@@ -400,7 +403,7 @@ fn match_fixed_consumed(
             if pat.get(i + 2).and_then(punct_of) != Some(Punct::Colon) {
                 return None;
             }
-            match pat.get(i + 3) {
+            let frag_kind = match pat.get(i + 3) {
                 Some(TokenTree::Leaf(Token {
                     kind: TokenKind::Ident(f),
                     ..
@@ -416,14 +419,28 @@ fn match_fixed_consumed(
                         | "group"
                         | "literal"
                         | "lit"
-                ) => {}
+                ) =>
+                {
+                    f.clone()
+                }
                 _ => return None,
-            }
+            };
             if j >= input.len() {
                 return None;
             }
-            binds.insert(name, Fragment::Tokens(vec![input[j].clone()]));
-            j += 1;
+            // A trailing `$e:expr` in a match against the whole input
+            // captures everything left: `twice!(c.twice_n())` and
+            // `twice!(a + b)` are one argument, not a token tree plus
+            // leftover. Other fragments (and expr fragments in the
+            // middle of a pattern, or under a repetition) still capture
+            // exactly one token tree, as before.
+            if greedy_tail && frag_kind == "expr" && i + 4 == pat.len() {
+                binds.insert(name, Fragment::Tokens(input[j..].to_vec()));
+                j = input.len();
+            } else {
+                binds.insert(name, Fragment::Tokens(vec![input[j].clone()]));
+                j += 1;
+            }
             i += 4;
             continue;
         }
@@ -437,7 +454,7 @@ fn match_fixed_consumed(
 }
 
 fn match_fixed(pat: &[TokenTree], input: &[TokenTree], binds: &mut Bindings) -> bool {
-    match match_fixed_consumed(pat, input, binds) {
+    match match_fixed_consumed(pat, input, binds, true) {
         Some(n) => n == input.len(),
         None => false,
     }

@@ -22,7 +22,7 @@ use std::process::{Command, Output};
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
 
 fn lat(args: &[&str]) -> Output {
-    Command::new(BIN).args(args).output().expect("run lat")
+    lattice_tool::driver::with_driver(BIN, |d| d.run(args, &[], None).into_output())
 }
 
 fn stdout(o: &Output) -> String {
@@ -56,14 +56,12 @@ fn run_jit(name: &str, src: &str) -> (String, u64, u64) {
 /// error), and that is the form a native binary needs too.
 fn run_jit_args(name: &str, src: &str, extra: &[&str]) -> (String, u64, u64) {
     let p = scratch(name, src);
-    let o = Command::new(BIN)
-        .arg("run")
-        .arg(p.to_str().unwrap())
-        .args(extra)
-        .env("LAT_JIT", "1")
-        .env("LAT_JIT_STATS", "1")
-        .output()
-        .expect("run lat");
+    let mut argv: Vec<&str> = vec!["run", p.to_str().unwrap()];
+    argv.extend_from_slice(extra);
+    let o = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(&argv, &[("LAT_JIT", "1"), ("LAT_JIT_STATS", "1")], None)
+            .into_output()
+    });
     assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
     let err = String::from_utf8_lossy(&o.stderr).to_string();
     // `entries` counts body entries in the chain; `compiled` counts the regions
@@ -1140,12 +1138,14 @@ pub fn main() -> i64 {
     let vm: i64 = run("moved", src).parse().unwrap();
     assert_eq!(vm, 42, "0+1+…+199 999 in push order");
     let p = scratch("moved_jit", src);
-    let o = Command::new(BIN)
-        .args(["run", p.to_str().unwrap()])
-        .env("LAT_JIT", "1")
-        .env("LAT_JIT_STATS", "1")
-        .output()
-        .expect("run lat");
+    let o = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(
+            &["run", p.to_str().unwrap()],
+            &[("LAT_JIT", "1"), ("LAT_JIT_STATS", "1")],
+            None,
+        )
+        .into_output()
+    });
     assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
     let err = String::from_utf8_lossy(&o.stderr).to_string();
     assert_eq!(
@@ -1157,4 +1157,187 @@ pub fn main() -> i64 {
     // interpreter would compare the interpreter with itself.
     assert!(err.contains("compiled 2"), "both loops compiled: {err}");
     assert_eq!(native("moved", src), vm, "and the block natively agrees");
+}
+
+/// A slice view of a vector reads the element block, not the handle's
+/// header words (D-123): `&v[0u64..n]` over `[65, 66, 67]` reads
+/// `[65, 66, 67]`, on the packed `u64` lanes and on the table-backed
+/// bytes alike (the VM materialises the latter's block for the view),
+/// and a sub-range behind its guard reads where it starts. Before the
+/// fix both legs answered `[3, 0, 0]` — the length word and its zero
+/// padding.
+#[test]
+fn slice_view_reads_vector_data_not_the_header() {
+    let src = r#"pub fn main() -> i64
+  eff() cost(time <= 1000000, work <= 1000000, mem <= 100000)
+{
+    let mut v: own Vec[u8] = Vec::new();
+    v.push(65u8);
+    v.push(66u8);
+    v.push(67u8);
+    let n: u64 = v.len();
+    let s = &v[0u64..n];
+    let b0: u8 = if s.len() > 0u64 { s[0u64] } else { 0u8 };
+    let b1: u8 = if s.len() > 1u64 { s[1u64] } else { 0u8 };
+    let b2: u8 = if s.len() > 2u64 { s[2u64] } else { 0u8 };
+    let l: u64 = s.len();
+    let sub: i64 = if n > 1u64 {
+        let t = &v[1u64..n];
+        let t0: u8 = if t.len() > 0u64 { t[0u64] } else { 0u8 };
+        if t0 == 66u8 { 1i64 } else { 0i64 }
+    } else {
+        0i64
+    };
+    v.free();
+    let mut w: own Vec[u64] = Vec::new();
+    w.push(65u64);
+    w.push(66u64);
+    let m: u64 = w.len();
+    let ws = &w[0u64..m];
+    let w0: u64 = if ws.len() > 0u64 { ws[0u64] } else { 0u64 };
+    let w1: u64 = if ws.len() > 1u64 { ws[1u64] } else { 0u64 };
+    w.free();
+    if b0 == 65u8 && b1 == 66u8 && b2 == 67u8 && l == 3u64 && sub == 1i64
+        && w0 == 65u64 && w1 == 66u64
+    {
+        42i64
+    } else {
+        -1i64
+    }
+}
+"#;
+    assert_eq!(run("slice-data", src), "42", "VM reads the element block");
+    assert_eq!(
+        native("slice-data", src),
+        42,
+        "native reads the element block"
+    );
+    let (jit, _, _) = run_jit_args("slice-data", src, &[]);
+    assert_eq!(jit, "42", "JIT reads the element block");
+}
+
+/// A slice of a vector of owned strings reads the elements the table
+/// holds (the VM materialises their handles into a block for the view;
+/// the native view aliases the element block): the lengths behind the
+/// handles are the strings' own.
+#[test]
+fn slice_view_of_owned_string_elements() {
+    let src = r#"pub fn main() -> i64
+  eff() cost(time <= 1000000, work <= 1000000, mem <= 100000)
+{
+    let mut v: own Vec[own String] = Vec::new();
+    v.push(String::from_str("aa"));
+    v.push(String::from_str("bbb"));
+    let n: u64 = v.len();
+    let s = &v[0u64..n];
+    let l0: u64 = if s.len() > 0u64 { s[0u64].as_str().len() } else { 0u64 };
+    let l1: u64 = if s.len() > 1u64 { s[1u64].as_str().len() } else { 0u64 };
+    v.free();
+    if l0 == 2u64 && l1 == 3u64 { 42i64 } else { -1i64 }
+}
+"#;
+    assert_eq!(run("slice-strings", src), "42", "VM reads the elements");
+    assert_eq!(
+        native("slice-strings", src),
+        42,
+        "native reads the elements"
+    );
+}
+
+/// A slice of an owned `String` reads its byte block (the view is the
+/// `as_str` view sub-ranged, D-123), on both executors.
+#[test]
+fn slice_view_of_a_string_reads_its_bytes() {
+    let src = r#"pub fn main() -> i64
+  eff() cost(time <= 1000000, work <= 1000000, mem <= 100000)
+{
+    let s0: own String = String::from_str("ABC");
+    let n: u64 = s0.len();
+    let s = &s0[0u64..n];
+    let b0: u8 = if s.len() > 0u64 { s[0u64] } else { 0u8 };
+    let b1: u8 = if s.len() > 1u64 { s[1u64] } else { 0u8 };
+    let l: u64 = s.len();
+    s0.free();
+    if b0 == 65u8 && b1 == 66u8 && l == 3u64 { 42i64 } else { -1i64 }
+}
+"#;
+    assert_eq!(run("slice-string", src), "42", "VM reads the bytes");
+    assert_eq!(native("slice-string", src), 42, "native reads the bytes");
+}
+
+/// The consumer the D-123 bypasses existed for: `std::text::validate`
+/// over a slice taken straight from a `Vec[u8]` (not `as_bytes` on a
+/// buffer, not a direct-index walk) validates the elements.
+#[test]
+fn validate_reads_a_vec_slice() {
+    let src = r#"use std::text::validate;
+
+pub fn main() -> i64
+  eff() cost(time <= 1000000, work <= 1000000, mem <= 100000)
+{
+    let mut v: own Vec[u8] = Vec::new();
+    v.push(0xC3u8);
+    v.push(0xA9u8);
+    v.push(0x61u8);
+    let n: u64 = v.len();
+    let r: i64 = match validate(&v[0u64..n]) {
+        Ok(t) => {
+            if t.len() == 3u64 { 42i64 } else { -1i64 }
+        }
+        Err(_) => -2i64,
+    };
+    v.free();
+    r
+}
+"#;
+    assert_eq!(
+        run("slice-validate", src),
+        "42",
+        "VM validates the elements"
+    );
+    assert_eq!(
+        native("slice-validate", src),
+        42,
+        "native validates the elements"
+    );
+}
+
+/// `&[u8] as &str` is a reinterpretation, not a cast: it is refused at
+/// lowering with the validated crossing named, instead of the erased
+/// empty view it used to produce (D-123). The reverse direction is
+/// refused the same way.
+#[test]
+fn byte_text_casts_are_refused() {
+    let to_text = r#"pub fn main() -> i64
+  eff() cost(time <= 1000, work <= 1000, mem <= 1000)
+{
+    let mut b: own ByteBuf[8] = ByteBuf::new();
+    match b.try_push(65u8) { Ok(_) => {} Err(_) => {} }
+    let t = b.as_bytes() as &str;
+    let l: u64 = t.len();
+    b.free();
+    l as i64
+}
+"#;
+    let text = check("cast-to-text", to_text);
+    assert!(text.contains("REJECT"), "{text}");
+    assert!(
+        text.contains("reinterprets between bytes and text"),
+        "{text}"
+    );
+    assert!(text.contains("str::from_utf8"), "{text}");
+    let to_bytes = r#"pub fn main() -> i64
+  eff() cost(time <= 1000, work <= 1000, mem <= 1000)
+{
+    let t = "hi";
+    let b = t as &[u8];
+    b.len() as i64
+}
+"#;
+    let text = check("cast-to-bytes", to_bytes);
+    assert!(text.contains("REJECT"), "{text}");
+    assert!(
+        text.contains("reinterprets between bytes and text"),
+        "{text}"
+    );
 }

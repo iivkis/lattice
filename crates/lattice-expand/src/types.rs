@@ -204,6 +204,20 @@ impl FnSignature {
     }
 }
 
+/// What the `step` lowering needs to know about a `field` declaration
+/// (`docs/SIMULATION.md` §4.1, §4.3) after expansion has turned it into a
+/// struct of `Arr[T, N]` columns: the size parameter's name, the column
+/// names in declaration order, the edge policy and the neighbourhood
+/// radius. Keyed in [`TypeTable::field_infos`] by the same qualified name
+/// as `qualified_structs`.
+#[derive(Clone, Debug, Default)]
+pub struct FieldInfo {
+    pub size_param: String,
+    pub columns: Vec<String>,
+    pub edge: Option<lattice_ast::surface::FieldEdge>,
+    pub radius: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TypeTable {
     pub functions: BTreeMap<String, FnSignature>,
@@ -229,6 +243,15 @@ pub struct TypeTable {
     /// terms of another one and still be evaluated at use, without depending on
     /// declaration order.
     pub const_exprs: BTreeMap<String, Expr>,
+    /// Initialisers of associated constants (`Duration::ZERO`), by
+    /// `Owner::NAME` (bare, the `impl_methods` precedent: a use site names
+    /// the owner type, not the module the impl was written in) and by the
+    /// declaring module's qualified spelling. Kept separate from
+    /// `const_exprs` because lowering materialises an associated constant
+    /// by evaluating its declared value at the use site — an aggregate
+    /// associated constant has no symbolic literal a backend could build,
+    /// where a module constant's symbol is the contract-facing form.
+    pub assoc_consts: BTreeMap<String, Expr>,
     pub generics: BTreeSet<String>,
     /// Method names declared with `&self`/`&mut self` (a borrow of the
     /// receiver), and those declared with `self` (a move of it). A call of a
@@ -243,6 +266,11 @@ pub struct TypeTable {
     /// keep only root declarations and bare standard fallbacks, so two types
     /// that merely share a spelling are never one entry.
     pub qualified_structs: BTreeMap<String, StructInfo>,
+    /// `field` declarations by qualified name (`docs/SIMULATION.md` §4.1):
+    /// the edge policy and radius the `step` lowering reads. Filled by
+    /// `field_expand` right after the table is built, like
+    /// `cap_elaboration`.
+    pub field_infos: BTreeMap<String, FieldInfo>,
     pub qualified_enums: BTreeMap<String, EnumInfo>,
     pub aliases: BTreeMap<String, Type>,
     /// `#[foreign(...)]` predicates for opaque handles: (thread_safe, c_type)
@@ -305,6 +333,25 @@ pub struct TypeTable {
     /// touched — and it is a `RefCell` because resolution happens behind `&self`
     /// in lowering, where the callee's type is already in hand.
     pub resolved_standard: std::cell::RefCell<BTreeSet<String>>,
+    /// The predicate-derivation environment (`def_env`), built once per
+    /// table: it clones every registered struct/enum definition, and
+    /// `holds` consults it on (nearly) every call site in lowering — an
+    /// uncached build per query was the single largest cost in expanding
+    /// a program that links library bodies. Filled lazily on first use,
+    /// which is always after `build` has registered everything (the
+    /// struct/enum/foreign maps are read-only afterwards).
+    pub def_env_cache: std::cell::RefCell<Option<std::rc::Rc<TypeDefEnv>>>,
+    /// `Cap[k]` elaboration for this instantiation (`docs/TESTABILITY.md`
+    /// §2, SPEC §4.4): capability kind → the concrete provider type a root
+    /// named in `provides(k = P)`. Empty in the default (sys)
+    /// instantiation, where `Cap[k]` keeps its sealed token meaning. One
+    /// table per instantiation (per-root programs merge several, `check.rs`),
+    /// computed from the roots by `effects::cap_elaborations` /
+    /// `effects::root_elaborations` and consulted through
+    /// [`TypeTable::elaborate`], so the checker and lowering of that
+    /// instantiation see the one concrete type it chose — never the family
+    /// name. (The merged table's map is the union, for display consumers.)
+    pub cap_elaboration: BTreeMap<String, Type>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -731,7 +778,7 @@ impl TypeTable {
             .map(|k| k.rsplit("::").next().unwrap_or(k).to_string())
             .collect();
         for (module, item) in standard_type_items() {
-            match item.kind {
+            match &item.kind {
                 ItemKind::Enum(e) => {
                     let info = EnumInfo {
                         name: e.name.name.clone(),
@@ -784,6 +831,58 @@ impl TypeTable {
                     if !user_struct_names.contains(&bare) {
                         self.structs.entry(bare).or_insert(info);
                     }
+                }
+                ItemKind::Impl(imp) => {
+                    // Associated constants of a standard type resolve from the
+                    // signature side, before any splice: the path
+                    // `Duration::ZERO` names a value, not a function, so no
+                    // demand records it and the impl body is never linked on
+                    // its account — the constant table is the whole surface.
+                    let owner = head_name(&imp.self_ty);
+                    for it in &imp.items {
+                        if let ImplItem::Const(c) = it {
+                            let bare = format!("{owner}::{}", c.name.name);
+                            let qualified_name = qualified(&module, &bare);
+                            self.constants
+                                .entry(qualified_name.clone())
+                                .or_insert_with(|| c.ty.clone());
+                            self.const_exprs
+                                .entry(qualified_name.clone())
+                                .or_insert_with(|| c.value.clone());
+                            self.assoc_consts
+                                .entry(qualified_name)
+                                .or_insert_with(|| c.value.clone());
+                            self.constants
+                                .entry(bare.clone())
+                                .or_insert_with(|| c.ty.clone());
+                            self.const_exprs
+                                .entry(bare.clone())
+                                .or_insert_with(|| c.value.clone());
+                            self.assoc_consts
+                                .entry(bare)
+                                .or_insert_with(|| c.value.clone());
+                        }
+                    }
+                }
+                ItemKind::Const(c) => {
+                    // A library module constant (D-115): registered beside the
+                    // types so an import (`use std::numeric::U64_MAX;`) and a
+                    // full path (`std::numeric::U64_MAX`) both resolve before
+                    // any splice, with the value substituted at lowering like
+                    // a module constant of the program itself (D-74).
+                    let qualified_name = qualified(&module, &c.name.name);
+                    self.constants
+                        .entry(qualified_name.clone())
+                        .or_insert_with(|| c.ty.clone());
+                    self.const_exprs
+                        .entry(qualified_name)
+                        .or_insert_with(|| c.value.clone());
+                    self.constants
+                        .entry(c.name.name.clone())
+                        .or_insert_with(|| c.ty.clone());
+                    self.const_exprs
+                        .entry(c.name.name.clone())
+                        .or_insert_with(|| c.value.clone());
                 }
                 _ => {}
             }
@@ -937,14 +1036,22 @@ impl TypeTable {
                             }
                         }
                     }
-                    let arg = imp
-                        .trait_ref
-                        .as_ref()
-                        .and_then(|(_, args, _)| args.first())
-                        .and_then(|a| match a {
-                            TypeArg::Type(t) => Some(head_name(t)),
-                            _ => None,
-                        });
+                    let arg = imp.trait_ref.as_ref().and_then(|(path, args, _)| {
+                        // `impl Trait[Arg] for T` methods carry the argument
+                        // head as a symbol suffix (`From[E]`); a non-generic
+                        // trait has no argument, so the trait name itself is
+                        // the suffix — otherwise a trait method and an
+                        // inherent method of the same name on the same type
+                        // (`Stdin::read` inherent and `Read::read` for
+                        // `Stdin`) lower to one symbol and collide as
+                        // duplicate definitions.
+                        args.first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(head_name(t)),
+                                _ => None,
+                            })
+                            .or_else(|| path.segments.last().map(|s| s.name.clone()))
+                    });
                     for item in &imp.items {
                         if let ImplItem::Fn(f) = item {
                             let mut generics = imp.generics.clone();
@@ -996,6 +1103,33 @@ impl TypeTable {
                                     )
                                 });
                             }
+                        }
+                        if let ImplItem::Const(c) = item {
+                            // An associated constant is named by its owner
+                            // type (`Duration::ZERO`), so it registers beside
+                            // the module constants under both spellings a use
+                            // site can produce: the declaring module's
+                            // qualified key and the bare `Owner::NAME` key a
+                            // path in another module resolves by. Without this
+                            // the name pass rejects the path outright and
+                            // libraries spell constants as accessor functions
+                            // (`Duration::zero()` — the deviation `std::time`
+                            // carried for exactly this hole).
+                            let bare = format!("{owner}::{}", c.name.name);
+                            let qualified_name = qualified(module, &bare);
+                            self.constants.insert(qualified_name.clone(), c.ty.clone());
+                            self.const_exprs
+                                .insert(qualified_name.clone(), c.value.clone());
+                            self.assoc_consts.insert(qualified_name, c.value.clone());
+                            self.constants
+                                .entry(bare.clone())
+                                .or_insert_with(|| c.ty.clone());
+                            self.const_exprs
+                                .entry(bare.clone())
+                                .or_insert_with(|| c.value.clone());
+                            self.assoc_consts
+                                .entry(bare)
+                                .or_insert_with(|| c.value.clone());
                         }
                     }
                 }
@@ -1146,12 +1280,149 @@ impl TypeTable {
     }
 
     pub fn method(&self, module: &[String], recv: &Type, name: &str) -> Option<&FnSignature> {
-        let owner = head_name(recv);
+        // The receiver is elaborated first (`docs/TESTABILITY.md` §2): a
+        // method called on `&Cap[k]` is a method of the type this expansion
+        // elaborated the kind to — the provider's own impl, found by its
+        // name exactly as a call on a plain value would be.
+        let elaborated = self.elaborate(recv);
+        let owner = head_name(&elaborated);
         let key = format!("{owner}::{name}");
-        self.functions
+        let sig = self
+            .functions
             .get(&qualified(module, &key))
             .or_else(|| self.functions.get(&key))
-            .or_else(|| self.impl_methods.get(&key))
+            .or_else(|| self.impl_methods.get(&key));
+        // A resolved standard method is a body the caller's program needs
+        // to run, exactly as a consulted free function is (`standard_key`):
+        // record its symbol so the linking pass splices the impl that
+        // supplies it. Without this a trait-method call on a library type
+        // (`br.read(..)` on `std::io::BufReader`) checked against the
+        // signature table but the impl block was never linked — the call
+        // named a function no executor had. Trait symbols carry their
+        // `@Trait` suffix; the splice strips it when matching impl items.
+        // A derived method (`free` from `#[derive(Free)]`) is exempt: its
+        // body is generated from the type's own declaration once that
+        // splices, and recording it would demand a body no item holds.
+        if let Some(sig) = sig {
+            let derived = sig
+                .symbol
+                .rsplit('@')
+                .next()
+                .filter(|_| sig.symbol.contains('@'))
+                .is_some_and(|trait_name| {
+                    self.has_derived_impl(trait_name, &elaborated, module)
+                        || self.derived_impls.iter().any(|(t, k)| {
+                            t == trait_name
+                                && (k == &owner || k.rsplit("::").next() == Some(owner.as_str()))
+                        })
+                });
+            if !derived && (sig.symbol.starts_with("std::") || sig.symbol.starts_with("core::")) {
+                self.resolved_standard
+                    .borrow_mut()
+                    .insert(sig.symbol.clone());
+            }
+        }
+        sig
+    }
+
+    /// `ty` with every elaborated `Cap[k]` replaced by the provider type
+    /// this expansion's roots named (`docs/TESTABILITY.md` §2, SPEC §4.4).
+    ///
+    /// Identity (one clone, no walk) in the default sys instantiation,
+    /// where the map is empty and `Cap[k]` keeps its sealed-token meaning.
+    /// The replacement is the whole instantiation decision: type equality,
+    /// method and field resolution, lowering and the content hash all
+    /// consult this one function, so a facade written over `&Cap[k]` is
+    /// checked and emitted against the concrete handler type of the
+    /// instantiation it is being compiled in.
+    pub fn elaborate(&self, ty: &Type) -> Type {
+        if self.cap_elaboration.is_empty() {
+            return ty.clone();
+        }
+        self.elaborate_inner(ty)
+    }
+
+    fn elaborate_inner(&self, ty: &Type) -> Type {
+        match &ty.kind {
+            TypeKind::Own(inner) => Type::new(
+                TypeKind::Own(Box::new(self.elaborate_inner(inner))),
+                ty.span,
+            ),
+            TypeKind::Borrow {
+                lifetime,
+                mutable,
+                inner,
+            } => Type::new(
+                TypeKind::Borrow {
+                    lifetime: lifetime.clone(),
+                    mutable: *mutable,
+                    inner: Box::new(self.elaborate_inner(inner)),
+                },
+                ty.span,
+            ),
+            TypeKind::Slice(inner) => Type::new(
+                TypeKind::Slice(Box::new(self.elaborate_inner(inner))),
+                ty.span,
+            ),
+            TypeKind::Tuple(items) => Type::new(
+                TypeKind::Tuple(items.iter().map(|t| self.elaborate_inner(t)).collect()),
+                ty.span,
+            ),
+            TypeKind::Path { path, args } => {
+                if path.segments.last().map(|s| s.name.as_str()) == Some("Cap") {
+                    if let Some(TypeArg::Type(inner)) = args.first() {
+                        let kind = head_name(inner);
+                        if let Some(provider) = self.cap_elaboration.get(&kind) {
+                            let mut out = provider.clone();
+                            out.span = ty.span;
+                            return out;
+                        }
+                    }
+                }
+                let args = args
+                    .iter()
+                    .map(|a| match a {
+                        TypeArg::Type(t) => TypeArg::Type(self.elaborate_inner(t)),
+                        other => other.clone(),
+                    })
+                    .collect();
+                Type::new(
+                    TypeKind::Path {
+                        path: path.clone(),
+                        args,
+                    },
+                    ty.span,
+                )
+            }
+            TypeKind::Impl(bounds) => {
+                let bounds = bounds
+                    .iter()
+                    .map(|b| {
+                        let mut b = b.clone();
+                        for a in &mut b.args {
+                            if let TypeArg::Type(t) = a {
+                                *t = self.elaborate_inner(t);
+                            }
+                        }
+                        b
+                    })
+                    .collect();
+                Type::new(TypeKind::Impl(bounds), ty.span)
+            }
+            TypeKind::Exists {
+                name,
+                ty: inner,
+                body,
+            } => Type::new(
+                TypeKind::Exists {
+                    name: name.clone(),
+                    ty: Box::new(self.elaborate_inner(inner)),
+                    body: Box::new(self.elaborate_inner(body)),
+                },
+                ty.span,
+            ),
+            TypeKind::Unit | TypeKind::Never => ty.clone(),
+        }
     }
 
     pub fn trait_method(&self, trait_name: &str, name: &str) -> Option<&FnSignature> {
@@ -1219,9 +1490,27 @@ impl TypeTable {
             .or_else(|| self.constants.get(&path.text()))
     }
 
+    /// The declared value of the associated constant a path names
+    /// (`Duration::ZERO`), if the owner type declares one. Resolution
+    /// follows `constant`: the use site's qualified spelling first, then
+    /// the path as written (the bare `Owner::NAME` key).
+    pub fn assoc_const(&self, module: &[String], path: &Path) -> Option<&Expr> {
+        let text = path.text();
+        self.assoc_consts
+            .get(&qualified(module, &text))
+            .or_else(|| self.assoc_consts.get(&text))
+    }
+
+    /// Evaluate a constant's declared value to an integer, for a use site
+    /// that needs the number (an associated constant in a contract or an
+    /// index), at the same depth limit `const_value` applies.
+    pub fn eval_const_expr(&self, expr: &Expr, module: &[String]) -> Option<i128> {
+        self.eval_const(expr, module, 32)
+    }
+
     /// Resolve core/std signatures from the actual library files, rather than
     /// guessing a callee's type or maintaining an exception list in lowering.
-    pub fn standard(&self, path: &Path) -> Option<&'static FnSignature> {
+    pub fn standard(&self, path: &Path) -> Option<FnSignature> {
         self.standard_key(path.text())
     }
 
@@ -1232,15 +1521,15 @@ impl TypeTable {
     /// looked up. `core::*` functions are reachable under a bare name as well
     /// (`is_even`), and a bare name says nothing about which file holds the
     /// body; the symbol always names the whole path.
-    fn standard_key(&self, key: String) -> Option<&'static FnSignature> {
-        let sig = standard_signatures().get(&key)?;
+    fn standard_key(&self, key: String) -> Option<FnSignature> {
+        let sig = std_sig(&key)?;
         self.resolved_standard
             .borrow_mut()
             .insert(sig.symbol.clone());
         Some(sig)
     }
 
-    pub fn standard_in(&self, module: &[String], path: &Path) -> Option<&'static FnSignature> {
+    pub fn standard_in(&self, module: &[String], path: &Path) -> Option<FnSignature> {
         if let Some(sig) = self.standard(path) {
             return Some(sig);
         }
@@ -1278,16 +1567,23 @@ impl TypeTable {
         None
     }
 
-    pub fn standard_trait(&self, owner: &str, name: &str) -> Option<&'static FnSignature> {
+    pub fn standard_trait(&self, owner: &str, name: &str) -> Option<FnSignature> {
         // A trait method is a declaration the impl supplies, not a linked body.
-        standard_signatures().get(&format!("{owner}::{name}"))
+        std_sig(&format!("{owner}::{name}"))
     }
 
     /// The keys of every standard declaration available to a program, in key
     /// order. Linking is checked against this list rather than against a
     /// second hand-maintained one.
     pub fn standard_keys() -> Vec<String> {
-        standard_signatures().keys().cloned().collect()
+        parse_all_std_modules();
+        std_sig_state()
+            .lock()
+            .unwrap()
+            .map
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// Resolve a nominal type or alias for a constructor call.
@@ -1448,7 +1744,7 @@ impl TypeTable {
     /// first-wins across modules is exactly the D-119 mine, so resolution
     /// order lives here and nowhere else.
     pub fn struct_for(&self, ty: &Type, module: &[String]) -> Option<&StructInfo> {
-        let ty = ty.strip_mode();
+        let ty = self.elaborate(ty.strip_mode());
         let TypeKind::Path { path, .. } = &ty.kind else {
             return None;
         };
@@ -1469,7 +1765,7 @@ impl TypeTable {
     }
 
     pub fn enum_for(&self, ty: &Type, module: &[String]) -> Option<&EnumInfo> {
-        let ty = ty.strip_mode();
+        let ty = self.elaborate(ty.strip_mode());
         let TypeKind::Path { path, .. } = &ty.kind else {
             return None;
         };
@@ -1593,52 +1889,127 @@ fn qualified(module: &[String], name: &str) -> String {
     }
 }
 
-fn standard_signatures() -> &'static BTreeMap<String, FnSignature> {
-    static STANDARD: std::sync::OnceLock<BTreeMap<String, FnSignature>> =
-        std::sync::OnceLock::new();
-    STANDARD.get_or_init(|| {
-        let mut out = BTreeMap::new();
-        for (module, src) in [
-            (
-                "core::numeric",
-                include_str!("../../../stdlib/core/numeric.lat"),
-            ),
-            (
-                "core::option",
-                include_str!("../../../stdlib/core/option.lat"),
-            ),
-            (
-                "core::traits",
-                include_str!("../../../stdlib/core/traits.lat"),
-            ),
-            ("core::fmt", include_str!("../../../stdlib/core/fmt.lat")),
-            ("core::hash", include_str!("../../../stdlib/core/hash.lat")),
-            ("core::ser", include_str!("../../../stdlib/core/ser.lat")),
-            ("std::fmt", include_str!("../../../stdlib/std/fmt.lat")),
-            ("std::ser", include_str!("../../../stdlib/std/ser.lat")),
-            (
-                "std::numeric",
-                include_str!("../../../stdlib/std/numeric.lat"),
-            ),
-            (
-                "std::search",
-                include_str!("../../../stdlib/std/search.lat"),
-            ),
-            ("std::sim", include_str!("../../../stdlib/std/sim.lat")),
-            ("std::sort", include_str!("../../../stdlib/std/sort.lat")),
-            ("std::sys", include_str!("../../../stdlib/std/sys.lat")),
-            ("std::time", include_str!("../../../stdlib/std/time.lat")),
-        ] {
-            let parsed = lattice_parser::parse_program(0, src);
-            collect_standard_items(module, &parsed.program.items, &mut out);
-        }
-        out
+/// The standard modules the signature table is built from, and their
+/// sources. Parsing all of them costs tens of milliseconds; a program
+/// that names one module's items should not pay for the other eighteen,
+/// so the table parses lazily per module (`std_sig`).
+const STD_MODULES: &[(&str, &str)] = &[
+    (
+        "core::numeric",
+        include_str!("../../../stdlib/core/numeric.lat"),
+    ),
+    (
+        "core::option",
+        include_str!("../../../stdlib/core/option.lat"),
+    ),
+    (
+        "core::traits",
+        include_str!("../../../stdlib/core/traits.lat"),
+    ),
+    ("core::fmt", include_str!("../../../stdlib/core/fmt.lat")),
+    ("core::hash", include_str!("../../../stdlib/core/hash.lat")),
+    ("core::ser", include_str!("../../../stdlib/core/ser.lat")),
+    ("std::fmt", include_str!("../../../stdlib/std/fmt.lat")),
+    ("std::ser", include_str!("../../../stdlib/std/ser.lat")),
+    (
+        "std::numeric",
+        include_str!("../../../stdlib/std/numeric.lat"),
+    ),
+    (
+        "std::search",
+        include_str!("../../../stdlib/std/search.lat"),
+    ),
+    ("std::sim", include_str!("../../../stdlib/std/sim.lat")),
+    ("std::sort", include_str!("../../../stdlib/std/sort.lat")),
+    ("std::sys", include_str!("../../../stdlib/std/sys.lat")),
+    ("std::time", include_str!("../../../stdlib/std/time.lat")),
+    ("std::fs", include_str!("../../../stdlib/std/fs.lat")),
+    ("std::rand", include_str!("../../../stdlib/std/rand.lat")),
+    ("std::io", include_str!("../../../stdlib/std/io.lat")),
+    ("std::net", include_str!("../../../stdlib/std/net.lat")),
+    ("std::text", include_str!("../../../stdlib/std/text.lat")),
+];
+
+struct StdSigState {
+    map: BTreeMap<String, FnSignature>,
+    parsed: BTreeSet<&'static str>,
+}
+
+fn std_sig_state() -> &'static std::sync::Mutex<StdSigState> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<StdSigState>> = std::sync::OnceLock::new();
+    STATE.get_or_init(|| {
+        std::sync::Mutex::new(StdSigState {
+            map: BTreeMap::new(),
+            parsed: BTreeSet::new(),
+        })
     })
+}
+
+fn parse_std_module(module: &'static str) {
+    {
+        let state = std_sig_state().lock().unwrap();
+        if state.parsed.contains(module) {
+            return;
+        }
+    }
+    let src = STD_MODULES
+        .iter()
+        .find(|(path, _)| *path == module)
+        .map(|(_, src)| *src)
+        .expect("a stdlib module in `STD_MODULES`");
+    let parsed = lattice_parser::parse_program(0, src);
+    let mut partial = BTreeMap::new();
+    collect_standard_items(module, &parsed.program.items, &mut partial);
+    let mut state = std_sig_state().lock().unwrap();
+    if state.parsed.insert(module) {
+        state.map.append(&mut partial);
+    }
+}
+
+fn parse_all_std_modules() {
+    for (module, _) in STD_MODULES {
+        parse_std_module(module);
+    }
+}
+
+fn std_sig_lookup(key: &str) -> Option<FnSignature> {
+    std_sig_state().lock().unwrap().map.get(key).cloned()
+}
+
+/// A standard signature by key, parsing only the module the key names
+/// when it names one (`std::fs::PathBuf::parent` lives in `std::fs`).
+/// Bare-name keys — a `core` bare alias, a trait `Owner::method` entry —
+/// name no module prefix and parse the whole table, once.
+fn std_sig(key: &str) -> Option<FnSignature> {
+    if let Some(sig) = std_sig_lookup(key) {
+        return Some(sig);
+    }
+    let segs: Vec<&str> = key.split("::").collect();
+    for i in (1..segs.len()).rev() {
+        let cand = segs[..i].join("::");
+        if let Some(module) = STD_MODULES
+            .iter()
+            .find(|(path, _)| *path == cand)
+            .map(|(path, _)| *path)
+        {
+            parse_std_module(module);
+            if let Some(sig) = std_sig_lookup(key) {
+                return Some(sig);
+            }
+        }
+    }
+    parse_all_std_modules();
+    std_sig_lookup(key)
 }
 
 /// Parse the standard declarations needed by layout and trait signatures.
 /// This is intentionally shared with the source-based signature index.
-fn standard_type_items() -> Vec<(Vec<String>, Item)> {
+fn standard_type_items() -> &'static [(Vec<String>, Item)] {
+    static ITEMS: std::sync::OnceLock<Vec<(Vec<String>, Item)>> = std::sync::OnceLock::new();
+    return ITEMS.get_or_init(standard_type_items_once);
+}
+
+fn standard_type_items_once() -> Vec<(Vec<String>, Item)> {
     let mut out = Vec::new();
     for (module, src) in [
         (
@@ -1658,6 +2029,34 @@ fn standard_type_items() -> Vec<(Vec<String>, Item)> {
             include_str!("../../../stdlib/std/fmt.lat"),
         ),
         (
+            vec!["core".to_string(), "numeric".to_string()],
+            include_str!("../../../stdlib/core/numeric.lat"),
+        ),
+        (
+            vec!["core".to_string(), "option".to_string()],
+            include_str!("../../../stdlib/core/option.lat"),
+        ),
+        (
+            vec!["core".to_string(), "result".to_string()],
+            include_str!("../../../stdlib/core/result.lat"),
+        ),
+        (
+            vec!["core".to_string(), "traits".to_string()],
+            include_str!("../../../stdlib/core/traits.lat"),
+        ),
+        (
+            vec!["std".to_string(), "numeric".to_string()],
+            include_str!("../../../stdlib/std/numeric.lat"),
+        ),
+        (
+            vec!["std".to_string(), "search".to_string()],
+            include_str!("../../../stdlib/std/search.lat"),
+        ),
+        (
+            vec!["std".to_string(), "sort".to_string()],
+            include_str!("../../../stdlib/std/sort.lat"),
+        ),
+        (
             vec!["std".to_string(), "ser".to_string()],
             include_str!("../../../stdlib/std/ser.lat"),
         ),
@@ -1672,6 +2071,26 @@ fn standard_type_items() -> Vec<(Vec<String>, Item)> {
         (
             vec!["std".to_string(), "time".to_string()],
             include_str!("../../../stdlib/std/time.lat"),
+        ),
+        (
+            vec!["std".to_string(), "fs".to_string()],
+            include_str!("../../../stdlib/std/fs.lat"),
+        ),
+        (
+            vec!["std".to_string(), "rand".to_string()],
+            include_str!("../../../stdlib/std/rand.lat"),
+        ),
+        (
+            vec!["std".to_string(), "io".to_string()],
+            include_str!("../../../stdlib/std/io.lat"),
+        ),
+        (
+            vec!["std".to_string(), "net".to_string()],
+            include_str!("../../../stdlib/std/net.lat"),
+        ),
+        (
+            vec!["std".to_string(), "text".to_string()],
+            include_str!("../../../stdlib/std/text.lat"),
         ),
     ] {
         let parsed = lattice_parser::parse_program(0, src);
@@ -1694,7 +2113,16 @@ fn collect_standard_type_items(
                     collect_standard_type_items(inner, &child, out);
                 }
             }
-            ItemKind::Struct(_) | ItemKind::Enum(_) => out.push((module.to_vec(), item.clone())),
+            // `Impl` items travel so their associated constants (`Duration::ZERO`)
+            // merge into the constant tables beside the types: a path naming one
+            // must resolve before the splice lands the impl (see the merge arm
+            // in `build`), exactly as a type name resolves before its module
+            // is linked. Module constants travel the same way (D-115): a
+            // `pub const` of a library module resolves by import and by full
+            // path from the signature side, with its value substituted.
+            ItemKind::Struct(_) | ItemKind::Enum(_) | ItemKind::Impl(_) | ItemKind::Const(_) => {
+                out.push((module.to_vec(), item.clone()))
+            }
             _ => {}
         }
     }
@@ -1990,7 +2418,16 @@ pub fn named_type(name: &str, args: Vec<TypeArg>, span: lattice_ast::Span) -> Ty
 
 impl TypeTable {
     /// Environment consumed by the TCB's predicate derivation.
-    fn def_env(&self) -> TypeDefEnv {
+    fn def_env(&self) -> std::rc::Rc<TypeDefEnv> {
+        if let Some(env) = self.def_env_cache.borrow().as_ref() {
+            return env.clone();
+        }
+        let env = std::rc::Rc::new(self.build_def_env());
+        *self.def_env_cache.borrow_mut() = Some(env.clone());
+        env
+    }
+
+    fn build_def_env(&self) -> TypeDefEnv {
         let mut env = TypeDefEnv::default();
         // Keyed by qualified name first (D-119): predicate derivation looks a
         // type up by its rendered path (`inner::Mem`), so the environment must

@@ -13,7 +13,7 @@ use std::process::{Command, Output};
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
 
 fn lat(args: &[&str]) -> Output {
-    Command::new(BIN).args(args).output().expect("run lat")
+    lattice_tool::driver::with_driver(BIN, |d| d.run(args, &[], None).into_output())
 }
 
 fn stdout(o: &Output) -> String {
@@ -33,6 +33,28 @@ fn run(name: &str, src: &str) -> String {
     let o = lat(&["run", p.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
     stdout(&o).trim().to_string()
+}
+
+fn run_native(name: &str, src: &str) -> i64 {
+    let p = scratch(name, src);
+    let exe = p.with_extension("native");
+    let o = lat(&[
+        "build",
+        p.to_str().unwrap(),
+        "--target",
+        "llvm",
+        "-o",
+        exe.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "native build failed: {}{}",
+        stdout(&o),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let out = Command::new(&exe).output().expect("run native program");
+    out.status.code().unwrap_or(-1) as i64
 }
 
 fn ir(name: &str, src: &str) -> String {
@@ -253,4 +275,154 @@ pub fn main() -> i64 {
 }
 "#;
     assert_eq!(run("other", src), "7");
+}
+
+/// `String::as_bytes` is the byte view of the same buffer `as_str` borrows:
+/// a `&[u8]` a consumer can index under its own length guard, and the owner
+/// stays live and freeable afterwards (the view borrows, never consumes).
+/// Before this method existed the only view was `&str`, so byte-oriented
+/// consumers had to spell text to read bytes.
+#[test]
+fn a_string_borrows_its_bytes_without_being_consumed() {
+    let src = r#"
+pub fn sum_bytes(b: &[u8]) -> u64
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let n = b.len();
+  let mut acc = 0u64;
+  let mut i = 0u64;
+  while i < n {
+    acc = acc + (b[i] as u64);
+    i = i + 1u64;
+  }
+  acc
+}
+
+pub fn main() -> i64
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let s: own String = String::from_str("abc");
+  let total = sum_bytes(s.as_bytes());
+  let still = s.len();
+  s.free();
+  if total == 294u64 && still == 3u64 { 42i64 } else { -1i64 }
+}
+"#;
+    assert_eq!(run("bytes_borrow", src), "42");
+}
+
+/// `String::clone` is a deep copy: the clone grows independently and the
+/// source stays usable through a shared borrow. Before the intrinsic,
+/// `clone` on a `String` was `E1004` — and a derived `Clone` over a
+/// `String` field inherited the refusal. The borrow shortcut in lowering
+/// must not turn `(&s).clone()` back into a copy of the borrow itself.
+#[test]
+fn a_cloned_string_is_a_deep_copy() {
+    let src = r#"
+pub fn main() -> i64
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let s = String::from_str("hi");
+  let c = (&s).clone();
+  c.push_str("!");
+  let ok = s.len() == 2u64 && c.len() == 3u64;
+  s.free();
+  c.free();
+  if ok { 42i64 } else { -1i64 }
+}
+"#;
+    assert!(
+        ir("clone", src).contains("@lat_str_clone"),
+        "native leg lost the clone intrinsic"
+    );
+    assert_eq!(run("clone", src), "42");
+    assert_eq!(run_native("clone", src), 42);
+}
+
+/// `char::from_u32` is the validated construction door (§12.2): surrogate
+/// halves and values above U+10FFFF are `None`, everything else is `Some`.
+/// Both executors spell the same validation (VM host and C runtime).
+#[test]
+fn char_from_u32_validates_scalars() {
+    let src = r#"
+pub fn bad(v: u32) -> bool
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  match char::from_u32(v) {
+    Some(_) => false,
+    None => true,
+  }
+}
+
+pub fn main() -> i64
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let a = bad(0xD800u32);
+  let b = bad(0x110000u32);
+  let c = bad(0x10FFFFu32);
+  let d = bad(0u32);
+  if a && b && !c && !d { 42i64 } else { -1i64 }
+}
+"#;
+    assert!(
+        ir("char_from_u32", src).contains("@lat_char_from_u32"),
+        "native leg lost the char constructor"
+    );
+    assert_eq!(run("char_from_u32", src), "42");
+    assert_eq!(run_native("char_from_u32", src), 42);
+}
+
+/// `String::push(char)` appends one scalar's UTF-8 bytes without consuming
+/// the owner, through the formatting runtime's char arm.
+#[test]
+fn string_push_appends_one_char() {
+    let src = r#"
+pub fn main() -> i64
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let mut s = String::from_str("x");
+  s.push('a');
+  s.push('é');
+  let n = s.len();
+  s.free();
+  if n == 4u64 { 42i64 } else { -1i64 }
+}
+"#;
+    assert_eq!(run("push_char", src), "42");
+    assert_eq!(run_native("push_char", src), 42);
+}
+
+/// `std::text::encode_utf8` writes the 1..=4 byte sequences for the scalar
+/// width classes and answers the count as `Fin[5]`.
+#[test]
+fn encode_utf8_writes_each_width_class() {
+    let src = r#"
+use std::text::encode_utf8;
+
+pub fn check(v: u32, want: Arr[u8, 4], want_n: u64) -> bool
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let mut buf: Arr[u8, 4] = [0u8, 0u8, 0u8, 0u8];
+  let ok = match char::from_u32(v) {
+    Some(ch) => {
+      let n = encode_utf8(ch, &mut buf);
+      n == want_n
+    }
+    None => false,
+  };
+  ok && buf[0] == want[0] && buf[1] == want[1] && buf[2] == want[2] && buf[3] == want[3]
+}
+
+pub fn main() -> i64
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let a = check(97u32, [97u8, 0u8, 0u8, 0u8], 1u64);
+  let b = check(0xE9u32, [0xC3u8, 0xA9u8, 0u8, 0u8], 2u64);
+  let c = check(0x20ACu32, [0xE2u8, 0x82u8, 0xACu8, 0u8], 3u64);
+  let d = check(0x1F600u32, [0xF0u8, 0x9Fu8, 0x98u8, 0x80u8], 4u64);
+  if a && b && c && d { 42i64 } else { -1i64 }
+}
+"#;
+    assert_eq!(run("encode_utf8", src), "42");
+    assert_eq!(run_native("encode_utf8", src), 42);
 }

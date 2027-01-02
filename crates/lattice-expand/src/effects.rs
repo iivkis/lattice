@@ -211,7 +211,9 @@ fn walk_expr(
                 walk_body(eb, callees, binds, caps);
             }
         }
-        ExprKind::Fold { body, .. } => walk_body(body, callees, binds, caps),
+        ExprKind::Fold { body, .. } | ExprKind::Step { body, .. } => {
+            walk_body(body, callees, binds, caps)
+        }
         ExprKind::Par { lanes, .. } => {
             for l in lanes {
                 walk_expr(&l.value, callees, binds, caps);
@@ -286,18 +288,257 @@ pub fn provided_kinds(decl: &FnDecl) -> EffectSet {
 }
 
 /// What `check_provides` needs to know, none of it derivable from the clause
-/// alone: whether the function is a root, the resolved trait/impl tables, and
-/// the declared effects of everything a call can name.
+/// alone: whether the function is a root and the resolved trait/impl tables.
+/// (The 3.0.6 leak scan also consulted every callee's declared effects; the
+/// elaboration model has no scan — see [`check_bind_elaboration`].)
 pub struct ProvideContext<'a> {
     pub is_root: bool,
     pub types: &'a crate::types::TypeTable,
-    pub callees: &'a std::collections::BTreeMap<String, Vec<String>>,
-    pub binds: &'a std::collections::BTreeMap<String, Vec<String>>,
 }
 
-/// `provides` (`docs/TESTABILITY.md` §2a): the clause is allowed to lift the
-/// token requirement of a root, so it must pay for it. Four rejections, all
-/// `E3005`:
+/// The `Cap[k]` elaboration of an expansion (`docs/TESTABILITY.md` §2,
+/// SPEC §4.4): every root's `provides(k = P)` entries, collected into the
+/// one instantiation map the expansion is checked and lowered under —
+/// `Cap[k]` *is* `P` here, and the sys token type only where no root
+/// provides the kind.
+///
+/// Collecting one map for the whole expansion is only the single-
+/// instantiation path: `expand_module` reads per-root maps first
+/// ([`root_elaborations`]) and instantiates once per distinct map when
+/// roots genuinely diverge, so this collector's conflict survives only for
+/// the within-root case (one clause naming a kind twice differently),
+/// where it is `E3005/UNPROVIDED` and the kind elaborates to nothing (the
+/// sys meaning) rather than to a winner chosen by declaration order.
+fn provider_type(entry: &lattice_ast::surface::Provide) -> Type {
+    Type::new(
+        TypeKind::Path {
+            path: entry.provider.clone(),
+            args: Vec::new(),
+        },
+        entry.span,
+    )
+}
+
+pub fn cap_elaborations(
+    items: &[Item],
+) -> (std::collections::BTreeMap<String, Type>, Vec<Diagnostic>) {
+    fn walk(
+        items: &[Item],
+        map: &mut std::collections::BTreeMap<String, Type>,
+        conflicted: &mut BTreeSet<String>,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        for item in items {
+            match &item.kind {
+                ItemKind::Fn(decl) => {
+                    let root = decl.name.name == "main"
+                        || item.has_attr("test")
+                        || item.has_attr("export");
+                    if !root {
+                        continue;
+                    }
+                    for entry in &decl.clauses.provides {
+                        let kind = entry.kind.name.clone();
+                        if conflicted.contains(&kind) {
+                            continue;
+                        }
+                        let provider = provider_type(entry);
+                        match map.get(&kind) {
+                            None => {
+                                map.insert(kind, provider);
+                            }
+                            Some(existing) => {
+                                if crate::types::type_key(existing)
+                                    != crate::types::type_key(&provider)
+                                {
+                                    out.push(
+                                        Diagnostic::new(
+                                            ErrorCode::Capability,
+                                            entry.span,
+                                            format!(
+                                                "roots elaborate `Cap[{kind}]` to both `{}` and `{}` within one expansion; one expansion is one instantiation, so the kind has no elaboration here",
+                                                crate::types::type_key(existing),
+                                                crate::types::type_key(&provider)
+                                            ),
+                                        )
+                                        .with_subcode("UNPROVIDED"),
+                                    );
+                                    map.remove(&kind);
+                                    conflicted.insert(kind);
+                                }
+                            }
+                        }
+                    }
+                }
+                ItemKind::Mod(m) => {
+                    if let Some(inner) = &m.items {
+                        walk(inner, map, conflicted, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut map = std::collections::BTreeMap::new();
+    let mut conflicted = BTreeSet::new();
+    let mut out = Vec::new();
+    walk(items, &mut map, &mut conflicted, &mut out);
+    (map, out)
+}
+
+/// One root's own elaboration (`docs/TESTABILITY.md` §2 rule 4, SPEC §4.4):
+/// the qualified name of the root (`mod::name`, the name its Core function
+/// is lowered under) and the map its `provides` clause selects. A root with
+/// no clause elaborates to the empty map — the sys instantiation.
+pub struct RootElaboration {
+    pub root: String,
+    pub map: std::collections::BTreeMap<String, Type>,
+}
+
+/// The per-root elaborations of an item list. Roots that elaborate the same
+/// kind to different types are *not* a conflict here — each root keeps its
+/// own map, and the caller instantiates the expansion once per distinct map
+/// (`check.rs`). What is separated out is the within-root conflict (one
+/// clause naming a kind twice with different providers): such a root has no
+/// map of its own, and the caller falls back to [`cap_elaborations`], which
+/// reports it and elaborates the kind to nothing.
+pub fn root_elaborations(items: &[Item]) -> (Vec<RootElaboration>, Vec<Diagnostic>) {
+    fn walk(
+        items: &[Item],
+        module: &mut Vec<String>,
+        out: &mut Vec<RootElaboration>,
+        conflicts: &mut Vec<Diagnostic>,
+    ) {
+        for item in items {
+            match &item.kind {
+                ItemKind::Fn(decl) => {
+                    let root = decl.name.name == "main"
+                        || item.has_attr("test")
+                        || item.has_attr("export");
+                    if !root {
+                        continue;
+                    }
+                    let mut map = std::collections::BTreeMap::new();
+                    for entry in &decl.clauses.provides {
+                        let kind = entry.kind.name.clone();
+                        let provider = provider_type(entry);
+                        match map.get(&kind) {
+                            Some(existing)
+                                if crate::types::type_key(existing)
+                                    != crate::types::type_key(&provider) =>
+                            {
+                                conflicts.push(
+                                    Diagnostic::new(
+                                        ErrorCode::Capability,
+                                        entry.span,
+                                        format!(
+                                            "the root elaborates `Cap[{kind}]` twice, to `{}` and \
+                                             `{}`; a clause names each kind once",
+                                            crate::types::type_key(existing),
+                                            crate::types::type_key(&provider)
+                                        ),
+                                    )
+                                    .with_subcode("UNPROVIDED"),
+                                );
+                            }
+                            _ => {
+                                map.insert(kind, provider);
+                            }
+                        }
+                    }
+                    let name = if module.is_empty() {
+                        decl.name.name.clone()
+                    } else {
+                        format!("{}::{}", module.join("::"), decl.name.name)
+                    };
+                    out.push(RootElaboration { root: name, map });
+                }
+                ItemKind::Mod(m) => {
+                    if let Some(inner) = &m.items {
+                        module.push(m.name.name.clone());
+                        walk(inner, module, out, conflicts);
+                        module.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut conflicts = Vec::new();
+    walk(items, &mut Vec::new(), &mut out, &mut conflicts);
+    (out, conflicts)
+}
+
+/// A stable rendering of one instantiation map, for grouping and ordering
+/// roots by the map they select: `kind=type;kind=type`, kinds sorted (the
+/// map is a `BTreeMap`). The empty map renders empty — the sys instantiation.
+pub fn elaboration_key(map: &std::collections::BTreeMap<String, Type>) -> String {
+    map.iter()
+        .map(|(kind, provider)| format!("{kind}={}", crate::types::type_key(provider)))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// A `#[bind(cap = "k")]` primitive needs a reachable `&Cap[k]` in
+/// **sys-elaboration** (SPEC §7.2): in an expansion that elaborates
+/// `Cap[k]` to a provider type there is no sys borrowing of the kind
+/// anywhere — the provider value is the only `&Cap[k]` there is — so
+/// calling the primitive is `E3005/CAP_MISSING` at the call site. This
+/// check is what makes "reach the world around the provider"
+/// unrepresentable (`docs/TESTABILITY.md` §2 rule 2): the old syntactic
+/// leak scan over the root body is gone, and the door is closed where
+/// the primitive is touched, in whatever function touches it.
+pub fn check_bind_elaboration(
+    decl: &FnDecl,
+    elaborated: &std::collections::BTreeMap<String, Type>,
+    binds: &std::collections::BTreeMap<String, Vec<String>>,
+    out: &mut Vec<Diagnostic>,
+) {
+    if elaborated.is_empty() {
+        return;
+    }
+    crate::walk::visit_block(&decl.body, &mut |expr| {
+        let ExprKind::Call { callee, .. } = &expr.kind else {
+            return;
+        };
+        let ExprKind::Path { path, .. } = &callee.kind else {
+            return;
+        };
+        let Some(name) = path.segments.last() else {
+            return;
+        };
+        let Some(caps) = binds.get(&name.name) else {
+            return;
+        };
+        for cap in caps {
+            if let Some(provider) = elaborated.get(cap) {
+                out.push(
+                    Diagnostic::new(
+                        ErrorCode::Capability,
+                        expr.span,
+                        format!(
+                            "`{}` is a #[bind(cap = \"{cap}\")] primitive and needs `&Cap[{cap}]` in sys-elaboration, but this expansion elaborates `Cap[{cap}]` to `{}`; a bind cannot be reached through a provider value",
+                            name.name,
+                            crate::types::type_key(provider)
+                        ),
+                    )
+                    .with_subcode("CAP_MISSING"),
+                );
+            }
+        }
+    });
+}
+
+/// `provides` (`docs/TESTABILITY.md` §2): the clause is a *type selector*
+/// for the root's instantiation — `Cap[k]` elaborates to the named
+/// provider type for the whole expansion (see [`cap_elaborations`]) — so
+/// it no longer lifts a token requirement and needs no policing scan:
+/// the provider value satisfies `&Cap[k]`-shaped parameters by
+/// elaboration, the bind door is closed by
+/// [`check_bind_elaboration`], and a root that also takes `&Cap[k]` is
+/// refused below because entry injection supplies only the sys value.
+/// Four rejections, all `E3005`:
 ///
 /// - `PROVIDES_SCOPE` — the clause is not on a root. A provider is a fact about
 ///   the entry, not about a call: a non-root that could name one would be a
@@ -305,13 +546,10 @@ pub struct ProvideContext<'a> {
 /// - `PROVIDES_UNUSED` — the kind is not in the function's own `eff`. The clause
 ///   would serve nothing.
 /// - `UNPROVIDED` — no trait is marked `#[provider(k)]`, the named type does not
-///   implement it, or the trait itself asks for `&Cap[k]` (a provider with the
-///   token it provides could reach the real world).
-/// - `PROVIDER_LEAK` — the root reaches `k` around the provider: it calls
-///   something whose declared effects contain `k` and that is not a method of the
-///   provider trait. The token is the only door to the world (`effects.rs`
-///   measurement in `docs/TESTABILITY.md` §2a), so a root that lifts its own
-///   token requirement *must* go through the provider, or the clause is a lie.
+///   implement it, the trait itself asks for `&Cap[k]` (a provider with the
+///   token it provides could reach the real world), or the root takes
+///   `&Cap[k]` itself (the provider value is built by the root, not
+///   injected).
 pub fn check_provides(decl: &FnDecl, ctx: &ProvideContext, out: &mut Vec<Diagnostic>) {
     if decl.clauses.provides.is_empty() {
         return;
@@ -336,8 +574,6 @@ pub fn check_provides(decl: &FnDecl, ctx: &ProvideContext, out: &mut Vec<Diagnos
         .as_ref()
         .map(|e| e.caps.iter().map(|c| c.name.clone()).collect())
         .unwrap_or_default();
-    let mut served: BTreeSet<String> = BTreeSet::new();
-    let mut traits: BTreeSet<String> = BTreeSet::new();
     for entry in &decl.clauses.provides {
         let kind = entry.kind.name.as_str();
         if !declared.contains(kind) {
@@ -425,77 +661,29 @@ pub fn check_provides(decl: &FnDecl, ctx: &ProvideContext, out: &mut Vec<Diagnos
                     );
                 }
             }
-            traits.insert(trait_name.clone());
         }
-        served.insert(kind.to_string());
-    }
-    if served.is_empty() {
-        return;
-    }
-    // The provider is the only door: every call whose target declares a served
-    // kind must be a method of that kind's provider trait.
-    let method_of_trait = |name: &str| {
-        traits.iter().any(|t| {
-            ctx.types
-                .trait_methods
-                .get(t)
-                .is_some_and(|m| m.contains_key(name))
-        })
-    };
-    let body = &decl.body;
-    let mut effects_by_name: std::collections::BTreeMap<String, Vec<String>> =
-        std::collections::BTreeMap::new();
-    for (name, effs) in ctx.callees.iter().chain(ctx.binds.iter()) {
-        effects_by_name
-            .entry(name.clone())
-            .or_default()
-            .extend(effs.iter().cloned());
-    }
-    for sig in ctx.types.functions.values() {
-        let name = sig.symbol.rsplit("::").next().unwrap_or(&sig.symbol);
-        if let Some(eff) = &sig.clauses.eff {
-            effects_by_name
-                .entry(name.to_string())
-                .or_default()
-                .extend(eff.caps.iter().map(|c| c.name.clone()));
-        }
-    }
-    let mut leaks: Vec<(String, String, lattice_ast::Span)> = Vec::new();
-    crate::walk::visit_block(body, &mut |expr| {
-        let (name, span) = match &expr.kind {
-            ExprKind::Call { callee, .. } => match &callee.kind {
-                ExprKind::Path { path, .. } => match path.segments.last() {
-                    Some(last) => (last.name.clone(), expr.span),
-                    None => return,
-                },
-                _ => return,
-            },
-            ExprKind::MethodCall { name, .. } => (name.name.clone(), expr.span),
-            _ => return,
-        };
-        if method_of_trait(&name) {
-            return;
-        }
-        let Some(effs) = effects_by_name.get(&name) else {
-            return;
-        };
-        for kind in &served {
-            if effs.iter().any(|e| e == kind) {
-                leaks.push((name.clone(), kind.clone(), span));
+        // The provider value is built by the root and passed explicitly;
+        // entry injection supplies only the sys-elaborated token, so a
+        // root that provides `kind` may not also take `&Cap[kind]` — in
+        // this instantiation that parameter would elaborate to the
+        // provider type, which nothing at entry can construct.
+        for p in &decl.params {
+            if let ParamKind::Named { ty, .. } = &p.kind {
+                if mentions_cap_of(ty, kind) {
+                    out.push(
+                        Diagnostic::new(
+                            ErrorCode::Capability,
+                            entry.span,
+                            format!(
+                                "`{}` provides `{kind}` but also takes `&Cap[{kind}]`; the provider value is built by the root and passed explicitly, and entry supplies only the sys-elaborated token",
+                                decl.name.name
+                            ),
+                        )
+                        .with_subcode("UNPROVIDED"),
+                    );
+                }
             }
         }
-    });
-    for (name, kind, span) in leaks {
-        out.push(
-            Diagnostic::new(
-                ErrorCode::Capability,
-                span,
-                format!(
-                    "the root provides `{kind}` but calls `{name}`, which needs `{kind}` directly; a provided kind is reachable only through the methods of its provider trait"
-                ),
-            )
-            .with_subcode("PROVIDER_LEAK"),
-        );
     }
 }
 
@@ -618,6 +806,99 @@ pub fn callee_effects(items: &[Item]) -> std::collections::BTreeMap<String, Vec<
         }
     }
     map
+}
+
+/// Path-call edges between top-level functions, resolved exactly as
+/// [`infer_effects`] resolves callees (last segment of a `Path` callee, bare
+/// names), by running the inference walk with an identity callee map
+/// (`name ↦ [name]`) and reading the collected names back as edges. The
+/// traversal is therefore the certificate walker's own — conservative
+/// macro-token scan included — and the kind strings the walk inserts by
+/// itself (`stdio` for `print!`) drop out against the function-name filter.
+pub fn call_edges(
+    items: &[Item],
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut identity: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for item in items {
+        if let ItemKind::Fn(f) = &item.kind {
+            identity.insert(f.name.name.clone(), vec![f.name.name.clone()]);
+        }
+    }
+    let binds: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for item in items {
+        if let ItemKind::Fn(f) = &item.kind {
+            let got = infer_effects(f, &identity, &binds);
+            edges
+                .entry(f.name.name.clone())
+                .or_default()
+                .extend(got.caps.into_iter().filter(|c| identity.contains_key(c)));
+        }
+    }
+    edges
+}
+
+/// `profile = strict` for test roots (`docs/TESTABILITY.md` §2 rule 6): a
+/// `#[test]` root whose reachable effect set — its own effects and those of
+/// everything it calls, transitively — contains a kind its `provides` clause
+/// does not name is rejected with `E3005/UNPROVIDED`, the elaboration's own
+/// refusal. `effects` is the per-function declared-or-inferred set the
+/// effects loop stored on the expansion; reachability follows [`call_edges`],
+/// the certificate walker's bare-name path-call model. Under `standard` the
+/// sys instantiation of a test is an announced choice (an integration test),
+/// so the caller runs this only for `strict`.
+pub fn strict_test_diagnostics(
+    flat: &[(Vec<String>, Item)],
+    effects: &std::collections::BTreeMap<String, Vec<String>>,
+    edges: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for (module, item) in flat {
+        let ItemKind::Fn(decl) = &item.kind else {
+            continue;
+        };
+        if !item.has_attr("test") {
+            continue;
+        }
+        let bare = decl.name.name.clone();
+        let mut seen: std::collections::BTreeSet<String> = [bare.clone()].into_iter().collect();
+        let mut kinds: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut worklist = vec![bare.clone()];
+        while let Some(name) = worklist.pop() {
+            if let Some(cs) = effects.get(&name) {
+                kinds.extend(cs.iter().cloned());
+            }
+            if let Some(next) = edges.get(&name) {
+                for n in next {
+                    if seen.insert(n.clone()) {
+                        worklist.push(n.clone());
+                    }
+                }
+            }
+        }
+        let provided = provided_kinds(decl);
+        let qualified = if module.is_empty() {
+            bare.clone()
+        } else {
+            format!("{}::{bare}", module.join("::"))
+        };
+        for kind in kinds.difference(&provided.caps) {
+            out.push(
+                Diagnostic::new(
+                    ErrorCode::Capability,
+                    decl.span,
+                    format!(
+                        "test `{qualified}` reaches effect `{kind}` without a provider: \
+                         the strict profile requires the test root to provide every kind \
+                         it reaches (`provides({kind} = …)`)"
+                    ),
+                )
+                .with_subcode("UNPROVIDED"),
+            );
+        }
+    }
+    out
 }
 
 /// Effects declared by an `extern "C"` block (`cap = "…"` or `eff(…)`).

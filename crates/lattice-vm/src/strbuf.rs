@@ -27,15 +27,17 @@ use crate::value::Value;
 
 /// Bytes of the `String` object itself.
 pub const STRING_OBJECT_BYTES: usize = 64;
-const LEN_OFFSET: usize = 0;
+pub(crate) const LEN_OFFSET: usize = 0;
 const CAP_OFFSET: usize = 8;
-const DATA_OFFSET: usize = 16;
+pub(crate) const DATA_OFFSET: usize = 16;
 /// Smallest byte block a growing string allocates.
 const MIN_CAPACITY: usize = 8;
 
-/// Whether `target` is one of the string runtime's builtins.
+/// Whether `target` is one of the string runtime's builtins. The `char`
+/// scalar constructor (`__lat_char_from_u32`, §12.2) rides the same family:
+/// it is text validation, not string storage.
 pub fn is_builtin(target: &str) -> bool {
-    target.starts_with("__lat_str_")
+    target.starts_with("__lat_str_") || target.starts_with("__lat_char_")
 }
 
 fn require(args: &[Value], count: usize, operation: &str) -> Result<(), Trap> {
@@ -103,6 +105,14 @@ fn new_object(host: &mut dyn DerivedHost) -> Result<u32, Trap> {
     write_u64(host, object, CAP_OFFSET, MIN_CAPACITY as u64)?;
     write_u64(host, object, DATA_OFFSET, u64::from(data))?;
     Ok(object)
+}
+
+/// A deep copy of the string object at `ptr`: fresh object and byte block
+/// with the same contents, so the copy can grow and be freed independently
+/// (`String::clone`, and the `String`-element arm of a vector clone).
+pub(crate) fn clone_object(host: &mut dyn DerivedHost, ptr: u32) -> Result<u32, Trap> {
+    let bytes = bytes_of(host, &Value::Ptr(ptr))?;
+    object_from_bytes(host, &bytes)
 }
 
 /// An object holding a copy of `bytes`.
@@ -299,6 +309,7 @@ pub fn execute(
 ) -> Result<DerivedResult, Trap> {
     let operation = target
         .strip_prefix("__lat_str_")
+        .or_else(|| target.strip_prefix("__lat_char_"))
         .ok_or_else(|| Trap::Runtime(format!("malformed string call `{target}`")))?;
     match operation {
         "new" => {
@@ -311,6 +322,45 @@ pub fn execute(
             Ok(DerivedResult::plain(Value::Ptr(object_from_bytes(
                 host, &bytes,
             )?)))
+        }
+        // `char::from_u32(u32) -> Option[char]` (§12.2): validate-only, like
+        // `str::from_utf8` — the scalar itself on valid input, the `-1`
+        // sentinel otherwise; lowering wraps the answer into the `Option`.
+        // A `char` is a Unicode scalar value: `<= U+10FFFF` and not a
+        // surrogate half (RFC 3629).
+        "from_u32" => {
+            require(args, 1, operation)?;
+            let code = args[0].as_int().unwrap_or(-1);
+            let valid = (0..=0x10_FFFF).contains(&code) && !(0xD800..=0xDFFF).contains(&code);
+            Ok(DerivedResult::plain(Value::Int(if valid {
+                code
+            } else {
+                -1
+            })))
+        }
+        "clone" => {
+            require(args, 1, operation)?;
+            let Value::Ptr(ptr) = &args[0] else {
+                return Err(Trap::Unsupported(
+                    "`clone` needs an owned string object".into(),
+                ));
+            };
+            Ok(DerivedResult::plain(Value::Ptr(clone_object(host, *ptr)?)))
+        }
+        // `str::from_utf8(&[u8]) -> Result[&str, u64]`: the runtime answers
+        // the sentinel `-1` for valid input, else the index where the first
+        // invalid sequence starts (std's `valid_up_to`); lowering wraps the
+        // answer into the `Result`. Validity is decided here, in the host,
+        // with the same DFA the C runtime spells for the native leg
+        // (`lat_str_from_utf8` in lattice-llvm's driver) — the two agree by
+        // the conformance corpus in the strings tests.
+        "from_utf8" => {
+            require(args, 1, operation)?;
+            let bytes = bytes_of(host, &args[0])?;
+            match core::str::from_utf8(&bytes) {
+                Ok(_) => Ok(DerivedResult::plain(Value::Int(-1))),
+                Err(e) => Ok(DerivedResult::plain(Value::Int(e.valid_up_to() as i128))),
+            }
         }
         // `StringBuf[cap]::from_str(&str) -> Result[own Self, cap]`: copy the
         // source bytes into the buffer's data area (`shift` bytes past its own

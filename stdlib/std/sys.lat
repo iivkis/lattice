@@ -4,21 +4,26 @@
 //! A kind `k` has exactly two ways to be served, and they meet at the
 //! provider trait `#[provider(k)]`: the sealed sys handler in this module,
 //! implemented over `#[bind]` primitives, and a user provider (`std::sim`
-//! today) implemented over ordinary values. The seam is declared here first
-//! and substituted later: until the `Cap[k]` elaboration lands (D-119 step
-//! 1), a sys handler is reached through facade functions that take the
-//! `&Cap[k]` borrow the entry injected, and the sys side of a kind is a
-//! function surface, not yet a value type. What is already true and must
-//! stay true: the binds that reach the world live in this module and
-//! nowhere else in `std` — a facade (`std::time`, `std::fs`, …) may call
-//! here, never declare a bind of its own (§12.2, `STD_FACADE_BIND`).
+//! today) implemented over ordinary values. The `Cap[k]` elaboration that
+//! chooses between them landed at D-119 step 1: a root's
+//! `provides(k = …)` elaborates the token type to the provider's, and in
+//! the default instantiation `Cap[k]` keeps its sealed-token meaning — so
+//! the sys handler of a kind is an `impl` of the kind's trait *on the
+//! token*, reached by a facade's trait call on the `&Cap[k]` borrow exactly
+//! as the provider's impl is reached under elaboration. What is already
+//! true and must stay true: the binds that reach the world live in this
+//! module and nowhere else in `std` — a facade (`std::time`, `std::fs`, …)
+//! may call here, never declare a bind of its own (§12.2, `STD_FACADE_BIND`).
 //!
 //! `#[provider(k)]` traits are declared once per kind, today in `std::sim`
-//! (`sim::clock::Clock`, `sim::rand::Draw`, `sim::fs::Fs`); the sys handler
-//! types that implement them land with the elaboration step, together with
-//! the `eff(k)` those trait methods will then declare. This module is the
-//! executable half that step substitutes: real binds, real costs, recorded
-//! crossings.
+//! (`sim::clock::Clock`, `sim::rand::Draw`, `sim::fs::Fs`); their methods
+//! declare `eff(k)`, which the sys handlers implement at exactly that
+//! effect and the providers discharge below (`eff()`). The handler impl on
+//! the token has landed for `clock`, `rand`, `stdio` and `fs` (below, over the
+//! sealed reads); the `fs` and `rand` substrates arrive as `&mut Cap[k]`,
+//! the handler receivers' shape, because both surfaces advance state. An `impl` on
+//! `Cap[k]` outside this module is refused at the name pass — the token's
+//! implementation is sealed here.
 
 /// The system clock: monotonic time from the host C library.
 pub mod clock {
@@ -37,9 +42,11 @@ pub mod clock {
     ///
     /// The seam a provider substitutes: `std::sim::clock::Fixed` answers
     /// the same trait question with a pinned number. A failed read answers
-    /// `0` — the monotonic origin — rather than trapping: the value is a
-    /// duration, and `0` is a duration a caller can reason about, while a
-    /// trap would make every time read a fallible operation.
+    /// `u64::MAX` — a reading no monotonic clock gives (it would take 584
+    /// years of uptime), so a failure poisons every duration computed from
+    /// it instead of masquerading as the plausible origin `0` (D-132).
+    /// With a valid clock id the read cannot fail in practice; if it ever
+    /// did, the answer must be loud, not soothing.
     // No `#[example]`: calling this function splices the bind block above,
     // and a bind boundary that has not passed the header preflight is
     // refused under default-options analysis (E5003) — the audit's headless
@@ -55,14 +62,15 @@ pub mod clock {
         if rc == 0i32 {
             (ts.tv_sec as u64) * 1_000_000_000u64 + (ts.tv_nsec as u64)
         } else {
-            0u64
+            18446744073709551615u64
         }
     }
 
     /// The wall clock (`CLOCK_REALTIME`): whole seconds since the epoch and
     /// the nanosecond remainder, as one read — the pair `std::time::SystemTime`
     /// is built from, so the two halves can never disagree. A failed read
-    /// answers the epoch `(0, 0)`, for the same reason `now_nanos` answers `0`.
+    /// answers the maximal pair, for the same reason `now_nanos` answers
+    /// `u64::MAX` (D-132): failure poisons, it does not soothe.
     // No `#[example]` for the reason `now_nanos` carries above.
     pub fn wall_clock(cap: &Cap[clock]) -> (i64, u64)
         requires true
@@ -71,7 +79,11 @@ pub mod clock {
     {
         let mut ts = Timespec { tv_sec: 0i64, tv_nsec: 0i64 };
         let rc = clock_gettime(0i32, &mut ts);
-        if rc == 0i32 { (ts.tv_sec, ts.tv_nsec as u64) } else { (0i64, 0u64) }
+        if rc == 0i32 {
+            (ts.tv_sec, ts.tv_nsec as u64)
+        } else {
+            (9223372036854775807i64, 18446744073709551615u64)
+        }
     }
 
     /// Whole seconds on the monotonic clock, or `-1` when the read failed.
@@ -84,5 +96,870 @@ pub mod clock {
         let mut ts = Timespec { tv_sec: 0i64, tv_nsec: 0i64 };
         let rc = clock_gettime(1i32, &mut ts);
         if rc == 0i32 { ts.tv_sec } else { -1i64 }
+    }
+
+    /// The sys handler of the kind (D-119): the `clock` provider trait on
+    /// the token itself. A facade's `cap.now_nanos()` in the default
+    /// instantiation — no root named a provider, so the receiver keeps its
+    /// `Cap[clock]` type — resolves here, and the body is the sealed read
+    /// above, so the bind crossing and its cost are exactly the free
+    /// function's. In a `provides(clock = …)` instantiation this impl is
+    /// not linked at all: the elaborated receiver resolves to the
+    /// provider's impl, and no bind of the kind enters that expansion.
+    impl std::sim::clock::Clock for Cap[clock] {
+        fn now_nanos(&self) -> u64
+            eff(clock) cost(time <= 16, work <= 16, mem <= 16)
+        {
+            now_nanos(self)
+        }
+
+        fn wall(&self) -> (i64, u64)
+            eff(clock) cost(time <= 16, work <= 16, mem <= 16)
+        {
+            wall_clock(self)
+        }
+    }
+}
+
+/// The system filesystem: descriptor I/O from POSIX (`open`/`read`/`write`/
+/// `close`/`lseek`/`fsync`) and the path surface (`stat`/`fstat`/`unlink`/
+/// `rename`/`mkdir`). This is the executable half the `std::fs`
+/// facade is built over, exactly as `clock` stands under `std::time`:
+/// raw descriptor numbers and byte counts here, `File` and error enums
+/// there. The numbers are the host ABI (`O_RDONLY` is `0`, the create
+/// triple `577` below is `O_WRONLY|O_CREAT|O_TRUNC` = `01|0100|01000`
+/// octal, mode `0666` octal is `438`); the facade never spells them.
+pub mod fs {
+    /// `struct stat` as the host ABI lays it out (glibc, the platforms
+    /// this toolchain's gates run on): ninety-six bytes of named fields
+    /// in kernel order, then padding to the full 144. Only `st_mode`,
+    /// `st_size` and the `st_mtim` pair are read — the rest is spelled
+    /// so the offsets land where the kernel writes them. Like the
+    /// octal constants on `open_create` above, this is a host-ABI
+    /// assumption stated plainly: a port to another ABI respells the
+    /// padding, nothing else.
+    #[repr("C")]
+    struct StatBuf {
+        dev: u64,
+        ino: u64,
+        nlink: u64,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        pad0: u32,
+        rdev: u64,
+        size: i64,
+        blksize: i64,
+        blocks: i64,
+        atim_sec: i64,
+        atim_nsec: i64,
+        mtim_sec: i64,
+        mtim_nsec: i64,
+        ctim_sec: i64,
+        ctim_nsec: i64,
+        pad1: u64,
+        pad2: u64,
+        pad3: u64,
+    }
+
+    #[bind(lib = "c", header = "fcntl.h", cap = "fs")]
+    extern "C" {
+        // `open` is variadic in C; the three-argument spelling used here
+        // (path, flags, mode) is the form every call in this module makes,
+        // and the mode argument is simply unread when the flags do not
+        // create. The header preflight accepts the fixed prototype against
+        // the variadic declaration (a warning there, never a wrong call:
+        // both spellings put the same three words in the same registers).
+        fn open(path: &str, flags: i32, mode: u32) -> i32;
+    }
+
+    #[bind(lib = "c", header = "unistd.h", cap = "fs")]
+    extern "C" {
+        fn read(fd: i32, buf: &mut [u8], count: u64) -> i64;
+        fn write(fd: i32, buf: &[u8], count: u64) -> i64;
+        fn close(fd: i32) -> i32;
+        fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+        fn fsync(fd: i32) -> i32;
+        fn unlink(path: &str) -> i32;
+    }
+
+    #[bind(lib = "c", header = "stdio.h", cap = "fs")]
+    extern "C" {
+        fn rename(old: &str, new: &str) -> i32;
+    }
+
+    #[bind(lib = "c", header = "sys/stat.h", cap = "fs")]
+    extern "C" {
+        fn stat(path: &str, buf: &mut StatBuf) -> i32;
+        fn fstat(fd: i32, buf: &mut StatBuf) -> i32;
+        fn mkdir(path: &str, mode: u32) -> i32;
+    }
+
+    // Directory enumeration for `dir_count`/`dir_entry` below. The
+    // `DIR*` handle crosses as the `u64` its bits ride in — this
+    // build spells no raw-pointer value a program can hold, and an
+    // integer word carries the address through both executors'
+    // bind marshalling unchanged (measured on VM and native). Entry
+    // names are copied out with `memcpy` from `d_name`'s known
+    // offset in `struct dirent` (19 bytes: ino 8 + off 8 + reclen 2
+    // + type 1, glibc x86_64 — the same stated-ABI assumption
+    // `StatBuf` carries), never by reading the struct's array field
+    // from lattice: an `Arr` field read back across a bind does not
+    // survive either executor (measured). `readdir`'s internal
+    // buffer is per-stream and this handler is single-threaded by
+    // construction, so the plain spelling is safe here.
+    #[bind(lib = "c", header = "dirent.h", cap = "fs")]
+    extern "C" {
+        fn opendir(path: &str) -> u64;
+        fn readdir(dir: u64) -> u64;
+        fn closedir(dir: u64) -> i32;
+    }
+
+    #[bind(lib = "c", header = "string.h", cap = "fs")]
+    extern "C" {
+        fn memcpy(dst: &mut [u8], src: u64, n: u64) -> u64;
+    }
+
+    impl StatBuf {
+        /// A zeroed answer buffer: the kernel writes the fields it
+        /// fills; the padding and any field a short answer leaves are
+        /// read as the zeros they were initialised with.
+        fn zero() -> StatBuf
+            eff() cost(time <= 16, work <= 16, mem <= 16)
+        {
+            StatBuf {
+                dev: 0u64, ino: 0u64, nlink: 0u64, mode: 0u32, uid: 0u32, gid: 0u32,
+                pad0: 0u32, rdev: 0u64, size: 0i64, blksize: 0i64, blocks: 0i64,
+                atim_sec: 0i64, atim_nsec: 0i64, mtim_sec: 0i64, mtim_nsec: 0i64,
+                ctim_sec: 0i64, ctim_nsec: 0i64, pad1: 0u64, pad2: 0u64, pad3: 0u64,
+            }
+        }
+
+        /// The trait's metadata tuple read out of a filled answer:
+        /// `(rc, len, is_dir, is_file, mtime_sec, mtime_nsec)`. The kind
+        /// bits are `S_IFMT` (`060000` octal `61440`): directory `040000`
+        /// (`16384`), regular file `0100000` (`32768`); anything else — a
+        /// fifo, a socket, a device — is neither, which is the honest
+        /// answer for the two questions the facade asks.
+        fn parts(&self) -> (i32, u64, bool, bool, i64, u64)
+            eff() cost(time <= 16, work <= 16, mem = 0)
+        {
+            let kind = self.mode & 61440u32;
+            (0i32, self.size as u64, kind == 16384u32, kind == 32768u32, self.mtim_sec, self.mtim_nsec as u64)
+        }
+    }
+
+    /// Open `path` read-only. The descriptor, or `-1` when the open failed
+    /// (the errno kind is not crossed — see the `std::fs` header).
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn open_ro(cap: &mut Cap[fs], path: &str) -> i32
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        open(path, 0i32, 0u32)
+    }
+
+    /// Open `path` for writing, creating it if needed and truncating it if
+    /// it exists (mode `0666` subject to the process umask). The descriptor,
+    /// or `-1` when the open failed.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn open_create(cap: &mut Cap[fs], path: &str) -> i32
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        open(path, 577i32, 438u32)
+    }
+
+    /// Read up to `buf.len()` bytes from `fd` into `buf`: the byte count
+    /// (`0` at end of file), or `-1` on error.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn read_into(cap: &mut Cap[fs], fd: i32, buf: &mut [u8]) -> i64
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        read(fd, buf, buf.len())
+    }
+
+    /// Write `buf` to `fd`: the byte count written (possibly short), or
+    /// `-1` on error.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn write_from(cap: &mut Cap[fs], fd: i32, buf: &[u8]) -> i64
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        write(fd, buf, buf.len())
+    }
+
+    /// Close `fd`: `0` on success, `-1` on error.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn close_fd(cap: &mut Cap[fs], fd: i32) -> i32
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        close(fd)
+    }
+
+    /// Move `fd`'s position by `offset` under `whence` (`0` from the start,
+    /// `1` from the current position, `2` from the end): the new position,
+    /// or `-1` on error.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn seek_to(cap: &mut Cap[fs], fd: i32, offset: i64, whence: i32) -> i64
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        lseek(fd, offset, whence)
+    }
+
+    /// Flush `fd`'s data and metadata to the device: `0` on success, `-1`
+    /// on error.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn sync_fd(cap: &mut Cap[fs], fd: i32) -> i32
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        fsync(fd)
+    }
+
+    /// Metadata of `path` as the trait tuple: `(rc, len, is_dir,
+    /// is_file, mtime_sec, mtime_nsec)`, `rc` nonzero on refusal.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn stat_path(cap: &mut Cap[fs], path: &str) -> (i32, u64, bool, bool, i64, u64)
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        let mut buf = StatBuf::zero();
+        let rc = stat(path, &mut buf);
+        if rc == 0i32 { buf.parts() } else { (-1i32, 0u64, false, false, 0i64, 0u64) }
+    }
+
+    /// Metadata of the open descriptor `fd`, as `stat_path`.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn stat_fd(cap: &mut Cap[fs], fd: i32) -> (i32, u64, bool, bool, i64, u64)
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        let mut buf = StatBuf::zero();
+        let rc = fstat(fd, &mut buf);
+        if rc == 0i32 { buf.parts() } else { (-1i32, 0u64, false, false, 0i64, 0u64) }
+    }
+
+    /// Remove the file at `path`: `0` on success, `-1` on refusal
+    /// (missing, a directory, unpermitted — the errno kind is not
+    /// crossed, as everywhere in this substrate).
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn unlink_path(cap: &mut Cap[fs], path: &str) -> i32
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        unlink(path)
+    }
+
+    /// Rename `from` to `to`: `0` on success, `-1` on refusal.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn rename_path(cap: &mut Cap[fs], from: &str, to: &str) -> i32
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        rename(from, to)
+    }
+
+    /// Create the single directory `path` (mode `0777` subject to the
+    /// process umask): `0` on success, `-1` on refusal — taken name or
+    /// missing parent alike.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn mkdir_path(cap: &mut Cap[fs], path: &str) -> i32
+        requires true
+        ensures true
+        eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        mkdir(path, 511u32)
+    }
+
+    /// Whether the directory entry whose name now sits in `peek`
+    /// (its first bytes, NUL-space beyond) is `.` or `..` — the two
+    /// names enumeration never counts. Three bytes decide it: a
+    /// leading `.` followed by NUL, or by `.` and NUL.
+    fn is_dot_name(peek: &[u8]) -> bool
+        eff() cost(time <= 16, work <= 16, mem = 0)
+    {
+        let b0: u8 = if peek.len() > 0u64 { peek[0u64] } else { 0u8 };
+        let b1: u8 = if peek.len() > 1u64 { peek[1u64] } else { 0u8 };
+        let b2: u8 = if peek.len() > 2u64 { peek[2u64] } else { 0u8 };
+        if b0 == 46u8 {
+            if b1 == 0u8 {
+                true
+            } else if b1 == 46u8 {
+                b2 == 0u8
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    }
+
+    /// How many entries sit directly in the directory `path`
+    /// (`.`/`..` excluded), or `-1` when the directory cannot be
+    /// opened. The stream is walked once and closed either way.
+    ///
+    /// The `19` in `ent + 19` below (and at the other two `memcpy`
+    /// sites in this module) is the offset of `d_name` in the host
+    /// `struct dirent`: `ino` 8 + `off` 8 + `reclen` 2 + `type` 1, on
+    /// the Linux x86_64 ABI this build targets — the same class of
+    /// host constant as `AF_INET`/`SOCK_DGRAM` in the `net` module.
+    /// It is stated here, once, rather than derived per site, because
+    /// a pointer-returning bind cannot spell the field yet; if the
+    /// target ABI changes, this offset is the one place that lies.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn dir_count(cap: &mut Cap[fs], path: &str) -> i32
+        requires true
+        ensures true
+        eff(fs) cost(time <= 1000000, work <= 1000000, mem <= 64)
+    {
+        let dir: u64 = opendir(path);
+        if dir == 0u64 {
+            -1i32
+        } else {
+            let mut peek: own ByteBuf[4] = ByteBuf::new();
+            let mut pi: u64 = 0u64;
+            while pi < 4u64 {
+                match peek.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+                pi = pi + 1u64;
+            }
+            let mut cnt: i64 = 0i64;
+            let mut live: bool = true;
+            while live {
+                let ent: u64 = readdir(dir);
+                if ent == 0u64 {
+                    live = false;
+                } else {
+                    let copied: u64 = memcpy(peek.as_mut_bytes(), ent + 19u64, 4u64);
+                    if copied == 0u64 {
+                        live = false;
+                    } else if !is_dot_name(peek.as_bytes()) {
+                        cnt = cnt + 1i64;
+                    }
+                }
+            }
+            peek.free();
+            let z: i32 = closedir(dir);
+            if z == 0i32 { cnt as i32 } else { -1i32 }
+        }
+    }
+
+    /// Copy the name of the `idx`-th entry directly in `path`
+    /// (`.`/`..` skipped, enumeration order) into `buf`: the name's
+    /// byte count, or `-1` — the directory cannot be opened, there
+    /// is no such entry, or no NUL fits in `buf` (a name at least
+    /// `buf.len()` long; host names end within 256 bytes, so a
+    /// 256-byte buffer always answers). The stream is closed either
+    /// way; a failed copy still counts as a refusal, never a
+    /// truncated name.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn dir_entry(cap: &mut Cap[fs], path: &str, idx: u64, buf: &mut [u8]) -> i64
+        requires true
+        ensures true
+        eff(fs) cost(time <= 4096 * (buf.len() + 1), work <= 4096 * (buf.len() + 1), mem <= 512)
+    {
+        let dir: u64 = opendir(path);
+        if dir == 0u64 {
+            -1i64
+        } else {
+            let mut peek: own ByteBuf[4] = ByteBuf::new();
+            let mut pi: u64 = 0u64;
+            while pi < 4u64 {
+                match peek.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+                pi = pi + 1u64;
+            }
+            let mut seen: u64 = 0u64;
+            let mut hit: u64 = 0u64;
+            let mut live: bool = true;
+            while live {
+                let ent: u64 = readdir(dir);
+                if ent == 0u64 {
+                    live = false;
+                } else {
+                    let copied: u64 = memcpy(peek.as_mut_bytes(), ent + 19u64, 4u64);
+                    if copied == 0u64 {
+                        live = false;
+                    } else if is_dot_name(peek.as_bytes()) {
+                    } else if seen == idx {
+                        hit = ent;
+                        live = false;
+                    } else {
+                        seen = seen + 1u64;
+                    }
+                }
+            }
+            peek.free();
+            if hit == 0u64 {
+                let z: i32 = closedir(dir);
+                if z == 0i32 { -1i64 } else { -1i64 }
+            } else {
+                let m: u64 = buf.len();
+                let copied2: u64 = memcpy(buf, hit + 19u64, m);
+                let z2: i32 = closedir(dir);
+                if z2 != 0i32 {
+                    -1i64
+                } else if copied2 == 0u64 {
+                    -1i64
+                } else {
+                    let nlen: i64 = fold (j = 0u64, cnt = -1i64, halt = false)
+                      meas(m - j, LINEAR) inv(j <= m) init by lia
+                    {
+                        if j < m {
+                            if halt {
+                                next j = j + 1u64, cnt = cnt, halt = halt;
+                            } else if j < buf.len() {
+                                if buf[j] == 0u8 {
+                                    next j = j + 1u64, cnt = j as i64, halt = true;
+                                } else {
+                                    next j = j + 1u64, cnt = cnt, halt = halt;
+                                }
+                            } else {
+                                next j = j + 1u64, cnt = cnt, halt = halt;
+                            }
+                        } else {
+                            done cnt;
+                        }
+                    };
+                    nlen
+                }
+            }
+        }
+    }
+
+    /// The sys handler of the kind (D-119 step 2): the `fs` provider
+    /// trait's descriptor surface on the token itself. A facade's
+    /// `cap.open_ro(..)` / `cap.read_into(..)` / … in the default
+    /// instantiation resolves here, and the bodies are the sealed
+    /// descriptor calls above — the crossing and its cost are exactly
+    /// the free functions'. The substrate arrives as `&mut Cap[fs]`
+    /// (the handler receiver's shape: an open table's positions advance,
+    /// so the trait's methods take `&mut self`, and a mutable borrow
+    /// read through the mode is still the injected token — the bind gate
+    /// strips the mode). The descriptor surface and the path surface
+    /// (`stat`/`unlink`/`rename`/`mkdir`) are implemented; the &self
+    /// queries `stat`/`read_at` stay the provider's test-facing ones and
+    /// are never asked of the token (as `draw` is never asked of
+    /// `Cap[rand]`).
+    impl std::sim::fs::Fs for Cap[fs] {
+        fn open_ro(&mut self, path: &str) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            open_ro(self, path)
+        }
+
+        fn open_create(&mut self, path: &str) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            open_create(self, path)
+        }
+
+        fn read_into(&mut self, fd: i32, buf: &mut [u8]) -> i64
+            eff(fs) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+        {
+            read_into(self, fd, buf)
+        }
+
+        fn write_from(&mut self, fd: i32, buf: &[u8]) -> i64
+            eff(fs) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+        {
+            write_from(self, fd, buf)
+        }
+
+        fn close_fd(&mut self, fd: i32) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            close_fd(self, fd)
+        }
+
+        fn seek_to(&mut self, fd: i32, offset: i64, whence: i32) -> i64
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            seek_to(self, fd, offset, whence)
+        }
+
+        fn sync_fd(&mut self, fd: i32) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            sync_fd(self, fd)
+        }
+
+        fn stat_path(&mut self, path: &str) -> (i32, u64, bool, bool, i64, u64)
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            stat_path(self, path)
+        }
+
+        fn stat_fd(&mut self, fd: i32) -> (i32, u64, bool, bool, i64, u64)
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            stat_fd(self, fd)
+        }
+
+        fn unlink_path(&mut self, path: &str) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            unlink_path(self, path)
+        }
+
+        fn rename_path(&mut self, from: &str, to: &str) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            rename_path(self, from, to)
+        }
+
+        fn mkdir_path(&mut self, path: &str) -> i32
+            eff(fs) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            mkdir_path(self, path)
+        }
+
+        fn dir_count(&mut self, path: &str) -> i32
+            eff(fs) cost(time <= 4096, work <= 4096, mem <= 64)
+        {
+            dir_count(self, path)
+        }
+
+        fn dir_entry(&mut self, path: &str, idx: u64, buf: &mut [u8]) -> i64
+            eff(fs) cost(time <= 4096 * (buf.len() + 1), work <= 4096 * (buf.len() + 1), mem <= 512)
+        {
+            dir_entry(self, path, idx, buf)
+        }
+    }
+}
+
+/// The system random source: kernel entropy from `getrandom(2)` through
+/// libc. This is the executable half the `std::rand` facade is built
+/// over, exactly as `clock` stands under `std::time` and `fs` under
+/// `std::fs`: one stateless syscall per fill, no descriptor to own, so
+/// unlike `fs` there is nothing here for a facade to wrap beyond the
+/// error shape. Determinism is the provider's business (`sim::rand::Tape`
+/// answers the same trait question from a seeded state); the sys side
+/// promises only that the bytes came from the kernel, and says so by
+/// refusing (`-1`) when the kernel does not answer.
+pub mod rand {
+    #[bind(lib = "c", header = "sys/random.h", cap = "rand")]
+    extern "C" {
+        fn getrandom(buf: &mut [u8], count: u64, flags: u32) -> i64;
+    }
+
+    /// Fill `buf` entirely from the kernel random source: `0` when every
+    /// byte was filled, `-1` when the source refused (an error, or a
+    /// zero-progress answer the loop will not spin on). A short fill is
+    /// looped over here, in the sealed module, so the facade sees one
+    /// crossing per call-site fill the kernel grants at once — on a
+    /// refusal partway the buffer holds the bytes granted before it and
+    /// the caller discards them by construction of the error path.
+    ///
+    /// The token arrives as `&mut Cap[rand]` — the handler receiver's
+    /// shape: a draw/fill advances the source, so the trait's methods take
+    /// `&mut self`, and a mutable borrow read through the mode is still
+    /// the injected token (the bind gate strips the mode). This function
+    /// is the sys handler's substrate, reached through the trait impl
+    /// below; the facade no longer calls it directly.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn fill_bytes(cap: &mut Cap[rand], buf: &mut [u8]) -> i64
+        requires true
+        ensures true
+        eff(rand) cost(time <= 32 * (buf.len() + 1), work <= 32 * (buf.len() + 1), mem <= 32 * (buf.len() + 1))
+    {
+        let n: u64 = buf.len();
+        fold (off = 0u64) meas(n - off, LINEAR) inv(off <= n) init by lia {
+            if off < n {
+                let r = getrandom(&mut buf[off..], n - off, 0u32);
+                if r > 0i64 {
+                    let nxt = off + (r as u64);
+                    if nxt > off && nxt <= n {
+                        next off = nxt;
+                    } else {
+                        done -1i64;
+                    }
+                } else {
+                    done -1i64;
+                }
+            } else {
+                done 0i64;
+            }
+        }
+    }
+
+    /// The sys handler of the kind (D-119 step 2): the `rand` provider
+    /// trait on the token itself. `fill` is the sealed loop above — short
+    /// kernel grants looped to a full buffer, so the facade's one
+    /// question crosses once per grant the kernel makes. `draw` is
+    /// deliberately not implemented here: the facade asks only `fill`,
+    /// and a call to `cap.draw()` in the default instantiation answers
+    /// `E1004` at the call site rather than a word ground out of a
+    /// `getrandom` the trait never asked this handler for. In a
+    /// `provides(rand = …)` instantiation this impl is not linked at all.
+    impl std::sim::rand::Draw for Cap[rand] {
+        fn fill(&mut self, buf: &mut [u8]) -> i64
+            eff(rand) cost(time <= 32 * (buf.len() + 1), work <= 32 * (buf.len() + 1), mem <= 32 * (buf.len() + 1))
+        {
+            fill_bytes(self, buf)
+        }
+    }
+}
+
+/// The system standard streams: descriptors 0/1/2 over the same POSIX
+/// `read`/`write` the `fs` module binds. The bind functions here carry
+/// distinct lattice names (`stdio_read`/`stdio_write`) bound to the C
+/// symbols `read`/`write` by `#[symbol]`: the bind table is keyed by
+/// lattice name, so a second declaration of a bare `read` in a program
+/// that splices both `sys::fs` and this module would collide — the
+/// rename is what lets a program use files and stdio in one crossing
+/// surface. Descriptors are the caller's numbers (the facade's handles
+/// carry 0/1/2); this module owns no lifecycle for them and never
+/// closes them.
+pub mod stdio {
+    #[bind(lib = "c", header = "unistd.h", cap = "stdio")]
+    extern "C" {
+        #[symbol(symbol = "read")]
+        fn stdio_read(fd: i32, buf: &mut [u8], count: u64) -> i64;
+
+        #[symbol(symbol = "write")]
+        fn stdio_write(fd: i32, buf: &[u8], count: u64) -> i64;
+    }
+
+    /// Read up to `buf.len()` bytes from `fd` into `buf`: the byte count
+    /// (`0` at end of file), or `-1` on error. The token is `&mut` — the
+    /// `rand`/`fs` substrate shape: the trait receiver is `&mut self`
+    /// (providers keep state), and the bind gate reads the token through
+    /// this module with no `&mut → &` coercion available.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn read_from(cap: &mut Cap[stdio], fd: i32, buf: &mut [u8]) -> i64
+        requires true
+        ensures true
+        eff(stdio) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        stdio_read(fd, buf, buf.len())
+    }
+
+    /// Write `buf` to `fd`: the byte count written (possibly short), or
+    /// `-1` on error.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn write_to(cap: &mut Cap[stdio], fd: i32, buf: &[u8]) -> i64
+        requires true
+        ensures true
+        eff(stdio) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        stdio_write(fd, buf, buf.len())
+    }
+
+    /// The sys handler of the kind (D-119 step 2): the `stdio` provider
+    /// trait on the token itself. A facade's `cap.read_from(..)` /
+    /// `cap.write_to(..)` in the default instantiation resolves here, and
+    /// the bodies are the sealed descriptor reads/writes above — the
+    /// crossing and its cost are exactly the free functions'. In a
+    /// `provides(stdio = …)` instantiation this impl is not linked at
+    /// all, and no bind of the kind enters that expansion.
+    impl std::sim::stdio::Stdio for Cap[stdio] {
+        fn read_from(&mut self, fd: i32, buf: &mut [u8]) -> i64
+            eff(stdio) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            read_from(self, fd, buf)
+        }
+
+        fn write_to(&mut self, fd: i32, buf: &[u8]) -> i64
+            eff(stdio) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            write_to(self, fd, buf)
+        }
+    }
+}
+
+/// The system datagram network: UDP over POSIX (`socket`/`bind`/`sendto`/
+/// `recvfrom`/`close`, one blocking call per operation — SPEC §4.6.7:
+/// blocking I/O is the only I/O, and the adapter issues at most one
+/// syscall per call, with no userspace copy between caller buffers and
+/// the kernel). This is the executable half the `std::net` facade is
+/// built over, exactly as `fs` stands under `std::fs`: descriptor
+/// numbers and byte counts here, `UdpSocket` and `SockAddr` there. The
+/// numbers are the host ABI (`AF_INET` and `SOCK_DGRAM` are both `2` on
+/// the platforms this build runs on; the address length `16` is
+/// `sizeof(struct sockaddr_in)`); the facade never spells them.
+pub mod net {
+    /// `struct sockaddr_in` as the host ABI lays it out: family, port
+    /// and address in network order, eight bytes of zero padding to the
+    /// full sixteen. The address travels as one word whose in-memory
+    /// bytes are the four octets in order (see `sockaddr_v4`).
+    #[repr("C")]
+    struct SockaddrIn { family: u16, port: u16, addr: u32, zero: u64 }
+
+    /// `socklen_t` behind a struct ref: a bare `&u32` bind parameter
+    /// lowers by value, so the length travels in a one-field struct
+    /// (same reason `StatBuf` crosses as a struct).
+    #[repr("C")]
+    struct AddrLen { n: u32 }
+
+    #[bind(lib = "c", header = "sys/socket.h", cap = "net")]
+    extern "C" {
+        fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+        fn bind(fd: i32, addr: &SockaddrIn, len: u32) -> i32;
+        fn sendto(fd: i32, buf: &[u8], len: u64, flags: i32, addr: &SockaddrIn, addrlen: u32) -> i64;
+        fn recvfrom(fd: i32, buf: &mut [u8], len: u64, flags: i32, addr: &mut SockaddrIn, addrlen: &AddrLen) -> i64;
+    }
+
+    // `close` carries its own lattice name bound to the C symbol by
+    // `#[symbol]` — the `sys::fs` module's `close` bind would collide
+    // in a program splicing both (the `stdio_read` precedent).
+    #[bind(lib = "c", header = "unistd.h", cap = "net")]
+    extern "C" {
+        #[symbol(symbol = "close")]
+        fn net_close(fd: i32) -> i32;
+    }
+
+    /// Byte-reverse a 32-bit word: the packed address `a<<24|b<<16|c<<8|d`
+    /// the trait carries becomes the word whose memory bytes are
+    /// `a, b, c, d` — the network order `sockaddr_in` wants — on the
+    /// little-endian hosts this build runs on (stated plainly, like the
+    /// octal constants in `fs`: a big-endian port drops the reversal).
+    #[example(r#"use std::sys::net::swap32;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  if swap32(0x01020304u32) == 0x04030201u32 && swap32(0xFF000000u32) == 0x000000FFu32 { 0 } else { 1 }
+}"#)]
+    pub fn swap32(x: u32) -> u32
+        eff() cost(time <= 16, work <= 16, mem = 0)
+    {
+        ((x & 0xFFu32) << 24u32)
+            | (((x >> 8u32) & 0xFFu32) << 16u32)
+            | (((x >> 16u32) & 0xFFu32) << 8u32)
+            | (x >> 24u32)
+    }
+
+    /// Byte-reverse a 16-bit word: `htons` spelled in arithmetic (the
+    /// bind it would take crosses none of the callers' effects here —
+    /// `sockaddr_v4` stays pure). Its own inverse, so the receive side
+    /// decodes a network-order port with the same call.
+    #[example(r#"use std::sys::net::swap16;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  if swap16(0x1234u16) == 0x3412u16 && swap16(0x00FFu16) == 0xFF00u16 { 0 } else { 1 }
+}"#)]
+    pub fn swap16(x: u16) -> u16
+        eff() cost(time <= 16, work <= 16, mem = 0)
+    {
+        ((x & 0xFFu16) << 8u16) | (x >> 8u16)
+    }
+
+    /// The `sockaddr_in` for `(ip, port)`: family `AF_INET`, port in
+    /// network order, address bytes reversed as above.
+    pub fn sockaddr_v4(ip: u32, port: u16) -> SockaddrIn
+        eff() cost(time <= 32, work <= 32, mem <= 32)
+    {
+        SockaddrIn { family: 2u16, port: swap16(port), addr: swap32(ip), zero: 0u64 }
+    }
+
+    /// Bind a UDP socket to `(ip, port)`: the descriptor, or `-1` when
+    /// the socket or the bind refused (a descriptor the bind refuses is
+    /// closed here, not leaked into the caller's hand).
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn udp_bind(cap: &mut Cap[net], ip: u32, port: u16) -> i32
+        requires true
+        ensures true
+        eff(net) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        let fd = socket(2i32, 2i32, 0i32);
+        if fd < 0i32 {
+            -1i32
+        } else if bind(fd, &sockaddr_v4(ip, port), 16u32) == 0i32 {
+            fd
+        } else {
+            match net_close(fd) {
+                _ => -1i32,
+            }
+        }
+    }
+
+    /// Send `data` from `fd` to `(ip, port)`: the count sent (possibly
+    /// short), or `-1` on refusal.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn udp_send(cap: &mut Cap[net], fd: i32, ip: u32, port: u16, data: &[u8]) -> i64
+        requires true
+        ensures true
+        eff(net) cost(time <= 64 * (data.len() + 1), work <= 64 * (data.len() + 1), mem <= 64 * (data.len() + 1))
+    {
+        sendto(fd, data, data.len(), 0i32, &sockaddr_v4(ip, port), 16u32)
+    }
+
+    /// Receive one datagram on `fd` into `buf`: `(count, src_ip,
+    /// src_port)` with the address byte-reversed back to the packed
+    /// form and the port decoded, or `(-1, 0, 0)` on refusal. A
+    /// datagram longer than `buf` is truncated by the kernel and the
+    /// rest discarded, `recvfrom`'s behaviour.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn udp_recv(cap: &mut Cap[net], fd: i32, buf: &mut [u8]) -> (i64, u32, u16)
+        requires true
+        ensures true
+        eff(net) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+    {
+        let mut sa = SockaddrIn { family: 0u16, port: 0u16, addr: 0u32, zero: 0u64 };
+        let alen = AddrLen { n: 16u32 };
+        let n = recvfrom(fd, buf, buf.len(), 0i32, &mut sa, &alen);
+        if n >= 0i64 {
+            (n, swap32(sa.addr), swap16(sa.port))
+        } else {
+            (-1i64, 0u32, 0u16)
+        }
+    }
+
+    /// Close `fd`: `0` on success, `-1` on refusal.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn udp_close(cap: &mut Cap[net], fd: i32) -> i32
+        requires true
+        ensures true
+        eff(net) cost(time <= 32, work <= 32, mem <= 32)
+    {
+        net_close(fd)
+    }
+
+    /// The sys handler of the kind (D-119): the `net` provider trait on
+    /// the token itself. A facade's `cap.udp_bind(..)` / … in the
+    /// default instantiation resolves here, and the bodies are the
+    /// sealed datagram calls above — the crossing and its cost are
+    /// exactly the free functions'. In a `provides(net = …)`
+    /// instantiation this impl is not linked at all.
+    impl std::sim::net::Net for Cap[net] {
+        fn udp_bind(&mut self, ip: u32, port: u16) -> i32
+            eff(net) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            udp_bind(self, ip, port)
+        }
+
+        fn udp_send(&mut self, fd: i32, ip: u32, port: u16, data: &[u8]) -> i64
+            eff(net) cost(time <= 64 * (data.len() + 1), work <= 64 * (data.len() + 1), mem <= 64 * (data.len() + 1))
+        {
+            udp_send(self, fd, ip, port, data)
+        }
+
+        fn udp_recv(&mut self, fd: i32, buf: &mut [u8]) -> (i64, u32, u16)
+            eff(net) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+        {
+            udp_recv(self, fd, buf)
+        }
+
+        fn udp_close(&mut self, fd: i32) -> i32
+            eff(net) cost(time <= 32, work <= 32, mem <= 32)
+        {
+            udp_close(self, fd)
+        }
     }
 }

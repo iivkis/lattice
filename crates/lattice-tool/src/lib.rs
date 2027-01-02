@@ -10,6 +10,7 @@
 
 pub mod audit;
 pub mod doc;
+pub mod driver;
 pub mod explain;
 pub mod format;
 pub mod json;

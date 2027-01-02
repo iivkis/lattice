@@ -112,7 +112,13 @@ pub const HARD_KEYWORDS: &[&str] = &[
 pub const RESERVED_KEYWORDS: &[&str] = &["loop", "dyn", "gen"];
 
 /// Soft keywords: contextual only (§2.1).
+/// `field` and `step` are soft too (`docs/SIMULATION.md` §4.1, §4.3):
+/// `step` is the established name of a stream step function, and `field`
+/// is a field name in half the structs ever written, so both are
+/// recognised contextually by the parser, never reserved.
 pub const SOFT_KEYWORDS: &[&str] = &[
+    "field",
+    "step",
     "requires",
     "ensures",
     "eff",

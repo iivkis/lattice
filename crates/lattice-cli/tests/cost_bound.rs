@@ -24,10 +24,7 @@ fn check(name: &str, src: &str) -> Output {
 }
 
 fn run_check(p: &Path) -> Output {
-    Command::new(BIN)
-        .args(["check", p.to_str().unwrap()])
-        .output()
-        .expect("run lat check")
+    lattice_tool::driver::with_driver(BIN, |d| d.run(&["check", p.to_str().unwrap()], &[], None).into_output())
 }
 
 fn text(o: &Output) -> String {

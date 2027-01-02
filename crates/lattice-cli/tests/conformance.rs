@@ -16,10 +16,9 @@ const CELLS_STRICT: usize = 14161;
 const CELLS_FAST: usize = 14623;
 
 fn lat(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_lat"))
-        .args(args)
-        .output()
-        .expect("lat runs")
+    lattice_tool::driver::with_driver(env!("CARGO_BIN_EXE_lat"), |d| {
+        d.run(args, &[], None).into_output()
+    })
 }
 
 #[test]
@@ -90,11 +89,14 @@ fn missing_clang_is_unchecked_not_a_failure() {
     let empty = lattice_tool::scratch::base()
         .join(format!("lat-conformance-empty-path-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
-    let o = Command::new(env!("CARGO_BIN_EXE_lat"))
-        .args(["conformance", "--op-matrix", "all", "--json"])
-        .env("PATH", &empty)
-        .output()
-        .unwrap();
+    let o = lattice_tool::driver::with_driver(env!("CARGO_BIN_EXE_lat"), |d| {
+        d.run(
+            &["conformance", "--op-matrix", "all", "--json"],
+            &[("PATH", empty.to_str().unwrap())],
+            None,
+        )
+        .into_output()
+    });
     let out = String::from_utf8_lossy(&o.stdout);
     assert_eq!(o.status.code(), Some(3), "{out}");
     assert!(out.contains("\"status\":\"unchecked\""), "{out}");
@@ -116,11 +118,14 @@ fn a_present_but_broken_clang_is_a_backend_failure() {
     let clang = dir.join("clang");
     std::fs::write(&clang, "#!/bin/sh\nif [ \"$1\" = \"-dumpmachine\" ]; then echo x86_64-unknown-linux-gnu; exit 0; fi\necho broken-clang >&2\nexit 1\n").unwrap();
     std::fs::set_permissions(&clang, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let o = Command::new(env!("CARGO_BIN_EXE_lat"))
-        .args(["conformance", "--op-matrix", "all", "--json"])
-        .env("PATH", &dir)
-        .output()
-        .unwrap();
+    let o = lattice_tool::driver::with_driver(env!("CARGO_BIN_EXE_lat"), |d| {
+        d.run(
+            &["conformance", "--op-matrix", "all", "--json"],
+            &[("PATH", dir.to_str().unwrap())],
+            None,
+        )
+        .into_output()
+    });
     let out = String::from_utf8_lossy(&o.stdout);
     assert_eq!(o.status.code(), Some(1), "{out}");
     assert!(out.contains("\"status\":\"red\""), "{out}");

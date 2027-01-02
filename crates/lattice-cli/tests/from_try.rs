@@ -11,10 +11,7 @@ fn run_src(name: &str, src: &str, subcmd: &str) -> Output {
     std::fs::create_dir_all(&dir).unwrap();
     let p: PathBuf = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();
-    Command::new(BIN)
-        .args([subcmd, p.to_str().unwrap()])
-        .output()
-        .expect("run lat")
+    lattice_tool::driver::with_driver(BIN, |d| d.run(&[subcmd, p.to_str().unwrap()], &[], None).into_output())
 }
 
 const TYPES: &str = "pub enum LowErr {

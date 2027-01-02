@@ -29,7 +29,7 @@ use std::process::{Command, Output};
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
 
 fn lat(args: &[&str]) -> Output {
-    Command::new(BIN).args(args).output().expect("run lat")
+    lattice_tool::driver::with_driver(BIN, |d| d.run(args, &[], None).into_output())
 }
 
 fn stdout(o: &Output) -> String {
@@ -47,6 +47,19 @@ fn stderr(o: &Output) -> String {
 fn scratch(name: &str, src: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("lat-places");
     std::fs::create_dir_all(&dir).unwrap();
+    // Integration fixtures: `#[test]` roots here print to the real stdout so
+    // the executors' bytes can be compared — under the default `strict`
+    // profile that sys instantiation at a test root is refused
+    // (`E3005/UNPROVIDED`, TESTABILITY §2 rule 6), so the scratch project
+    // declares `standard`, the announced choice (as in `tests/buffers.rs`).
+    static MANIFEST: std::sync::Once = std::sync::Once::new();
+    MANIFEST.call_once(|| {
+        std::fs::write(
+            dir.join("lat.toml"),
+            "[package]\nname = \"places\"\nedition = \"3.0.6\"\n\n[quality]\nprofile = \"standard\"\n",
+        )
+        .unwrap();
+    });
     let p = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();
     p
@@ -946,4 +959,166 @@ fn a_non_mut_local_cannot_be_reassigned_in_any_body_shape() {
         assert_eq!(code, 1, "{name}: {out}");
         assert!(out.contains("E2007/IMMUTABLE_PLACE"), "{name}: {out}");
     }
+}
+
+/// DEVIATIONS D-122: a `&mut` receiver threaded through a `match` before
+/// the call lost its write-back on the VM — the exit terminator named the
+/// function's entry parameter while the body had mutated the copy the
+/// region threading captured. The threading pass (`sew.rs`) did not count
+/// `Ret` writebacks as uses, so it neither captured the value for the exit
+/// region nor renamed the writeback to the capture. Native wrote through
+/// the pointer and was right; the VM carried the stale entry copy back.
+/// Each shape below printed `-1` on the VM before the fix and `42` on the
+/// native leg; all three print `42` on both now.
+#[test]
+fn mut_writeback_survives_a_match_before_the_call() {
+    let src = r#"pub struct Counter { pub n: u64 }
+impl Counter {
+  fn bump(&mut self, by: u64) eff() cost(time <= 8, work <= 8, mem = 0) {
+    self.n = self.n + by;
+  }
+}
+pub fn helper(c: &mut Counter, which: u64) -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  let by = match which {
+    0u64 => 5u64,
+    _ => 1u64,
+  };
+  c.bump(by);
+  by as i64
+}
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 256, work <= 256, mem <= 256)
+{
+  let mut c = Counter { n: 0u64 };
+  let r = helper(&mut c, 0u64);
+  println!("{}", if r == 5i64 && c.n == 5u64 { 42i64 } else { -1i64 });
+  0
+}
+"#;
+    vm_and_native("wb_match_before", src, "42\n");
+}
+
+#[test]
+fn mut_writeback_survives_a_branch_around_the_call() {
+    let src = r#"pub struct Counter { pub n: u64 }
+impl Counter {
+  fn bump(&mut self, by: u64) eff() cost(time <= 8, work <= 8, mem = 0) {
+    self.n = self.n + by;
+  }
+}
+pub fn helper(c: &mut Counter, which: u64) -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  let (by, ok) = match which {
+    0u64 => (5u64, true),
+    _ => (1u64, false),
+  };
+  if ok {
+    c.bump(by);
+    by as i64
+  } else {
+    -1i64
+  }
+}
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 256, work <= 256, mem <= 256)
+{
+  let mut c = Counter { n: 0u64 };
+  let r = helper(&mut c, 0u64);
+  println!("{}", if r == 5i64 && c.n == 5u64 { 42i64 } else { -1i64 });
+  0
+}
+"#;
+    vm_and_native("wb_branch_around", src, "42\n");
+}
+
+#[test]
+fn mut_writeback_survives_a_call_inside_a_match_arm() {
+    let src = r#"pub struct Counter { pub n: u64 }
+impl Counter {
+  fn bump(&mut self, by: u64) eff() cost(time <= 8, work <= 8, mem = 0) {
+    self.n = self.n + by;
+  }
+}
+pub fn helper(c: &mut Counter, which: u64) -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  match which {
+    0u64 => { c.bump(5u64); 42i64 }
+    _ => -1i64,
+  }
+}
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 256, work <= 256, mem <= 256)
+{
+  let mut c = Counter { n: 0u64 };
+  let r = helper(&mut c, 0u64);
+  println!("{}", if r == 42i64 && c.n == 5u64 { 42i64 } else { -1i64 });
+  0
+}
+"#;
+    vm_and_native("wb_in_arm", src, "42\n");
+}
+
+/// A `&mut` method called on a field projection mutated a *copy* of the
+/// aggregate on the VM: the callee's writebacks updated the receiver slot,
+/// but the parent still held the old field bytes, so the next call read the
+/// pre-call value again (printed `1` on the VM, `42` native). Lowering now
+/// stores the updated receiver back into its place (`Op::FieldSet` rebuild
+/// + root rebind, the place-assign shape), so both legs agree.
+#[test]
+fn mut_method_on_a_field_projection_writes_back() {
+    let src = r#"pub struct Counter { n: u64 }
+impl Counter {
+  fn bump(&mut self) -> u64 eff() cost(time <= 8, work <= 8, mem = 0) {
+    self.n = self.n + 1u64;
+    self.n
+  }
+}
+pub struct Wrap { c: own Counter }
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 256, work <= 256, mem <= 256)
+{
+  let mut w = Wrap { c: Counter { n: 0u64 } };
+  let a = w.c.bump();
+  let b = w.c.bump();
+  println!("{}", if a == 1u64 && b == 2u64 { 42i64 } else { b as i64 });
+  0
+}
+"#;
+    vm_and_native("wb_projection_direct", src, "42\n");
+}
+
+/// The same shape one level in: a `&mut self` method whose body calls a
+/// `&mut` method on a field (`self.c.bump()`). This is the form
+/// `Lines::next_line` takes over its reader in `std::io` — without the
+/// write-back the reader's position reset between lines on the VM.
+#[test]
+fn mut_method_through_a_field_of_self_writes_back() {
+    let src = r#"pub struct Counter { n: u64 }
+impl Counter {
+  fn bump(&mut self) -> u64 eff() cost(time <= 8, work <= 8, mem = 0) {
+    self.n = self.n + 1u64;
+    self.n
+  }
+}
+pub struct Wrap { c: own Counter }
+impl Wrap {
+  fn bump(&mut self) -> u64 eff() cost(time <= 16, work <= 16, mem = 0) {
+    self.c.bump()
+  }
+}
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 256, work <= 256, mem <= 256)
+{
+  let mut w = Wrap { c: Counter { n: 0u64 } };
+  let a = w.bump();
+  let b = w.bump();
+  println!("{}", if a == 1u64 && b == 2u64 { 42i64 } else { b as i64 });
+  0
+}
+"#;
+    vm_and_native("wb_projection_self", src, "42\n");
 }

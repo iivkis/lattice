@@ -30,10 +30,7 @@ fn stdout(o: &Output) -> String {
 
 fn run(name: &str, src: &str) -> String {
     let p = scratch(name, src);
-    let o = Command::new(BIN)
-        .args(["run", p.to_str().unwrap()])
-        .output()
-        .expect("run lat");
+    let o = lattice_tool::driver::with_driver(BIN, |d| d.run(&["run", p.to_str().unwrap()], &[], None).into_output());
     assert_eq!(
         o.status.code(),
         Some(0),
@@ -46,27 +43,28 @@ fn run(name: &str, src: &str) -> String {
 
 fn check(name: &str, src: &str) -> String {
     let p = scratch(name, src);
-    let o = Command::new(BIN)
-        .args(["check", p.to_str().unwrap()])
-        .output()
-        .expect("check lat");
+    let o = lattice_tool::driver::with_driver(BIN, |d| d.run(&["check", p.to_str().unwrap()], &[], None).into_output());
     format!("{}{}", stdout(&o), String::from_utf8_lossy(&o.stderr))
 }
 
 fn native(name: &str, src: &str) -> i64 {
     let p = scratch(name, src);
     let exe = p.with_extension("native");
-    let o = Command::new(BIN)
-        .args([
-            "build",
-            p.to_str().unwrap(),
-            "--target",
-            "llvm",
-            "-o",
-            exe.to_str().unwrap(),
-        ])
-        .output()
-        .expect("build lat");
+    let o = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(
+            &[
+                "build",
+                p.to_str().unwrap(),
+                "--target",
+                "llvm",
+                "-o",
+                exe.to_str().unwrap(),
+            ],
+            &[],
+            None,
+        )
+        .into_output()
+    });
     assert_eq!(
         o.status.code(),
         Some(0),
@@ -85,17 +83,21 @@ fn llvm_ir(name: &str, src: &str) -> String {
     let p = scratch(name, src);
     let out = p.with_extension("ll");
     let _ = std::fs::remove_file(&out);
-    let o = Command::new(BIN)
-        .args([
-            "build",
-            p.to_str().unwrap(),
-            "--target",
-            "llvm-ir",
-            "-o",
-            out.to_str().unwrap(),
-        ])
-        .output()
-        .expect("build lat");
+    let o = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(
+            &[
+                "build",
+                p.to_str().unwrap(),
+                "--target",
+                "llvm-ir",
+                "-o",
+                out.to_str().unwrap(),
+            ],
+            &[],
+            None,
+        )
+        .into_output()
+    });
     assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
     std::fs::read_to_string(&out).expect("read ir")
 }

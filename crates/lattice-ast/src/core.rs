@@ -1095,6 +1095,12 @@ pub const ATTRIBUTES: &[&str] = &[
     // derived from the kind, because the library already spells them differently
     // (`rand` → `Draw`).
     "provider",
+    // `#[symbol(symbol = "...")]` on an extern fn: the C symbol the bind
+    // crosses to, when it differs from the lattice name. The bind table is
+    // keyed by lattice name, so two sealed modules may bind the same C
+    // function under different kinds (`std::sys::fs`'s `read` and
+    // `std::sys::stdio`'s `stdio_read`, both `read`) without colliding.
+    "symbol",
 ];
 
 /// Derived predicates of §4.1.

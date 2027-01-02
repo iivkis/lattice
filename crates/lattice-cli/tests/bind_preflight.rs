@@ -77,21 +77,31 @@ fn check(dir: &Path, clang: Option<&str>) -> (i32, String, String) {
 }
 
 fn run(dir: &Path, command: &str, clang: Option<&str>) -> (i32, String, String) {
-    let mut cmd = Command::new(BIN);
-    cmd.arg(command).arg(dir.join("lat.toml")).arg("--json");
-    if command != "check" {
-        cmd = Command::new(BIN);
-        cmd.arg(command).arg(dir.join("lat.toml"));
-        if command == "build" {
-            cmd.arg("--target").arg("llvm-ir");
-            cmd.arg("-o").arg(dir.join("out.ll"));
+    let manifest = dir.join("lat.toml");
+    let manifest = manifest.to_str().unwrap();
+    let out_ll = dir.join("out.ll");
+    let out_ll = out_ll.to_str().unwrap();
+    let clang = clang.unwrap_or("/nonexistent/lat-has-no-clang");
+    let out = lattice_tool::driver::with_driver(BIN, |d| {
+        if command == "check" {
+            d.run(
+                &[command, manifest, "--json"],
+                &[("LAT_CLANG", clang)],
+                None,
+            )
+            .into_output()
+        } else if command == "build" {
+            d.run(
+                &[command, manifest, "--target", "llvm-ir", "-o", out_ll],
+                &[("LAT_CLANG", clang)],
+                None,
+            )
+            .into_output()
+        } else {
+            d.run(&[command, manifest], &[("LAT_CLANG", clang)], None)
+                .into_output()
         }
-    }
-    match clang {
-        Some(c) => cmd.env("LAT_CLANG", c),
-        None => cmd.env("LAT_CLANG", "/nonexistent/lat-has-no-clang"),
-    };
-    let out = cmd.output().expect("run lat");
+    });
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).to_string(),

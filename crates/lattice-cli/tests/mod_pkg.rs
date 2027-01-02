@@ -146,19 +146,22 @@ fn app(sb: &Sandbox, name: &str, imports: &[&str]) -> PathBuf {
 }
 
 fn lat(sb: &Sandbox, cwd: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_lat"))
-        .current_dir(cwd)
-        .args(args)
-        .env("GIT_CONFIG_COUNT", "1")
-        .env(
-            "GIT_CONFIG_KEY_0",
-            format!("url.file://{}/.insteadOf", sb.fx.display()),
+    let key0 = format!("url.file://{}/.insteadOf", sb.fx.display());
+    let cache = sb.cache.to_str().unwrap();
+    lattice_tool::driver::with_driver(env!("CARGO_BIN_EXE_lat"), |d| {
+        d.run_full(
+            args,
+            &[
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", &key0),
+                ("GIT_CONFIG_VALUE_0", "https://github.com/"),
+                ("LATTICE_CACHE", cache),
+            ],
+            &["LAT_OFFLINE"],
+            Some(cwd),
         )
-        .env("GIT_CONFIG_VALUE_0", "https://github.com/")
-        .env("LATTICE_CACHE", &sb.cache)
-        .env_remove("LAT_OFFLINE")
-        .output()
-        .unwrap()
+        .into_output()
+    })
 }
 
 fn text(o: &Output) -> String {
@@ -405,12 +408,15 @@ fn offline_with_nothing_cached_is_offline_missing() {
     let sb = sandbox("offline");
     httpie(&sb);
     let a = app(&sb, "app", &[]);
-    let o = Command::new(env!("CARGO_BIN_EXE_lat"))
-        .current_dir(&a)
-        .args(["mod", "add", "github.com/acme/httpie", "--offline"])
-        .env("LATTICE_CACHE", &sb.cache)
-        .output()
-        .unwrap();
+    let cache = sb.cache.to_str().unwrap();
+    let o = lattice_tool::driver::with_driver(env!("CARGO_BIN_EXE_lat"), |d| {
+        d.run(
+            &["mod", "add", "github.com/acme/httpie", "--offline"],
+            &[("LATTICE_CACHE", cache)],
+            Some(&a),
+        )
+        .into_output()
+    });
     assert_eq!(code(&o), 1, "{}", text(&o));
     assert!(text(&o).contains("OFFLINE_MISSING"), "{}", text(&o));
 }

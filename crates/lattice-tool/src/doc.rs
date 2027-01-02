@@ -20,6 +20,7 @@ fn kind_of(item: &Item) -> String {
     match &item.kind {
         ItemKind::Fn(_) => "fn".into(),
         ItemKind::Struct(_) => "struct".into(),
+        ItemKind::Field(_) => "field".into(),
         ItemKind::Enum(_) => "enum".into(),
         ItemKind::Trait(_) => "trait".into(),
         ItemKind::Impl(_) => "impl".into(),
@@ -40,6 +41,7 @@ fn name_of(item: &Item) -> String {
     match &item.kind {
         ItemKind::Fn(f) => f.name.as_str().to_string(),
         ItemKind::Struct(s) => s.name.as_str().to_string(),
+        ItemKind::Field(f) => f.name.as_str().to_string(),
         ItemKind::Enum(e) => e.name.as_str().to_string(),
         ItemKind::Trait(t) => t.name.as_str().to_string(),
         ItemKind::Impl(_) => "<impl>".into(),

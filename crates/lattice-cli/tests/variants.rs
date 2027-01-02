@@ -14,10 +14,7 @@ fn run(name: &str, src: &str) -> (i32, String) {
     std::fs::create_dir_all(&dir).unwrap();
     let p: PathBuf = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();
-    let o: Output = Command::new(BIN)
-        .args(["run", "--entry", "main", p.to_str().unwrap()])
-        .output()
-        .expect("run lat");
+    let o: Output = lattice_tool::driver::with_driver(BIN, |d| d.run(&["run", "--entry", "main", p.to_str().unwrap()], &[], None).into_output());
     (
         o.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&o.stdout).trim().to_string(),
@@ -30,13 +27,21 @@ fn native_run(name: &str, src: &str) -> i32 {
     let p = dir.join(format!("{name}.lat"));
     let out = dir.join(format!("{name}.bin"));
     std::fs::write(&p, src).unwrap();
-    let output = Command::new(BIN)
-        .arg("build")
-        .arg(p.as_os_str())
-        .args(["--target", "llvm", "-o"])
-        .arg(out.as_os_str())
-        .output()
-        .expect("build native llvm");
+    let output = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(
+            &[
+                "build",
+                p.to_str().unwrap(),
+                "--target",
+                "llvm",
+                "-o",
+                out.to_str().unwrap(),
+            ],
+            &[],
+            None,
+        )
+        .into_output()
+    });
     assert!(
         output.status.success(),
         "native llvm build failed: {}{}",
@@ -66,13 +71,21 @@ fn build_llvm_ir(name: &str, src: &str) -> (Output, PathBuf) {
     let out = dir.join(format!("{name}.ll"));
     let _ = std::fs::remove_file(&out);
     std::fs::write(&p, src).unwrap();
-    let output = Command::new(BIN)
-        .arg("build")
-        .arg(p.as_os_str())
-        .args(["--target", "llvm-ir", "-o"])
-        .arg(out.as_os_str())
-        .output()
-        .expect("build llvm-ir");
+    let output = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(
+            &[
+                "build",
+                p.to_str().unwrap(),
+                "--target",
+                "llvm-ir",
+                "-o",
+                out.to_str().unwrap(),
+            ],
+            &[],
+            None,
+        )
+        .into_output()
+    });
     (output, out)
 }
 
@@ -297,11 +310,10 @@ pub fn main() -> i64 { 0 }
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("unresolved_payload_check.lat");
     std::fs::write(&path, src).unwrap();
-    let check = Command::new(BIN)
-        .arg("check")
-        .arg(path.as_os_str())
-        .output()
-        .expect("check lat");
+    let check = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(&["check", path.to_str().unwrap()], &[], None)
+            .into_output()
+    });
     assert_eq!(check.status.code(), Some(0), "{check:?}");
 
     let (status, output) = run("unresolved_payload", src);

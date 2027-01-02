@@ -18,7 +18,7 @@ fn workspace() -> PathBuf {
 }
 
 fn lat(args: &[&str]) -> Output {
-    Command::new(BIN).args(args).output().expect("run lat")
+    lattice_tool::driver::with_driver(BIN, |d| d.run(args, &[], None).into_output())
 }
 
 fn stdout(o: &Output) -> String {
@@ -274,4 +274,60 @@ fn a_zero_divisor_is_rejected_and_a_literal_one_is_free() {
         out.contains("d=0"),
         "the counterexample names the divisor: {out}"
     );
+}
+
+/// A single-name import (`use std::time::Instant;`) must land the same
+/// items as the wide brace import. The splice used to land an inherent
+/// impl one segment too deep — inside a phantom `mod Duration` created
+/// beside `struct Duration` — so a program that named only `Instant`
+/// (pulling `Duration` in through `elapsed`'s signature) was rejected
+/// with a duplicate `Duration` and a coherence error, while a program
+/// whose method keys happened to land first silently lost the struct
+/// declaration altogether. Both narrow shapes run to completion here:
+/// execution, not just checking, because the lost-struct shape checked.
+#[test]
+fn narrow_std_imports_land_each_type_once() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("lat-narrow-import");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"narrowimp\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n",
+    )
+    .unwrap();
+    let manifest = dir.join("lat.toml");
+
+    std::fs::write(
+        dir.join("src/main.lat"),
+        "use std::time::Instant;\n\n\
+         pub fn main(cap: &Cap[clock]) -> i64\n  \
+         eff(clock) cost(time <= 512, work <= 512, mem <= 64)\n\
+         {\n  \
+         let t0 = Instant::now(cap);\n  \
+         let e = t0.elapsed(cap);\n  \
+         if e.as_secs() > 3600u64 { return -4i64; }\n  \
+         42i64\n\
+         }\n",
+    )
+    .unwrap();
+    let o = lat(&["run", manifest.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert_eq!(stdout(&o).trim(), "42", "narrow Instant import");
+
+    std::fs::write(
+        dir.join("src/main.lat"),
+        "use std::time::Duration;\n\n\
+         pub fn main() -> i64\n  \
+         eff() cost(time <= 512, work <= 512, mem <= 64)\n\
+         {\n  \
+         let a = Duration::from_millis(1500u64);\n  \
+         if a.as_millis() != 1500u64 { return -1i64; }\n  \
+         if a.as_secs() > 3600u64 { return -4i64; }\n  \
+         42i64\n\
+         }\n",
+    )
+    .unwrap();
+    let o = lat(&["run", manifest.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert_eq!(stdout(&o).trim(), "42", "narrow Duration import");
 }

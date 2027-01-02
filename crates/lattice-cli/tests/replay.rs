@@ -29,12 +29,11 @@ fn program(test: &str) -> PathBuf {
 }
 
 fn replay(lat: &Path, latr: Option<&Path>) -> Output {
-    let mut cmd = Command::new(BIN);
-    cmd.arg("replay").arg(lat);
+    let mut args: Vec<&str> = vec!["replay", lat.to_str().unwrap()];
     if let Some(t) = latr {
-        cmd.arg(t);
+        args.push(t.to_str().unwrap());
     }
-    cmd.output().expect("run lat")
+    lattice_tool::driver::with_driver(BIN, |d| d.run(&args, &[], None).into_output())
 }
 
 /// Diagnostics go to stdout in the CLI's report format; both streams are checked.
@@ -170,13 +169,19 @@ fn run_trace_records_a_schedule_and_replays_byte_for_byte() {
         "pub fn main() -> u64 {\n  let (a, b) = par { let a = 20; || let b = 22; };\n  a + b\n}\n",
     );
     let trace = dir("record-schedule").join("program.latr");
-    let recorded = Command::new(BIN)
-        .arg("run")
-        .arg(&lat)
-        .arg("--trace")
-        .arg(&trace)
-        .output()
-        .unwrap();
+    let recorded = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(
+            &[
+                "run",
+                lat.to_str().unwrap(),
+                "--trace",
+                trace.to_str().unwrap(),
+            ],
+            &[],
+            None,
+        )
+        .into_output()
+    });
     assert_eq!(recorded.status.code(), Some(0), "{}", both(&recorded));
     assert_eq!(String::from_utf8_lossy(&recorded.stdout).trim(), "42");
     let bytes = std::fs::read(&trace).unwrap();
@@ -212,23 +217,39 @@ fn a_parameterized_entry_uses_the_same_typed_arguments_as_run() {
         "pub fn main(x: u64) -> u64 {\n    x + 1\n}\n",
     );
     let latr = write(&dir("args"), "t.latr", "LATR\t4\t7\t0\n");
-    let o = Command::new(BIN)
-        .args(["replay"])
-        .arg(&lat)
-        .arg(&latr)
-        .args(["--entry", "main", "--arg", "41"])
-        .output()
-        .unwrap();
+    let o = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(
+            &[
+                "replay",
+                lat.to_str().unwrap(),
+                latr.to_str().unwrap(),
+                "--entry",
+                "main",
+                "--arg",
+                "41",
+            ],
+            &[],
+            None,
+        )
+        .into_output()
+    });
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
     assert!(String::from_utf8_lossy(&o.stdout).contains("replay identical over 0 records"));
 
-    let missing = Command::new(BIN)
-        .args(["replay"])
-        .arg(&lat)
-        .arg(&latr)
-        .args(["--entry", "main"])
-        .output()
-        .unwrap();
+    let missing = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(
+            &[
+                "replay",
+                lat.to_str().unwrap(),
+                latr.to_str().unwrap(),
+                "--entry",
+                "main",
+            ],
+            &[],
+            None,
+        )
+        .into_output()
+    });
     assert_eq!(missing.status.code(), Some(2));
     assert!(both(&missing).contains("expects 1 argument"));
 }

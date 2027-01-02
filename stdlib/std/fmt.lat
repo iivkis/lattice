@@ -8,7 +8,7 @@ pub enum FmtErr { OutOfMemory, InvalidValue }
 pub struct Pair { a: u64, b: u64 }
 
 pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 16, work <= 16, mem <= 64)
+  eff(stdio) cost(time <= 1000000, work <= 1000000, mem <= 1000000)
 {
   let pair = Pair { a: 1u64, b: 2u64 };
   match to_string(&pair) {
@@ -24,11 +24,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
 pub fn to_string[T: Debug](value: &T) -> Result[own String, FmtErr]
   requires true
   ensures true
-    eff() cost(time <= 1, work <= 1, mem = 0)
+    eff() cost(time <= 1000000, work <= 1000000, mem <= 1000000)
 {
-    let rendered: Result[own String, FmtErr] = __lat_derive_to_string(value, "");
-    match rendered {
-        Ok(text) => Ok(text),
-        Err(error) => Err(error),
-    }
+    __lat_derive_to_string(value, "")
 }

@@ -4,8 +4,8 @@
 > 0 отсутствуют. `lat mod`, `verify-bundle`, `replay`, `lsp` и `conformance`
 > реализованы частично; статический аудит видит 49 из 58 кодов (9 объявлены
 > names-only, `lattice-cli` он не сканирует). Открытых расхождений со спекой —
-> 58 открытых записей `DEVIATIONS.md` (10 «не сделано», 41 «частично», 7 «осознанно»)
-> при 71 закрытой. Классы тихих ошибок **executor'ов** закрыты:
+> 63 открытых записи `DEVIATIONS.md` (11 «не сделано», 44 «частично», 8 «осознанно»)
+> при 83 закрытых. Классы тихих ошибок **executor'ов** закрыты:
 > дифференциальное исполнение, валидация бэкенда, бюджет обязательств и обе
 > половины сдвига (значение — D-75, величина — D-77). Поверхность §7.1 больше
 > не принимается молча: `unsafe`-форма, `unsafe fn` и региональные методы дают
@@ -274,5 +274,12 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
 - [`docs/JIT.md`](docs/JIT.md) — which kind of JIT this architecture can
   actually use (regional template JIT with registers, not copy-and-patch), what
   the literature says in numbers, and the staged plan with kill criteria.
+- [`docs/SIMULATION.md`](docs/SIMULATION.md) — simulations as populations,
+  ports and steps: what bond graphs, wiring-diagram operads, field calculus,
+  ECS and lattice methods each contribute, which of their primitives the core
+  already has (Kirchhoff linearity, `Fin` coordinates, `fold` invariants,
+  `stream fn` steps, capability providers), and the three thin constructions
+  (`field`, `port[Q]`, `step`) that would give simulation libraries their
+  missing axes without a second execution model.
 
 History is `git log`; the current state is `STATUS.md`.

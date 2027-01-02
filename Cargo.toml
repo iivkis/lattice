@@ -40,3 +40,47 @@ lattice-vm = { path = "crates/lattice-vm" }
 lattice-bindhost = { path = "crates/lattice-bindhost" }
 lattice-llvm = { path = "crates/lattice-llvm" }
 lattice-tool = { path = "crates/lattice-tool" }
+
+# Test profile: workspace crates compile optimized (`cargo test` builds the
+# `lat` binary and the test harnesses under this profile). The parser and
+# expansion stages dominate integration-test wall time; at dev opt-level a
+# trivial `lat check` costs ~136 ms of which ~120 ms is stdlib re-parsing in
+# unoptimized code. Dev-profile builds (`cargo build`) stay unoptimized for
+# fast iteration on the compiler itself.
+# No debuginfo in test artifacts: the workspace has ~110 test binaries
+# and debug=2 at opt-level 2 produced multi-hundred-MB binaries whose
+# link time and disk footprint dominated a cold test build. Test failure
+# backtraces lose file:line frames; `cargo build` (dev) keeps debuginfo.
+[profile.test]
+debug = false
+
+[profile.test.package.lattice-ast]
+opt-level = 2
+[profile.test.package.lattice-bindhost]
+opt-level = 2
+[profile.test.package.lattice-chor]
+opt-level = 2
+[profile.test.package.lattice-cli]
+opt-level = 2
+[profile.test.package.lattice-core]
+opt-level = 2
+[profile.test.package.lattice-diff]
+opt-level = 2
+[profile.test.package.lattice-expand]
+opt-level = 2
+[profile.test.package.lattice-jit]
+opt-level = 2
+[profile.test.package.lattice-lir]
+opt-level = 2
+[profile.test.package.lattice-llvm]
+opt-level = 2
+[profile.test.package.lattice-parser]
+opt-level = 2
+[profile.test.package.lattice-runtime]
+opt-level = 2
+[profile.test.package.lattice-solver]
+opt-level = 2
+[profile.test.package.lattice-tool]
+opt-level = 2
+[profile.test.package.lattice-vm]
+opt-level = 2

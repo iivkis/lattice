@@ -45,11 +45,9 @@ fn project(tag: &str, caps: &[&str]) -> PathBuf {
 }
 
 fn lat(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .expect("run lat")
+    lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(args, &[], Some(dir)).into_output()
+    })
 }
 
 fn code_and_text(o: &Output) -> (i32, String) {

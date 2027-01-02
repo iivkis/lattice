@@ -463,7 +463,9 @@ fn collect_expr_mentions(e: &Expr, out: &mut BTreeSet<String>, fields: &mut BTre
                 collect_block_mentions(b, out, fields);
             }
         }
-        ExprKind::Fold { body, .. } => collect_block_mentions(body, out, fields),
+        ExprKind::Fold { body, .. } | ExprKind::Step { body, .. } => {
+            collect_block_mentions(body, out, fields)
+        }
         ExprKind::Par { lanes, .. } => {
             for l in lanes {
                 collect_expr_mentions(&l.value, out, fields);
@@ -1011,6 +1013,10 @@ fn skeleton_block(b: &Block, out: &mut Vec<String>, depth: usize) {
             })
             | Stmt::Expr(Expr {
                 kind: ExprKind::Fold { body, .. },
+                ..
+            })
+            | Stmt::Expr(Expr {
+                kind: ExprKind::Step { body, .. },
                 ..
             }) => skeleton_block(body, out, depth + 1),
             _ => {}
@@ -1567,7 +1573,7 @@ pub(crate) fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
                 walk_block(b, f);
             }
         }
-        ExprKind::Fold { body, .. } => walk_block(body, f),
+        ExprKind::Fold { body, .. } | ExprKind::Step { body, .. } => walk_block(body, f),
         ExprKind::Par { lanes, .. } => {
             for l in lanes {
                 walk_expr(&l.value, f);

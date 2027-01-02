@@ -160,6 +160,240 @@ impl Typed {
     }
 }
 
+/// One `field` column as the `step` lowering sees it (`docs/SIMULATION.md`
+/// §4.3): the element type, the whole column type and the linear form of
+/// its length — the same form the index obligations are stated over.
+#[derive(Clone)]
+struct StepCol {
+    name: String,
+    elem_ty: Type,
+    col_ty: Type,
+    len_lin: LinExpr,
+}
+
+/// An enclosing `step` whose body is being lowered (`docs/SIMULATION.md`
+/// §4.3): the source and destination buffers, the field's edge policy and
+/// radius, and the loop values (`i`, the population size) the
+/// neighbour-read rewriting needs. Pushed by `lower_step` for the duration
+/// of the body; the read/write hooks below consult the innermost one.
+#[derive(Clone)]
+struct StepCtx {
+    src: String,
+    dst: String,
+    cols: Vec<StepCol>,
+    edge: lattice_ast::surface::FieldEdge,
+    radius: i64,
+    iv: ValueId,
+    hi: ValueId,
+}
+
+fn note(found: &mut Option<Diagnostic>, d: Diagnostic) {
+    if found.is_none() {
+        *found = Some(d);
+    }
+}
+
+fn step_err(span: Span, sub: &'static str, msg: impl Into<String>) -> Diagnostic {
+    Diagnostic::new(ErrorCode::Type, span, msg.into()).with_subcode(sub)
+}
+
+/// Does this pattern bind `name` anywhere inside it?
+fn pattern_binds(pattern: &Pattern, name: &str) -> bool {
+    match pattern {
+        Pattern::Bind(id) | Pattern::Ref(id) | Pattern::Own(id) => id.name == name,
+        Pattern::Tuple(items, _) => items.iter().any(|p| pattern_binds(p, name)),
+        Pattern::Range { lo, hi, .. } => pattern_binds(lo, name) || pattern_binds(hi, name),
+        Pattern::Path {
+            args: Some(args), ..
+        } => args.iter().any(|p| pattern_binds(p, name)),
+        Pattern::Struct { fields, .. } => fields
+            .iter()
+            .any(|(_, p)| p.as_ref().is_some_and(|p| pattern_binds(p, name))),
+        _ => false,
+    }
+}
+
+/// The root binding name of a place-shaped expression (`dst.temp[i]` →
+/// `dst`), for the reads/writes a step body may or may not make.
+fn expr_root_name(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Path { path, .. } => path.segments.first().map(|s| s.name.clone()),
+        ExprKind::Field { recv, .. } => expr_root_name(recv),
+        ExprKind::Index { recv, .. } => expr_root_name(recv),
+        _ => None,
+    }
+}
+
+fn step_lit_int(e: &Expr) -> Option<i128> {
+    match &e.kind {
+        ExprKind::Lit(Lit::Int { value, .. }) => Some(*value),
+        _ => None,
+    }
+}
+
+/// The offset of a step-body index form (`i`, `i - 1`, `i + 1`, `1 + i`)
+/// relative to the step's own `i`; anything else is not a neighbourhood
+/// read this mechanism can boundary-adjust, and is refused rather than
+/// quietly lowered with an out-of-range trap at the seam.
+fn step_offset(index: &Expr, radius: i64, span: Span) -> Result<i64, Diagnostic> {
+    let is_i = |e: &Expr| match &e.kind {
+        ExprKind::Path { path, .. } => path.segments.len() == 1 && path.segments[0].name == "i",
+        _ => false,
+    };
+    let form_err = || {
+        step_err(
+            span,
+            "STEP_INDEX_FORM",
+            "a step body reads the source at `i`, `i - 1` or `i + 1` within the \
+             field's neighbourhood radius; other indices are not neighbour \
+             reads and cannot be boundary-adjusted (docs/SIMULATION.md \u{a7}4.3)",
+        )
+    };
+    let k: i128 = match &index.kind {
+        ExprKind::Path { .. } if is_i(index) => 0,
+        ExprKind::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+        } if is_i(lhs) => step_lit_int(rhs).ok_or_else(form_err)?,
+        ExprKind::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+        } if is_i(rhs) => step_lit_int(lhs).ok_or_else(form_err)?,
+        ExprKind::Binary {
+            op: BinOp::Sub,
+            lhs,
+            rhs,
+        } if is_i(lhs) => -step_lit_int(rhs).ok_or_else(form_err)?,
+        _ => return Err(form_err()),
+    };
+    if k < 0 {
+        if -k > radius as i128 {
+            return Err(step_err(
+                span,
+                "STEP_RADIUS",
+                format!(
+                    "neighbour offset {k} is outside this field's neighbourhood \
+                     (radius {radius}); reads past the seam are only defined \
+                     inside the declared radius"
+                ),
+            ));
+        }
+    } else if k > radius as i128 {
+        return Err(step_err(
+            span,
+            "STEP_RADIUS",
+            format!(
+                "neighbour offset {k} is outside this field's neighbourhood \
+                 (radius {radius}); reads past the seam are only defined \
+                 inside the declared radius"
+            ),
+        ));
+    }
+    Ok(k as i64)
+}
+
+/// The synthetic index expression `i`, `i + k` or `i - k` the boundary
+/// lowering feeds to the ordinary index machinery inside its in-range arm.
+fn step_index_expr(k: i64, span: Span) -> Expr {
+    let i_expr = Expr::new(
+        ExprKind::Path {
+            path: Path::single(Ident::new("i", span)),
+            args: Vec::new(),
+        },
+        span,
+    );
+    if k == 0 {
+        return i_expr;
+    }
+    let lit = Expr::new(
+        ExprKind::Lit(Lit::Int {
+            value: k.unsigned_abs() as i128,
+            suffix: None,
+        }),
+        span,
+    );
+    Expr::new(
+        ExprKind::Binary {
+            op: if k > 0 { BinOp::Add } else { BinOp::Sub },
+            lhs: Box::new(i_expr),
+            rhs: Box::new(lit),
+        },
+        span,
+    )
+}
+
+/// Is this index expression exactly the plain path `i`?
+fn is_plain_i(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Path { path, .. } => path.segments.len() == 1 && path.segments[0].name == "i",
+        _ => false,
+    }
+}
+
+/// Validate one assignment place against the step contract
+/// (`docs/SIMULATION.md` §4.3): the source is never written, and the
+/// destination is written only as `dst.<column>[i]` — the current cell,
+/// exactly once per column per step. Shared by the body scanner and by
+/// the place-assignment hook, so both state the same rule.
+fn validate_step_write(
+    place: &lattice_ast::surface::Place,
+    src: &str,
+    dst: &str,
+    columns: &[String],
+) -> Result<(), Diagnostic> {
+    use lattice_ast::surface::PlaceStep;
+    if place.root.name == src {
+        return Err(step_err(
+            place.root.span,
+            "STEP_WRITE_SRC",
+            format!(
+                "a step body never writes its source `{src}`: the source is \
+                 the previous frame every neighbour read sees, which is what \
+                 makes the update synchronous"
+            ),
+        ));
+    }
+    if place.root.name != dst {
+        return Ok(());
+    }
+    match place.steps.as_slice() {
+        [PlaceStep::Field(col), PlaceStep::Index(idx)] => {
+            if !columns.iter().any(|c| c == &col.name) {
+                return Err(step_err(
+                    col.span,
+                    "STEP_UNKNOWN_COLUMN",
+                    format!(
+                        "`{}` is not a column of this field; a step writes \
+                         the declared columns at the current cell",
+                        col.name
+                    ),
+                ));
+            }
+            if !is_plain_i(idx) {
+                return Err(step_err(
+                    idx.span,
+                    "STEP_WRITE_INDEX",
+                    "a step body writes the destination at `i` only: every \
+                     cell is written exactly once per step, at its own \
+                     index, so no cell of the new frame can be skipped or \
+                     written twice by a shifted store",
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(step_err(
+            place.root.span,
+            "STEP_WRITE_FORM",
+            format!(
+                "a step body writes the destination as `{dst}.<column>[i]`; \
+                 whole-column or partial writes are not a synchronous step"
+            ),
+        )),
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Bind {
     /// The type was written by the programmer (annotated `let`, parameter), so
@@ -2626,6 +2860,7 @@ fn collect_quantifier_candidates(e: &Expr, out: &mut Vec<Expr>) {
         | ExprKind::For { .. }
         | ExprKind::While { .. }
         | ExprKind::Fold { .. }
+        | ExprKind::Step { .. }
         | ExprKind::Par { .. }
         | ExprKind::Closure { .. }
         | ExprKind::MacroCall { .. }
@@ -3335,9 +3570,10 @@ fn assigned_names_in_expr(e: &Expr, leaves_root: LeavesRoot<'_>, out: &mut BTree
                 assigned_names(&arm.body, leaves_root, out);
             }
         }
-        ExprKind::For { body, .. } | ExprKind::While { body, .. } | ExprKind::Fold { body, .. } => {
-            assigned_names(body, leaves_root, out)
-        }
+        ExprKind::For { body, .. }
+        | ExprKind::While { body, .. }
+        | ExprKind::Fold { body, .. }
+        | ExprKind::Step { body, .. } => assigned_names(body, leaves_root, out),
         ExprKind::Tuple(items) => {
             for item in items {
                 assigned_names_in_expr(item, leaves_root, out);
@@ -4108,6 +4344,17 @@ pub struct Lowerer<'a> {
     loop_head: Option<RegionId>,
     loop_exit: Option<RegionId>,
     loop_state_args: Vec<ValueId>,
+    /// Enclosing `step` forms whose bodies are being lowered (innermost
+    /// last): the neighbour-read rewriting and the destination-write
+    /// contract consult this stack (`docs/SIMULATION.md` §4.3).
+    step_ctxs: Vec<StepCtx>,
+    /// The crate's macro table, for expanding expression-level macro
+    /// invocations where they are lowered (D-25, §3.4). Shared across
+    /// the per-function lowerers of one expansion.
+    macros: std::rc::Rc<crate::macros::MacroTable>,
+    /// Nesting depth of macro expansions currently being lowered;
+    /// bounded by `macros::MAX_DEPTH` like item expansion.
+    macro_depth: usize,
     policy_notes: Vec<(String, String)>,
     par_discards: Vec<(Span, String)>,
     /// Closure bodies lowered as their own Core functions (D-93): a closure is
@@ -4244,6 +4491,9 @@ impl<'a> Lowerer<'a> {
             loop_head: None,
             loop_exit: None,
             loop_state_args: Vec::new(),
+            step_ctxs: Vec::new(),
+            macros: std::rc::Rc::new(crate::macros::MacroTable::default()),
+            macro_depth: 0,
             policy_notes: Vec::new(),
             par_discards: Vec::new(),
             closure_fns: Vec::new(),
@@ -7539,8 +7789,8 @@ impl<'a> Lowerer<'a> {
         let Some(sig) = self
             .table
             .function(&self.module, path)
-            .or_else(|| self.table.standard_in(&self.module, path))
             .cloned()
+            .or_else(|| self.table.standard_in(&self.module, path))
         else {
             return;
         };
@@ -8131,6 +8381,12 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The macro table of this expansion (D-25): expression-level
+    /// invocations expand against it where they are lowered.
+    pub fn set_macros(&mut self, macros: std::rc::Rc<crate::macros::MacroTable>) {
+        self.macros = macros;
+    }
+
     /// Declare the enclosing impl's self type (D-46).
     pub fn set_self_ty(&mut self, ty: Type) {
         self.self_ty = Some(ty);
@@ -8503,6 +8759,11 @@ impl<'a> Lowerer<'a> {
                 Some(t) => self.subst_self(t),
                 None => self.self_ty.clone().unwrap_or_else(|| Type::unit(p.span)),
             };
+            // `Cap[k]` elaboration: the binding, the Core parameter type
+            // and therefore the content hash all carry the concrete
+            // provider type of this instantiation, never the family name
+            // (`docs/TESTABILITY.md` §2 rule 4).
+            let ty = self.table.elaborate(&ty);
             let name = match p.named() {
                 Some(n) => n.name.clone(),
                 None => match &p.kind {
@@ -8716,7 +8977,10 @@ impl<'a> Lowerer<'a> {
             hash: lattice_ast::hash::Hash::zero(),
             name: self.fn_name.clone(),
             params: self.params.clone(),
-            rets: self.rets.clone(),
+            // Return types elaborate with the parameters: two
+            // instantiations differing only in a provider must not share
+            // a `#H` (`docs/TESTABILITY.md` §2 rule 4).
+            rets: self.rets.iter().map(|t| self.table.elaborate(t)).collect(),
             entry,
             regions: std::mem::take(&mut self.regions),
             kind,
@@ -10305,10 +10569,22 @@ impl<'a> Lowerer<'a> {
                     // An integer constant is its value, everywhere: a symbol here
                     // would leave `ret` opaque to the solver, so `requires x <= M`
                     // would say nothing about the number `M` stands for (D-74).
-                    if path.segments.len() == 1 {
-                        if let Some(value) = self.table.const_value(&self.module, path) {
+                    // The substitution is by path, not by segment count: a library
+                    // module constant named by its full path (`std::numeric::U64_MAX`,
+                    // D-115) is the same integer as the imported bare name, and a
+                    // symbolic literal for it would compare unequal to its own value.
+                    if let Some(value) = self.table.const_value(&self.module, path) {
+                        return Ok(Typed::lit(LitVal::Int(value), ty.clone()));
+                    }
+                    if let Some(expr) = self.table.assoc_const(&self.module, path).cloned() {
+                        if let Some(value) = self.table.eval_const_expr(&expr, &self.module) {
                             return Ok(Typed::lit(LitVal::Int(value), ty.clone()));
                         }
+                        // An aggregate associated constant (`Duration::ZERO`)
+                        // has no backend-buildable symbol literal: materialise
+                        // its declared value at the use site, exactly as if
+                        // the use site had written the literal itself.
+                        return self.lower_expr(&expr);
                     }
                     return Ok(Typed {
                         op: Operand::Lit(LitVal::Sym(path.text())),
@@ -10319,6 +10595,7 @@ impl<'a> Lowerer<'a> {
                 if let Some(sig) = self
                     .table
                     .function(&self.module, path)
+                    .cloned()
                     .or_else(|| self.table.standard_in(&self.module, path))
                 {
                     // A named function used as a value is a zero-capture
@@ -10327,7 +10604,7 @@ impl<'a> Lowerer<'a> {
                     // call through, and erasure would have to guess the
                     // signature the table already knows.
                     let names: Vec<String> = sig.generics.iter().map(|g| g.name()).collect();
-                    let mut subs = self.generic_substitutions(sig, args, &[], None);
+                    let mut subs = self.generic_substitutions(&sig, args, &[], None);
                     // `let f: FnPtr[u64] = identity;` and passing `identity`
                     // where a `FnPtr[u64]` is expected both name the result
                     // type a generic function value is instantiated at; a
@@ -10351,7 +10628,7 @@ impl<'a> Lowerer<'a> {
                                 .unwrap_or_else(|| TypeArg::Type(path_type(n, e.span)))
                         })
                         .collect();
-                    let (ret, instantiated) = self.instantiate(sig, &explicit, &[], None);
+                    let (ret, instantiated) = self.instantiate(&sig, &explicit, &[], None);
                     let params: Vec<Type> = instantiated
                         .into_iter()
                         .map(|t| t.unwrap_or_else(|| path_type("?", e.span)))
@@ -10444,6 +10721,37 @@ impl<'a> Lowerer<'a> {
                 // cast was picked from the borrow too (`&f32 as f64` read as an
                 // integer cast).
                 let t = read_through(&t);
+                // Between byte and text views a cast is a reinterpretation,
+                // not a conversion: the two share a layout but not a
+                // validity proof, and the erased cast silently produced a
+                // wrong (empty) view (D-123). Bytes become text only
+                // through validation (`str::from_utf8`); the reverse
+                // direction spells `as_bytes`/`as_str` borrows instead.
+                let is_str_ref = |x: &Type| {
+                    matches!(&x.kind, TypeKind::Borrow { inner, .. }
+                        if matches!(&inner.kind, TypeKind::Path { path, .. }
+                            if path.segments.last().is_some_and(|s| s.name == "str")))
+                };
+                let is_byte_slice = |x: &Type| {
+                    matches!(&x.kind, TypeKind::Borrow { inner, .. }
+                        if matches!(&inner.kind, TypeKind::Slice(e) if head_name(e) == "u8"))
+                };
+                if (is_str_ref(ty) && is_byte_slice(&t.ty))
+                    || (is_byte_slice(ty) && is_str_ref(&t.ty))
+                {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        e.span,
+                        format!(
+                            "`{} as {}` reinterprets between bytes and text without validation; \
+                             spell `str::from_utf8(..)` for bytes→text (the `as &str` cast has \
+                             no correct lowering today, D-123)",
+                            type_key(&t.ty),
+                            type_key(ty),
+                        ),
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
                 let from = type_key(&t.ty);
                 let to = type_key(ty);
                 let kind = if is_float(&t.ty) && is_float(ty) {
@@ -10812,6 +11120,7 @@ impl<'a> Lowerer<'a> {
                 body,
                 e.span,
             ),
+            ExprKind::Step { src, dst, body } => self.lower_step(src, dst, body, e.span),
             ExprKind::Par { with, lanes } => {
                 self.lower_par(with.as_ref(), lanes, par_destination.as_ref(), e.span)
             }
@@ -11312,15 +11621,50 @@ impl<'a> Lowerer<'a> {
                 if lattice_parser::builtin_fmt::is_builtin(&name.name) {
                     return self.lower_builtin_fmt(name, tokens, e.span);
                 }
-                self.diags.push(
+                // A user macro (§3.4, D-25): expand the invocation to
+                // tokens, re-parse them with the expression grammar and
+                // lower the result in place. Hygiene rides the existing
+                // textual renaming (`__m{depth}` binders) exactly as in
+                // item expansion; depth is bounded like there.
+                if self.macro_depth >= crate::macros::MAX_DEPTH {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Macro,
+                        e.span,
+                        format!(
+                            "macro expansion exceeded depth {}",
+                            crate::macros::MAX_DEPTH
+                        ),
+                    )
+                    .with_subcode("MACRO_DEPTH"));
+                }
+                let expanded =
+                    self.macros
+                        .expand_tokens(&name.name, tokens, self.macro_depth, e.span)?;
+                // `expand_tokens` unwraps nested groups, so a body like
+                // `{ { let x = 40u64; x + 2u64 } }` arrives as a statement
+                // sequence rather than one expression; re-wrap it as a
+                // block when the bare trees do not parse as an expression.
+                let parsed = lattice_parser::parser::parse_expr_tokens(&expanded, false, false)
+                    .or_else(|_| {
+                        let wrapped = vec![lattice_ast::surface::TokenTree::Delimited {
+                            delim: lattice_ast::Punct::LBrace,
+                            inner: expanded.clone(),
+                            span: e.span,
+                        }];
+                        lattice_parser::parser::parse_expr_tokens(&wrapped, false, false)
+                    });
+                let expr = parsed.map_err(|sp| {
                     Diagnostic::new(
                         ErrorCode::Macro,
-                        name.span,
-                        format!("macro `{}` was not expanded before lowering", name.name),
+                        sp,
+                        format!("expansion of `{}!` is not one expression", name.name),
                     )
-                    .with_subcode("UNEXPANDED"),
-                );
-                Ok(Typed::unit(e.span))
+                    .with_subcode("MACRO_NOT_EXPR")
+                })?;
+                self.macro_depth += 1;
+                let lowered = self.lower_expr(&expr);
+                self.macro_depth -= 1;
+                lowered
             }
             ExprKind::Builtin(b) => self.lower_builtin(b, e.span),
             ExprKind::Quantified { .. } | ExprKind::Implies { .. } => {
@@ -12055,6 +12399,13 @@ impl<'a> Lowerer<'a> {
         value: &Expr,
         span: Span,
     ) -> Result<Typed, Diagnostic> {
+        // The step contract, re-checked at the one site every place
+        // store passes through (the body scanner already stated it):
+        // the source is never written, the destination only at `dst.col[i]`.
+        if let Some(ctx) = self.step_ctxs.last().cloned() {
+            let columns: Vec<String> = ctx.cols.iter().map(|c| c.name.clone()).collect();
+            validate_step_write(place, &ctx.src, &ctx.dst, &columns)?;
+        }
         let root = place.root.name.clone();
         let Some(binding) = self.lookup(&root).cloned() else {
             return Err(self.unknown_name(&root, place.root.span));
@@ -12404,6 +12755,249 @@ impl<'a> Lowerer<'a> {
         Ok(Typed::unit(span))
     }
 
+    /// Read element `index` of an already-lowered array value through the
+    /// ordinary index parts (obligations included), for the elementwise
+    /// equality below. The receiver expression is only naming context for
+    /// proof facts; the operand itself is handed in pre-lowered so it is
+    /// evaluated once, however many elements are compared.
+    fn read_array_element(
+        &mut self,
+        recv: &Expr,
+        base: &Typed,
+        index: i128,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let idx_expr = Expr::new(
+            ExprKind::Lit(Lit::Int {
+                value: index,
+                suffix: Some("u64".to_string()),
+            }),
+            span,
+        );
+        match self.lower_index_parts(recv, Some(base.clone()), &idx_expr, &None, &None, span)? {
+            IndexPlace::Slice(t) => Ok(t),
+            IndexPlace::Element {
+                base,
+                index,
+                elem_ty,
+                label,
+                vec,
+            } => {
+                if vec {
+                    let v = self.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("__lat_vec_at".to_string()),
+                            nargs: 2,
+                        },
+                        vec![base, index],
+                        vec![],
+                    );
+                    self.annotate_call(v, vec![], vec![elem_ty.clone()], BTreeMap::new());
+                    return Ok(Typed {
+                        op: Operand::Value(v),
+                        ty: elem_ty,
+                        label,
+                    });
+                }
+                let v = self.emit_typed(
+                    Op::Read {
+                        ty: type_key(&elem_ty),
+                    },
+                    vec![base, index],
+                    vec![],
+                    elem_ty.clone(),
+                );
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: elem_ty,
+                    label,
+                })
+            }
+        }
+    }
+
+    /// Conjunction of already-computed pure conditions as a region chain
+    /// in the shape of `&&` lowering: each join branches on the accumulated
+    /// truth, each eval region on the next condition. The conditions are
+    /// reads and comparisons (no effects), so computing them up front in
+    /// the entry region does not change the meaning.
+    fn lower_all_true(&mut self, conds: Vec<ValueId>, span: Span) -> Typed {
+        let bool_ty = path_type("bool", span);
+        let lit = |v: bool| Typed {
+            op: Operand::Lit(LitVal::Bool(v)),
+            ty: bool_ty.clone(),
+            label: Label::Public,
+        };
+        if conds.is_empty() {
+            let v = self.materialise(&lit(true));
+            return Typed {
+                op: Operand::Value(v),
+                ty: bool_ty,
+                label: Label::Public,
+            };
+        }
+        let true_v = self.materialise(&lit(true));
+        let false_v = self.materialise(&lit(false));
+        let result_reg = self.new_region("arr_eq.result");
+        let acc_reg = self.new_region("arr_eq.join");
+        let entry = self.regions[self.cur].id;
+        self.set_term(
+            entry,
+            Terminator::Jmp {
+                target: acc_reg,
+                args: vec![true_v],
+            },
+        );
+        self.cur = self.index_of(acc_reg);
+        let mut acc = self.fresh_value();
+        self.regions[self.cur].params.push((acc, bool_ty.clone()));
+        for cond in &conds {
+            let eval_reg = self.new_region("arr_eq.eval");
+            let next_reg = self.new_region("arr_eq.join");
+            let here = self.regions[self.cur].id;
+            self.set_term(
+                here,
+                Terminator::Br {
+                    cond: acc,
+                    then_args: vec![],
+                    then_region: eval_reg,
+                    else_args: vec![false_v],
+                    else_region: result_reg,
+                },
+            );
+            self.cur = self.index_of(eval_reg);
+            let eval_here = self.regions[self.cur].id;
+            self.set_term(
+                eval_here,
+                Terminator::Br {
+                    cond: *cond,
+                    then_args: vec![true_v],
+                    then_region: next_reg,
+                    else_args: vec![false_v],
+                    else_region: result_reg,
+                },
+            );
+            self.cur = self.index_of(next_reg);
+            acc = self.fresh_value();
+            self.regions[self.cur].params.push((acc, bool_ty.clone()));
+        }
+        let here = self.regions[self.cur].id;
+        self.set_term(
+            here,
+            Terminator::Jmp {
+                target: result_reg,
+                args: vec![true_v],
+            },
+        );
+        self.cur = self.index_of(result_reg);
+        let result = self.fresh_value();
+        self.regions[self.cur]
+            .params
+            .push((result, bool_ty.clone()));
+        Typed {
+            op: Operand::Value(result),
+            ty: bool_ty,
+            label: Label::Public,
+        }
+    }
+
+    /// Equality of two already-lowered values: arrays elementwise
+    /// (recursively), scalars by the ordinary comparison, anything else
+    /// by the aggregate `Cmp` the binary operator has always emitted.
+    fn lower_typed_eq(&mut self, a: &Typed, b: &Typed, span: Span) -> Result<Typed, Diagnostic> {
+        let ra = read_through(a);
+        let rb = read_through(b);
+        let ta = ra.ty.strip_mode().clone();
+        let tb = rb.ty.strip_mode().clone();
+        if head_name(&ta) == "Arr" && head_name(&tb) == "Arr" {
+            // The receiver expressions are proof-fact naming only; element
+            // reads on values do not need the syntactic receiver.
+            let dummy = Expr::new(ExprKind::Lit(Lit::Bool(true)), span);
+            return self.lower_array_eq(a, b, &dummy, &dummy, span);
+        }
+        if scalar_primitive(&ta).is_some() || is_float(&ta) {
+            let lhs = self.scalar_value(a);
+            let rhs = self.scalar_value(b);
+            let (lhs, rhs, ty) = self.unify_operands(&lhs, &rhs, span);
+            let v = self.emit_scalar_comparison(lattice_ast::core::CmpPred::Eq, lhs, rhs, &ty);
+            return Ok(Typed {
+                op: Operand::Value(v),
+                ty: path_type("bool", span),
+                label: a.label.join(b.label),
+            });
+        }
+        let ao = self.materialise(a);
+        let bo = self.materialise(b);
+        let v = self.emit(
+            Op::Cmp(lattice_ast::core::CmpPred::Eq),
+            vec![ao, bo],
+            vec![],
+        );
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty: path_type("bool", span),
+            label: a.label.join(b.label),
+        })
+    }
+
+    /// Elementwise equality of concrete-size arrays (D-137 groundwork,
+    /// `docs/SIMULATION_TESTING.md` M1): the operator used to emit one
+    /// aggregate `Cmp`, which compared handles/identity — equal contents
+    /// read as unequal, and VM/native disagreed on aggregates generally.
+    /// A symbolic size is refused rather than guessed at: unrolling needs
+    /// the literal, and a runtime loop is a separate slice.
+    fn lower_array_eq(
+        &mut self,
+        a: &Typed,
+        b: &Typed,
+        a_expr: &Expr,
+        b_expr: &Expr,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let ra = read_through(a);
+        let rb = read_through(b);
+        let ta = ra.ty.strip_mode().clone();
+        let tb = rb.ty.strip_mode().clone();
+        if !self.types_match(&ta, &tb) {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!(
+                    "array equality needs matching array types, got `{}` and `{}`",
+                    type_key(&ta),
+                    type_key(&tb)
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let size = match bound_of(&ta) {
+            Some(l) if l.coeffs.is_empty() => l.constant,
+            _ => {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!(
+                        "equality of `{}` has no concrete size to compare elementwise",
+                        type_key(&ta)
+                    ),
+                )
+                .with_subcode("ARR_EQ_SYMBOLIC"))
+            }
+        };
+        let mut conds = Vec::new();
+        let mut label = a.label.join(b.label);
+        for i in 0..size {
+            let ea = self.read_array_element(a_expr, a, i, span)?;
+            let eb = self.read_array_element(b_expr, b, i, span)?;
+            let eq = self.lower_typed_eq(&ea, &eb, span)?;
+            label = label.join(eq.label);
+            conds.push(self.materialise(&eq));
+        }
+        let mut r = self.lower_all_true(conds, span);
+        r.label = label;
+        Ok(r)
+    }
+
     fn lower_binary(
         &mut self,
         op: &BinOp,
@@ -12498,6 +13092,22 @@ impl<'a> Lowerer<'a> {
                 let a = self.lower_expr(lhs)?;
                 let b = self.lower_expr(rhs)?;
                 self.check_binary(op, &a, &b, span)?;
+                // Array equality is elementwise over already-lowered
+                // operands, never one aggregate `Cmp` (see
+                // `lower_array_eq`).
+                if matches!(op, BinOp::Eq | BinOp::Ne) && head_name(&read_through(&a).ty) == "Arr" {
+                    let eq = self.lower_array_eq(&a, &b, lhs, rhs, span)?;
+                    if *op == BinOp::Ne {
+                        let v = self.materialise(&eq);
+                        let nv = self.emit(Op::Not, vec![v], vec![]);
+                        return Ok(Typed {
+                            op: Operand::Value(nv),
+                            ty: path_type("bool", span),
+                            label: eq.label,
+                        });
+                    }
+                    return Ok(eq);
+                }
                 // `i < n` with `i: u64`, `n: u32`: the comparison runs at one
                 // width, so the narrow side is widened here (§4).
                 let (ao, bo, oty) = self.unify_operands(&a, &b, span);
@@ -13228,8 +13838,8 @@ impl<'a> Lowerer<'a> {
         let sig = self
             .table
             .function(&self.module, path)
-            .or_else(|| self.table.standard_in(&self.module, path))?
-            .clone();
+            .cloned()
+            .or_else(|| self.table.standard_in(&self.module, path))?;
         if sig.has_self() {
             return None;
         }
@@ -13720,6 +14330,11 @@ impl<'a> Lowerer<'a> {
                     .then_some(0)
             })
         else {
+            // The element type may be a library type this program only
+            // named in the container's annotation (D-127): record its
+            // nominal key so the declaration — and a derived `Free` on
+            // it — is spliced and the next round admits the container.
+            self.record_standard_nominal(&element);
             return Err(Diagnostic::new(
                 ErrorCode::Backend,
                 span,
@@ -14703,6 +15318,7 @@ impl<'a> Lowerer<'a> {
                     .then_some(0)
             })
         else {
+            self.record_standard_nominal(&element);
             return Err(Diagnostic::new(
                 ErrorCode::Backend,
                 span,
@@ -14886,6 +15502,36 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+        // `clone` deep-copies what the elements own, so it reaches the runtime
+        // only when every nested element kind is one the runtime clones
+        // (D-01.2): a `Copy` scalar, a `String`, or a `Vec` of those. A nominal
+        // element that owns a resource clones through program glue the runtime
+        // cannot call — the same refusal `free` makes for an element without
+        // `Free`.
+        if name == "clone" {
+            let mut nested = element.clone();
+            while let Some(elem) = nested {
+                if self.element_kind(&elem).is_none() {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Backend,
+                        span,
+                        format!(
+                            "`{head}[{}]::clone` would copy the element, and `{}` owns a \
+                             resource the runtime cannot clone (DEVIATIONS D-01.2); \
+                             clone the element through its own `Clone` impl instead",
+                            element.as_ref().map(|e| e.describe()).unwrap_or_default(),
+                            elem.describe()
+                        ),
+                    )
+                    .with_subcode(if is_deque {
+                        "DEQUE_ELEMENT"
+                    } else {
+                        "VEC_ELEMENT"
+                    }));
+                }
+                nested = elem_of(elem.strip_mode());
+            }
+        }
         // Draining the elements is a program: `__lat_drop_vec`/`__lat_drop_deque`
         // walks the container and calls `T::free` on each element before the
         // runtime releases the block. Emitted here, ahead of the runtime call
@@ -14959,6 +15605,21 @@ impl<'a> Lowerer<'a> {
                         label: Label::Public,
                     }
                 }
+            }
+            // §12.2 `clone(&self) -> Self`: the deep copy the derived `Clone`
+            // needs for an owned vector field. The element gate above refused
+            // the kinds the runtime cannot clone.
+            "clone" => {
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Vec::clone` takes no argument",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let ty = Type::new(TypeKind::Own(Box::new(receiver.strip_mode().clone())), span);
+                builtin("__lat_vec_clone", vec![ops[0]], ty)
             }
             // §12.2 `get(&self, i) -> Option[&T]` and `pop(&mut self) ->
             // Option[T]`, as `Option[T]`: this slice holds `Copy` elements, so
@@ -15403,10 +16064,87 @@ impl<'a> Lowerer<'a> {
         } else {
             1
         };
-        let fd = self.const_operand(fd, path_type("i64", span));
-        self.fmt_void_call("__lat_io_write", vec![acc, fd], span);
+        // The write goes through the function's reachable `stdio`
+        // capability when there is one (a `&Cap[stdio]` parameter — the
+        // closed sys token or its elaborated provider — or a provider
+        // value held locally): the elaborated receiver's `Stdio::write_to`
+        // is the one door both instantiations share, so a program under
+        // `provides(stdio = …)` prints into its provider, not past it to
+        // the process stream (measured leak, DEVIATIONS D-119). Without a
+        // reachable provider value the builtin write stands.
+        if let Some((cap, head, cap_ty)) = self.fmt_stdio_cap() {
+            let fd = self.const_operand(fd, path_type("i32", span));
+            let bytes_ty = Type::new(
+                TypeKind::Borrow {
+                    lifetime: None,
+                    mutable: false,
+                    inner: Box::new(Type::new(
+                        TypeKind::Slice(Box::new(path_type("u8", span))),
+                        span,
+                    )),
+                },
+                span,
+            );
+            let bytes = self.emit(
+                Op::Call {
+                    target: CallTarget::Builtin("__lat_str_as_str".into()),
+                    nargs: 1,
+                },
+                vec![acc],
+                vec![],
+            );
+            self.annotate_call(bytes, vec![], vec![bytes_ty.clone()], BTreeMap::new());
+            let value = self.emit(
+                Op::Call {
+                    target: CallTarget::Builtin(head),
+                    nargs: 3,
+                },
+                vec![cap, fd, bytes],
+                vec![],
+            );
+            self.annotate_call(
+                value,
+                vec![cap_ty, path_type("i32", span), bytes_ty],
+                vec![path_type("i64", span)],
+                BTreeMap::new(),
+            );
+        } else {
+            let fd = self.const_operand(fd, path_type("i64", span));
+            self.fmt_void_call("__lat_io_write", vec![acc, fd], span);
+        }
         self.fmt_void_call("__lat_str_free", vec![acc], span);
         Ok(Typed::unit(span))
+    }
+
+    /// The reachable `stdio` capability for a `print!` write, if the
+    /// current scope holds one: a binding whose elaborated type carries a
+    /// `Stdio` trait `write_to` impl (the sealed sys token once its
+    /// handler is spliced, an elaborated `&mut Cap[stdio]` parameter, or a
+    /// provider value such as a local `Capture`). Innermost scope wins.
+    /// Returns the materialised receiver value, the impl's qualified
+    /// symbol (the call target, exactly as ordinary trait dispatch
+    /// emits it) and the elaborated receiver type for annotation.
+    fn fmt_stdio_cap(&mut self) -> Option<(ValueId, String, Type)> {
+        for scope in self.env.iter().rev() {
+            for bind in scope.values() {
+                let elaborated = self.table.elaborate(&bind.ty);
+                let head = head_name(&elaborated);
+                if head == "?" {
+                    continue;
+                }
+                if let Some(sig) = self.table.impl_methods.get(&format!("{head}::write_to")) {
+                    if sig.symbol.contains("@Stdio") {
+                        let value = self.materialise(&Typed {
+                            op: bind.op.clone(),
+                            ty: bind.ty.clone(),
+                            label: bind.label,
+                        });
+                        return Some((value, sig.symbol.clone(), elaborated));
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn fmt_new_string(&mut self, span: Span) -> ValueId {
@@ -15724,6 +16462,12 @@ impl<'a> Lowerer<'a> {
             return Ok(None);
         }
         let str_ref = || borrowed_type(path_type("str", span), span);
+        let bytes_ref = || {
+            borrowed_type(
+                Type::new(TypeKind::Slice(Box::new(path_type("u8", span))), span),
+                span,
+            )
+        };
         let mut builtin = |target: &str, operands: Vec<u32>, ty: Type| {
             let value = self.emit(
                 Op::Call {
@@ -15780,6 +16524,18 @@ impl<'a> Lowerer<'a> {
                 }
             }
             "as_str" => builtin("__lat_str_as_str", vec![ops[0]], str_ref()),
+            // The byte view of the same buffer `as_str` borrows: one runtime
+            // answer, two types — the kind of the view is the caller's choice
+            // (`&str` is text, `&[u8]` is bytes), and erasure carries both as
+            // the same pointer+length pair.
+            "as_bytes" => builtin("__lat_str_as_str", vec![ops[0]], bytes_ref()),
+            // `clone(&self) -> Self`: a deep copy at a fresh object, the field
+            // answer a derived `Clone` needs for an owned `String` field.
+            "clone" => builtin(
+                "__lat_str_clone",
+                vec![ops[0]],
+                Type::new(TypeKind::Own(Box::new(path_type("String", span))), span),
+            ),
             "push_str" => {
                 if ops.len() != 2 {
                     return Err(Diagnostic::new(
@@ -15790,6 +16546,35 @@ impl<'a> Lowerer<'a> {
                     .with_subcode("TYPE_MISMATCH"));
                 }
                 builtin("__lat_str_push", vec![ops[0], ops[1]], Type::unit(span))
+            }
+            // `push(char)`: append one scalar's UTF-8 bytes through the same
+            // runtime arm the formatter uses without the Debug quoting flag.
+            // This is the byte→text assembly door `String::from_utf8`'s walk
+            // stages through `validate`+`push_str` instead (D-124).
+            "push" => {
+                if ops.len() != 2 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`String::push` expects one `char` argument",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let plain = self.const_operand(0, path_type("u64", span));
+                let value = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin("__lat_str_push_char".to_string()),
+                        nargs: 3,
+                    },
+                    vec![ops[0], ops[1], plain],
+                    vec![],
+                );
+                self.annotate_call(value, vec![], vec![Type::unit(span)], BTreeMap::new());
+                Typed {
+                    op: Operand::Value(value),
+                    ty: Type::unit(span),
+                    label: Label::Public,
+                }
             }
             "clear" => builtin("__lat_str_clear", vec![ops[0]], Type::unit(span)),
             "free" | "close" | "drop" => builtin("__lat_str_free", vec![ops[0]], Type::unit(span)),
@@ -15862,6 +16647,149 @@ impl<'a> Lowerer<'a> {
             ty,
             label,
         }))
+    }
+
+    /// Lower `str::from_utf8(&[u8]) -> Result[&str, u64]` (§12.2 text).
+    ///
+    /// The crossing the facade family waited on: bytes become a `&str`
+    /// view only through validation, so the runtime
+    /// (`__lat_str_from_utf8`) answers a sentinel the same way
+    /// `StringBuf::from_str` does — `-1` (the all-ones `u64`) for valid
+    /// input, else the index where the first invalid sequence starts —
+    /// and this lowering wraps the answer into the `Result` with the
+    /// input slice itself as the `Ok` payload: the view keeps the
+    /// caller's borrow, typed as text. Unvalidated bytes can never be
+    /// spelled `&str` (the `as &str` cast refuses at this lowering).
+    fn lower_str_from_utf8(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        let ExprKind::Path { path, .. } = &callee.kind else {
+            return Ok(None);
+        };
+        if path.segments.len() != 2
+            || path.segments[0].name != "str"
+            || path.segments[1].name != "from_utf8"
+        {
+            return Ok(None);
+        }
+        if args.len() != 1 {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                "`str::from_utf8` expects exactly one `&[u8]`",
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let formal = borrowed_type(
+            Type::new(TypeKind::Slice(Box::new(path_type("u8", span))), span),
+            span,
+        );
+        let lowered = self.lower_expr_expected(&args[0], Some(&formal))?;
+        self.check_typed(&formal, &lowered, &args[0])?;
+        let label = lowered.label;
+        let source = self.materialise(&lowered);
+        let verdict = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_str_from_utf8".to_string()),
+                nargs: 1,
+            },
+            vec![source],
+            vec![],
+        );
+        self.annotate_call(
+            verdict,
+            vec![],
+            vec![path_type("u64", span)],
+            BTreeMap::new(),
+        );
+        let valid = self.const_operand(-1, path_type("u64", span));
+        let cond = self.emit(
+            Op::Cmp(lattice_ast::core::CmpPred::Eq),
+            vec![verdict, valid],
+            vec![],
+        );
+        let result_ty = named_type(
+            "Result",
+            vec![
+                TypeArg::Type(borrowed_type(path_type("str", span), span)),
+                TypeArg::Type(path_type("u64", span)),
+            ],
+            span,
+        );
+        let mut typed = self.lower_result_branch(
+            cond,
+            &result_ty,
+            span,
+            Vec::new(),
+            Vec::new(),
+            &mut move |_this| Ok(vec![source]),
+            &mut move |_this| Ok(vec![verdict]),
+        )?;
+        typed.label = label;
+        Ok(Some(typed))
+    }
+
+    /// Lower `char::from_u32(u32) -> Option[char]` (§12.2 text).
+    ///
+    /// The scalar constructor the text surface waited on: a code point
+    /// becomes a `char` only through validation, so the runtime
+    /// (`__lat_char_from_u32`) answers the scalar itself or the `-1`
+    /// sentinel — the same shape `str::from_utf8` uses — and this lowering
+    /// wraps the answer into the `Option` with the verdict itself as the
+    /// `Some` payload (it is already the validated scalar on that edge).
+    /// There is no other door from a `u32` to a `char`: a cast does not
+    /// validate, and literals are lexed scalars by construction.
+    fn lower_char_from_u32(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        let ExprKind::Path { path, .. } = &callee.kind else {
+            return Ok(None);
+        };
+        if path.segments.len() != 2
+            || path.segments[0].name != "char"
+            || path.segments[1].name != "from_u32"
+        {
+            return Ok(None);
+        }
+        if args.len() != 1 {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                "`char::from_u32` expects exactly one `u32`",
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let formal = path_type("u32", span);
+        let lowered = self.lower_expr_expected(&args[0], Some(&formal))?;
+        self.check_typed(&formal, &lowered, &args[0])?;
+        let label = lowered.label;
+        let source = self.materialise(&lowered);
+        let char_ty = path_type("char", span);
+        let verdict = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_char_from_u32".to_string()),
+                nargs: 1,
+            },
+            vec![source],
+            vec![],
+        );
+        self.annotate_call(verdict, vec![], vec![char_ty.clone()], BTreeMap::new());
+        let invalid = self.const_operand(-1, char_ty.clone());
+        let valid = self.emit(
+            Op::Cmp(lattice_ast::core::CmpPred::Ne),
+            vec![verdict, invalid],
+            vec![],
+        );
+        let mut typed =
+            self.lower_option_branch(valid, &char_ty, span, &mut move |_this| Ok(verdict))?;
+        typed.label = label;
+        Ok(Some(typed))
     }
 
     /// Lower `Arr::from_static("…")` to an owned fixed array. The constructor
@@ -16550,6 +17478,12 @@ impl<'a> Lowerer<'a> {
         if let Some(string) = self.lower_string_ctor(callee, args, span)? {
             return Ok(string);
         }
+        if let Some(text) = self.lower_str_from_utf8(callee, args, span)? {
+            return Ok(text);
+        }
+        if let Some(ch) = self.lower_char_from_u32(callee, args, span)? {
+            return Ok(ch);
+        }
         if let Some(vector) = self.lower_vec_ctor(callee, args, span)? {
             return Ok(vector);
         }
@@ -16573,6 +17507,7 @@ impl<'a> Lowerer<'a> {
                 if let Some(trait_sig) = self
                     .table
                     .trait_method(owner, name)
+                    .cloned()
                     .or_else(|| self.table.standard_trait(owner, name))
                 {
                     if trait_sig.has_self() {
@@ -16752,6 +17687,7 @@ impl<'a> Lowerer<'a> {
                     .and_then(|i| {
                         self.table
                             .trait_method(&i.name, &path.segments.last().unwrap().name)
+                            .cloned()
                             .or_else(|| {
                                 self.table
                                     .standard_trait(&i.name, &path.segments.last().unwrap().name)
@@ -17542,6 +18478,22 @@ impl<'a> Lowerer<'a> {
     }
 
     fn types_match(&self, a: &Type, b: &Type) -> bool {
+        // `Cap[k]` elaboration (`docs/TESTABILITY.md` §2): equality is
+        // decided on the concrete types of this instantiation, so a
+        // provider value satisfies a `&Cap[k]` parameter exactly when the
+        // kind elaborated to its type here — and never in the sys
+        // instantiation, where the map is empty and `&Cap[k]` means the
+        // sealed token. Elaboration is idempotent (no `Cap[k]` remains),
+        // so the recursive calls below re-enter harmlessly.
+        if !self.table.cap_elaboration.is_empty() {
+            let ea = self.table.elaborate(a);
+            let eb = self.table.elaborate(b);
+            return self.types_match_inner(&ea, &eb);
+        }
+        self.types_match_inner(a, b)
+    }
+
+    fn types_match_inner(&self, a: &Type, b: &Type) -> bool {
         if self.unknown_type(a)
             || self.unknown_type(b)
             || matches!(a.kind, TypeKind::Never)
@@ -17690,6 +18642,26 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Record the standard key of a nominal type the program named but
+    /// never consulted through a call path (D-127). A library type named
+    /// only in an annotation (`own PathBuf` parameter, `Vec[own PathBuf]`
+    /// element) records no key on its own: the declaration and its impls
+    /// are never spliced, so every method on it — inherent, trait or
+    /// derived — is unknown downstream even though the signature table
+    /// knows the type. Callers are the refusal sites that fire exactly
+    /// then (unknown method, missing `Free` for drop glue): recording the
+    /// nominal key splices the declaration with its impls and the next
+    /// linking round resolves. A user type records nothing (`nominal`
+    /// finds no library item) and the refusal stands as written.
+    fn record_standard_nominal(&self, ty: &Type) {
+        if let Some(key) = self.table.nominal_key(ty, &self.module) {
+            let fresh = !self.table.resolved_standard.borrow().contains(&key);
+            if fresh && crate::stdlib_link::nominal(&key).is_some() {
+                self.table.resolved_standard.borrow_mut().insert(key);
+            }
+        }
+    }
+
     fn method_signature(&self, recv: &Type, name: &str) -> Option<FnSignature> {
         if let Some(sig) = self.table.method(&self.module, recv, name) {
             return Some(sig.clone());
@@ -17711,10 +18683,40 @@ impl<'a> Lowerer<'a> {
                 if let Some(sig) = self
                     .table
                     .trait_method(tr, name)
+                    .cloned()
                     .or_else(|| self.table.standard_trait(tr, name))
                 {
-                    return Some(sig.clone());
+                    return Some(sig);
                 }
+            }
+        }
+        // Trait dispatch resolved through the trait declaration names no
+        // impl body: a concrete receiver (`br.read(..)` on a
+        // `BufReader[Stdin]`) executes the impl's own function, whose
+        // block the linking pass must splice — record its symbol as a
+        // demand, as `types::method` does for inherent calls (trait
+        // dispatch bypasses that funnel). A generic receiver (`R::read`
+        // inside `read_to_end[R]`) has no entry and records nothing; a
+        // derived impl's body is generated from the type's declaration
+        // and its `@Trait` demand would name no item, so it is skipped
+        // by the same suffix check `types::method` applies.
+        if let Some(sig) = self.table.impl_methods.get(&format!("{head}::{name}")) {
+            let derived = sig
+                .symbol
+                .rsplit('@')
+                .next()
+                .filter(|_| sig.symbol.contains('@'))
+                .is_some_and(|trait_name| {
+                    self.table.derived_impls.iter().any(|(t, k)| {
+                        t == trait_name
+                            && (k == &head || k.rsplit("::").next() == Some(head.as_str()))
+                    })
+                });
+            if !derived && (sig.symbol.starts_with("std::") || sig.symbol.starts_with("core::")) {
+                self.table
+                    .resolved_standard
+                    .borrow_mut()
+                    .insert(sig.symbol.clone());
             }
         }
         None
@@ -17763,6 +18765,131 @@ impl<'a> Lowerer<'a> {
             }
             _ => None,
         }
+    }
+
+    /// Store a mutated `&mut` receiver back into the place it was borrowed
+    /// from (`w.c.bump()`, `self.reader.read_line(..)`).
+    ///
+    /// A field projection is a *copy* of the aggregate on the VM (and a
+    /// materialised slot at LIR): the callee's `&mut` writebacks update the
+    /// receiver slot, but the parent aggregate still holds the old field
+    /// bytes, so the mutation vanished between the two executors — the
+    /// native leg, which passes an interior address, kept it. Rebuilding
+    /// the place outwards with `Op::FieldSet` — the same reassembly
+    /// `lower_place_assign` performs for `p.f = e` — and rebinding the root
+    /// makes the updated receiver the place's value on both legs. Only a
+    /// field chain over a mutable (or `&mut`-borrowed) binding qualifies;
+    /// anything else keeps the pre-existing behaviour.
+    fn store_back_borrowed_receiver(
+        &mut self,
+        recv: &Expr,
+        updated: ValueId,
+        receiver_ty: &Type,
+        label: Label,
+        span: Span,
+    ) {
+        // Collect the field chain, outermost first, over a path root.
+        let mut fields: Vec<String> = Vec::new();
+        let mut cur = recv;
+        let root_name = loop {
+            match &cur.kind {
+                ExprKind::Field { recv: inner, name } => {
+                    fields.push(name.name.clone());
+                    cur = inner;
+                }
+                ExprKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
+                    break path.segments[0].name.clone();
+                }
+                _ => return,
+            }
+        };
+        if self.fixed.contains(&root_name) {
+            return;
+        }
+        let Some(binding) = self.lookup(&root_name).cloned() else {
+            return;
+        };
+        let root_writable =
+            binding.mutable || matches!(binding.ty.kind, TypeKind::Borrow { mutable: true, .. });
+        if !root_writable {
+            return;
+        }
+        fields.reverse();
+        // Walk the chain once, remembering each level's base value, field
+        // index and type. Intermediate values are re-read with `Op::Field`
+        // (a pure read) purely to name the `FieldSet` bases below.
+        let root_ty = binding.ty.strip_mode().clone();
+        let mut chain: Vec<(ValueId, u32, Type)> = Vec::new();
+        let mut cur_ty = root_ty.clone();
+        let mut cur_val = self.materialise(&Typed {
+            op: binding.op.clone(),
+            ty: binding.ty.clone(),
+            label: binding.label,
+        });
+        let mut leaf_ty: Option<Type> = None;
+        for (level, field) in fields.iter().enumerate() {
+            let Some(info) = self.table.struct_for(&cur_ty, &self.module).cloned() else {
+                return;
+            };
+            let Some(index) = info.fields.iter().position(|(n, _)| n == field) else {
+                return;
+            };
+            let field_ty = {
+                let subs = info
+                    .generic_arities
+                    .iter()
+                    .zip(type_args(&cur_ty))
+                    .map(|(n, a)| (n.clone(), a.clone()))
+                    .collect();
+                substitute(&info.fields[index].1, &subs)
+            };
+            let last = level + 1 == fields.len();
+            chain.push((cur_val, index as u32, cur_ty.clone()));
+            if last {
+                leaf_ty = Some(field_ty);
+            } else {
+                cur_val = self.emit_typed(
+                    Op::Field {
+                        index: index as u32,
+                        ty: head_name(&cur_ty),
+                    },
+                    vec![cur_val],
+                    vec![LitVal::Sym(field.clone())],
+                    field_ty.clone(),
+                );
+                cur_ty = field_ty.strip_mode().clone();
+            }
+        }
+        // The chain must land exactly on the receiver that was borrowed.
+        if leaf_ty.as_ref().map(head_name) != Some(head_name(receiver_ty)) {
+            return;
+        }
+        let mut rebuilt = updated;
+        for (base_val, index, base_ty) in chain.iter().rev() {
+            rebuilt = self.emit_typed(
+                Op::FieldSet {
+                    index: *index,
+                    ty: head_name(base_ty),
+                },
+                vec![*base_val, rebuilt],
+                vec![],
+                base_ty.clone(),
+            );
+        }
+        // The root now denotes the rebuilt aggregate (the rebind
+        // `lower_place_assign` performs for a place store).
+        self.next_binding_generation += 1;
+        let generation = self.next_binding_generation;
+        for scope in self.env.iter_mut().rev() {
+            if let Some(entry) = scope.get_mut(&root_name) {
+                entry.op = Operand::Value(rebuilt);
+                entry.generation = generation;
+                entry.label = label;
+                break;
+            }
+        }
+        self.invalidate_value_facts(&root_name);
+        let _ = span;
     }
 
     fn lower_borrowed_receiver(&mut self, recv: &Expr) -> Result<Typed, Diagnostic> {
@@ -18084,11 +19211,11 @@ impl<'a> Lowerer<'a> {
             self.receiver_type(recv)
                 .and_then(|t| self.method_signature(&t, name))
         });
-        // §12.2 `String`: `push_str`/`clear` take `&mut self` and `is_empty`
-        // takes `&self`. They are runtime calls on the same object, so the
-        // receiver is borrowed, never consumed: mutating a string must not
-        // consume the `own` binding that holds it.
-        let string_borrow = matches!(name, "push_str" | "clear" | "is_empty")
+        // §12.2 `String`: `push_str`/`push`/`clear` take `&mut self` and
+        // `is_empty` takes `&self`. They are runtime calls on the same object,
+        // so the receiver is borrowed, never consumed: mutating a string must
+        // not consume the `own` binding that holds it.
+        let string_borrow = matches!(name, "push_str" | "push" | "clear" | "is_empty")
             && self
                 .receiver_type(recv)
                 .is_some_and(|ty| head_name(&ty) == "String");
@@ -18139,8 +19266,10 @@ impl<'a> Lowerer<'a> {
                 .receiver_type(recv)
                 .is_some_and(|ty| head_name(&ty) == "Box");
         let string_borrow = string_borrow || vector_borrow || buffer_borrow || box_borrow;
-        let intrinsic_borrow =
-            matches!(name, "len" | "is_some" | "is_none" | "as_str" | "cmp") || string_borrow;
+        let intrinsic_borrow = matches!(
+            name,
+            "len" | "is_some" | "is_none" | "as_str" | "as_bytes" | "cmp"
+        ) || string_borrow;
         let borrows = preliminary.as_ref().is_some_and(|s| s.borrows_self()) || intrinsic_borrow;
         let r = if let Some(r) = prelowered {
             r
@@ -18227,11 +19356,13 @@ impl<'a> Lowerer<'a> {
                     | "is_some"
                     | "is_none"
                     | "as_str"
+                    | "as_bytes"
                     | "cmp"
             );
         if sig.is_none()
             && !known_intrinsic
             && !(name == "clone" && copy_receiver)
+            && !(name == "eq" && head == "Arr")
             && head != "?"
             && (self.table.struct_for_name(&head, &self.module).is_some()
                 || self.table.enum_for_name(&head, &self.module).is_some()
@@ -18240,6 +19371,7 @@ impl<'a> Lowerer<'a> {
                 || scalar_primitive(&r.ty).is_some()
                 || self.generic_bounds.contains_key(&head))
         {
+            self.record_standard_nominal(&r.ty);
             return Err(Diagnostic::new(
                 ErrorCode::Name,
                 span,
@@ -18315,8 +19447,14 @@ impl<'a> Lowerer<'a> {
         // `self.field.eq(&other.field)`; those must lower to a copy and a
         // comparison respectively. Copy aggregates use the same value without
         // consuming their receiver.
+        //
+        // The owned heap objects are the exception: a `&String`/`&Vec` receiver
+        // is itself `Copy`, but copying the borrow is not cloning the pointee —
+        // it would alias the allocation. Those heads fall through to their
+        // intrinsic deep-copy (`__lat_str_clone`/`__lat_vec_clone`) below.
         if name == "clone"
             && args.is_empty()
+            && !matches!(head.as_str(), "String" | "Vec" | "VecDeque")
             && (primitive_receiver || (copy_receiver && !concrete_signature))
         {
             let ret = sig
@@ -18347,13 +19485,27 @@ impl<'a> Lowerer<'a> {
             }
             return Ok(result);
         }
+        // `Arr::eq` is elementwise equality (see `lower_array_eq`), the
+        // same special-case shape as the primitive `eq` above: derived
+        // `Eq` on a struct with an array field calls it.
+        if name == "eq" && head == "Arr" && lowered_args.len() == 1 {
+            return self.lower_array_eq(&r, &lowered_args[0], recv, &args[0], span);
+        }
         if let Some(sig) = &sig {
             // `free` is an intrinsic for pointers/containers, but a user or
             // derived `Free` impl is an ordinary statically dispatched method.
             // Keeping the intrinsic unconditional here made `h.free()` try to
             // free the aggregate itself instead of running `H::free`.
             let custom_free = name == "free" && !free_intrinsic;
-            if !matches!(name, "free" | "close" | "drop") || custom_free {
+            // `close` is intrinsic for the pointer containers (`String`,
+            // `Vec`, buffers — answered by their lowers below), but a
+            // nominal type's own `close` (a buffered writer flushing then
+            // freeing its inner) is an ordinary method: dispatching it to
+            // the intrinsic emitted a bare `Free` of the aggregate, which
+            // traps on the VM and mistypes in native code.
+            let custom_close =
+                name == "close" && self.table.struct_for_name(&head, &self.module).is_some();
+            if !matches!(name, "free" | "close" | "drop") || custom_free || custom_close {
                 let (ret, instantiated) = self.instantiate(sig, type_args, &actual, Some(&r.ty));
                 // A trait method reached through a type parameter is not a
                 // runtime symbol: the trait declares a signature, and the body
@@ -18404,6 +19556,23 @@ impl<'a> Lowerer<'a> {
                     vec![],
                 );
                 self.annotate_call(v, call_params, vec![ret.clone()], generic_args);
+                // A `&mut` method on a field projection mutates a copy of
+                // the aggregate: store the receiver the call's writebacks
+                // updated back into its place (see
+                // `store_back_borrowed_receiver`).
+                if borrows {
+                    let mut_self = match sig.params.first().map(|p| &p.kind) {
+                        Some(ParamKind::SelfRef { mutable: true }) => true,
+                        Some(ParamKind::Named { name, ty, .. }) => {
+                            name.name == "self"
+                                && matches!(&ty.kind, TypeKind::Borrow { mutable: true, .. })
+                        }
+                        _ => false,
+                    };
+                    if mut_self {
+                        self.store_back_borrowed_receiver(recv, base, &r.ty, label, span);
+                    }
+                }
                 return Ok(Typed {
                     op: Operand::Value(v),
                     ty: ret,
@@ -18709,6 +19878,9 @@ impl<'a> Lowerer<'a> {
                     vec![],
                 );
                 self.annotate_method_call(v, &r.ty, &actual, result_ty.clone());
+                if borrows {
+                    self.store_back_borrowed_receiver(recv, base, &r.ty, label, span);
+                }
                 Ok(Typed {
                     op: Operand::Value(v),
                     ty: result_ty,
@@ -18726,6 +19898,12 @@ impl<'a> Lowerer<'a> {
         ty_arg: &Option<Type>,
         span: Span,
     ) -> Result<Typed, Diagnostic> {
+        // A neighbour read of the enclosing step's source is rewritten
+        // with the field's edge policy before the ordinary path sees it
+        // (`docs/SIMULATION.md` §4.3); everything else falls through.
+        if let Some(t) = self.try_step_read(recv, index, range_end, span)? {
+            return Ok(t);
+        }
         match self.lower_index_parts(recv, None, index, range_end, ty_arg, span)? {
             IndexPlace::Slice(t) => Ok(t),
             IndexPlace::Element {
@@ -18837,6 +20015,13 @@ impl<'a> Lowerer<'a> {
                     Some(len_lin.clone()),
                 ),
             };
+            // The view's base is the receiver as-is only when its elements
+            // live at the handle (`Arr[T, n]`, `&[T]`, `&str`); the header
+            // containers keep theirs elsewhere, and a view from the handle
+            // read the header words instead of the elements (D-123).
+            // `slice_operands` picks the base by receiver kind — and, for
+            // the inline buffers, shifts both bounds past the header.
+            let (base, idx_op, hi) = self.slice_operands(&r.ty, base, idx_op, hi, span)?;
             // The view *is* the base pointer (erasure keeps the identity), so
             // the expression has a value: passing `&xs[lo..hi]` to a callee must
             // hand over that pointer, not `unit` (DEVIATIONS D-82).
@@ -18921,6 +20106,115 @@ impl<'a> Lowerer<'a> {
             elem_ty,
             label: r.label,
         })
+    }
+
+    /// The `(base, lo, hi)` a slice view is taken over, by receiver kind
+    /// (D-123). `Arr[T, n]`, `&[T]` and `&str` receivers keep the handle:
+    /// their elements live where it points. A `Vec[T]`'s elements live in
+    /// the block its header points at (`__lat_vec_data`); a `String`'s in
+    /// its byte block (the `as_str` view, then the sub-range); the fixed
+    /// buffers' inline after the padded length header, so both bounds
+    /// shift by the header measured in elements — the same shift
+    /// `as_bytes`/`as_slice` spell with `SliceAt`.
+    fn slice_operands(
+        &mut self,
+        receiver_ty: &Type,
+        base: ValueId,
+        lo: ValueId,
+        hi: ValueId,
+        span: Span,
+    ) -> Result<(ValueId, ValueId, ValueId), Diagnostic> {
+        if let Some(element) = vec_element(receiver_ty) {
+            let data = self.emit(
+                Op::Call {
+                    target: CallTarget::Builtin("__lat_vec_data".to_string()),
+                    nargs: 1,
+                },
+                vec![base],
+                vec![],
+            );
+            let ret = Type::new(
+                TypeKind::Borrow {
+                    lifetime: None,
+                    mutable: false,
+                    inner: Box::new(element),
+                },
+                span,
+            );
+            self.annotate_call(data, vec![], vec![ret], BTreeMap::new());
+            return Ok((data, lo, hi));
+        }
+        match head_name(receiver_ty).as_str() {
+            "String" => {
+                let view = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin("__lat_str_as_str".to_string()),
+                        nargs: 1,
+                    },
+                    vec![base],
+                    vec![],
+                );
+                self.annotate_call(
+                    view,
+                    vec![],
+                    vec![borrowed_type(path_type("str", span), span)],
+                    BTreeMap::new(),
+                );
+                Ok((view, lo, hi))
+            }
+            "ByteBuf" | "StringBuf" => {
+                let shift = buffer_data_offset(1);
+                Ok((
+                    base,
+                    self.shift_bound(lo, shift, span),
+                    self.shift_bound(hi, shift, span),
+                ))
+            }
+            "DynVec" => {
+                let element = dynvec_element(receiver_ty).ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "a slice of `DynVec[T, cap]` needs its element type",
+                    )
+                    .with_subcode("TYPE_MISMATCH")
+                })?;
+                let stride = dynvec_stride(&element).ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Erasure,
+                        span,
+                        format!(
+                            "a slice of `DynVec[{}]` needs the element's byte stride, and \
+                             lowering computes one only for scalars (DEVIATIONS D-01.4)",
+                            element.describe()
+                        ),
+                    )
+                    .with_subcode("BUFFER_CAPACITY")
+                })?;
+                let shift = buffer_data_offset(stride) / stride;
+                Ok((
+                    base,
+                    self.shift_bound(lo, shift, span),
+                    self.shift_bound(hi, shift, span),
+                ))
+            }
+            _ => Ok((base, lo, hi)),
+        }
+    }
+
+    /// `bound + shift` — the header shift a buffer slice's bounds carry
+    /// (see `slice_operands`).
+    fn shift_bound(&mut self, bound: ValueId, shift: u32, span: Span) -> ValueId {
+        let by = self.const_operand(i128::from(shift), path_type("u64", span));
+        self.emit(
+            Op::Arith {
+                kind: ArithKind::Add,
+                ty: PrimTy::U64,
+                mode: ArithMode::Wrap,
+            },
+            vec![bound, by],
+            vec![],
+        )
     }
 
     fn lower_if(
@@ -19746,6 +21040,917 @@ impl<'a> Lowerer<'a> {
     }
 
     #[allow(clippy::too_many_arguments)] // the lowering context is passed explicitly
+    /// Structural scan of a step body before any of it is lowered
+    /// (`docs/SIMULATION.md` §4.3): the destination is never read, the
+    /// source is never written, no binding shadows the step's `i`, no
+    /// loop-control statement escapes the sweep, and every column is
+    /// written unconditionally at the top level — the properties that
+    /// make the generated loop a synchronous step rather than an
+    /// in-place sweep. The lowering hooks re-check the write/read forms
+    /// as a safety net for paths this walk does not model.
+    fn scan_step_body(
+        &self,
+        body: &Block,
+        src: &str,
+        dst: &str,
+        columns: &[String],
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let mut found: Option<Diagnostic> = None;
+        crate::walk::visit_block(body, &mut |e: &Expr| match &e.kind {
+            ExprKind::Path { path, .. } => {
+                if path.segments.first().is_some_and(|s| s.name == dst) {
+                    note(
+                        &mut found,
+                        step_err(
+                            e.span,
+                            "STEP_READ_DST",
+                            format!(
+                                "a step body never reads its destination `{dst}`: \
+                                 reads see the previous frame, so a read of the \
+                                 half-written destination would be a sequential \
+                                 sweep, not a synchronous step"
+                            ),
+                        ),
+                    );
+                }
+            }
+            ExprKind::Closure { .. } => {
+                note(
+                    &mut found,
+                    step_err(
+                        e.span,
+                        "STEP_CLOSURE",
+                        "closures inside a step body are not supported yet: a \
+                         closure would capture the buffers outside the \
+                         per-cell discipline this form checks",
+                    ),
+                );
+            }
+            ExprKind::Step { .. } => {
+                note(
+                    &mut found,
+                    step_err(
+                        e.span,
+                        "STEP_NESTED",
+                        "a step body does not contain another `step` in v1; \
+                         name the inner buffers and step them outside",
+                    ),
+                );
+            }
+            ExprKind::For { var, .. } if var.name == "i" => {
+                note(
+                    &mut found,
+                    step_err(
+                        var.span,
+                        "STEP_SHADOW_I",
+                        "a step body does not rebind `i`: it is the step's \
+                         own cell index, and neighbour reads are stated \
+                         over it",
+                    ),
+                );
+            }
+            ExprKind::Fold { state, .. } => {
+                for slot in state {
+                    if slot.name.name == "i" {
+                        note(
+                            &mut found,
+                            step_err(
+                                slot.name.span,
+                                "STEP_SHADOW_I",
+                                "a step body does not rebind `i`: it is the \
+                                 step's own cell index",
+                            ),
+                        );
+                    }
+                }
+            }
+            ExprKind::Match { arms, .. } => {
+                for arm in arms {
+                    if pattern_binds(&arm.pattern, "i") {
+                        note(
+                            &mut found,
+                            step_err(
+                                arm.pattern.span(),
+                                "STEP_SHADOW_I",
+                                "a step body does not rebind `i`: it is the \
+                                 step's own cell index",
+                            ),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        });
+        crate::walk::visit_blocks(body, &mut |b: &Block| {
+            for stmt in &b.stmts {
+                match stmt {
+                    Stmt::AssignPlace { place, .. } => {
+                        if found.is_none() {
+                            if let Err(d) = validate_step_write(place, src, dst, columns) {
+                                found = Some(d);
+                            }
+                        }
+                    }
+                    Stmt::Assign { name, .. } => {
+                        if name.name == src {
+                            note(
+                                &mut found,
+                                step_err(
+                                    name.span,
+                                    "STEP_WRITE_SRC",
+                                    format!("a step body never rebinds its source `{src}`"),
+                                ),
+                            );
+                        } else if name.name == dst {
+                            note(
+                                &mut found,
+                                step_err(
+                                    name.span,
+                                    "STEP_REBIND_DST",
+                                    format!(
+                                        "a step body writes the destination \
+                                     `{dst}` column-wise at `i`, it does not \
+                                     rebind the whole buffer"
+                                    ),
+                                ),
+                            );
+                        } else if name.name == "i" {
+                            note(
+                                &mut found,
+                                step_err(
+                                    name.span,
+                                    "STEP_ASSIGN_I",
+                                    "`i` is the step's cell index and is not assignable",
+                                ),
+                            );
+                        }
+                    }
+                    Stmt::Let { pattern, .. } if pattern_binds(pattern, "i") => {
+                        note(
+                            &mut found,
+                            step_err(
+                                pattern.span(),
+                                "STEP_SHADOW_I",
+                                "a step body does not rebind `i`: it is the \
+                             step's own cell index",
+                            ),
+                        );
+                    }
+                    Stmt::Break { .. } => note(
+                        &mut found,
+                        step_err(
+                            b.span,
+                            "STEP_CONTROL",
+                            "a step body has no `break`: the sweep runs over \
+                         every cell exactly once",
+                        ),
+                    ),
+                    Stmt::Continue { .. } => note(
+                        &mut found,
+                        step_err(
+                            b.span,
+                            "STEP_CONTROL",
+                            "a step body has no `continue`: skipping a cell \
+                         would leave part of the destination unwritten",
+                        ),
+                    ),
+                    Stmt::Next { .. } => note(
+                        &mut found,
+                        step_err(
+                            b.span,
+                            "STEP_CONTROL",
+                            "a step body has no `next`: it is not a fold",
+                        ),
+                    ),
+                    Stmt::Done { span: s, .. } | Stmt::Yield { span: s, .. } => {
+                        note(
+                            &mut found,
+                            step_err(
+                                *s,
+                                "STEP_CONTROL",
+                                "a step body has no `done`/`yield`: it is not a fold",
+                            ),
+                        );
+                    }
+                    Stmt::Stop { span: s, .. } => note(
+                        &mut found,
+                        step_err(
+                            *s,
+                            "STEP_CONTROL",
+                            "a step body has no `stop`: it is not a fold",
+                        ),
+                    ),
+                    Stmt::Return { span: s, .. } => note(
+                        &mut found,
+                        step_err(
+                            *s,
+                            "STEP_CONTROL",
+                            "a step body does not `return`: leaving mid-sweep \
+                         would discard a half-written destination; guard \
+                         the step instead",
+                        ),
+                    ),
+                    _ => {}
+                }
+            }
+        });
+        if let Some(d) = found {
+            return Err(d);
+        }
+        // Every column written unconditionally at the top level (through
+        // bare nested blocks): after the sweep no cell of the destination
+        // holds its caller-supplied initial value, so the destination's
+        // starting content is unobservable by construction.
+        let mut written: BTreeSet<String> = BTreeSet::new();
+        fn collect_top(block: &Block, dst: &str, out: &mut BTreeSet<String>) {
+            use lattice_ast::surface::PlaceStep;
+            for stmt in &block.stmts {
+                match stmt {
+                    Stmt::AssignPlace { place, .. } if place.root.name == dst => {
+                        if let [PlaceStep::Field(col), ..] = place.steps.as_slice() {
+                            out.insert(col.name.clone());
+                        }
+                    }
+                    Stmt::Expr(e) | Stmt::Value(e) => {
+                        if let ExprKind::Block(inner) = &e.kind {
+                            collect_top(inner, dst, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        collect_top(body, dst, &mut written);
+        let missing: Vec<&String> = columns.iter().filter(|c| !written.contains(*c)).collect();
+        if !missing.is_empty() {
+            return Err(step_err(
+                span,
+                "STEP_UNWRITTEN_COLUMN",
+                format!(
+                    "a step body writes every column of `{dst}` at `i` \
+                     unconditionally; {} not written at the top level. \
+                     Write it on every iteration (a conditional store \
+                     leaves the cell at its initial value, which a \
+                     synchronous step must not depend on)",
+                    missing
+                        .iter()
+                        .map(|c| format!("`{dst}.{c}[i]`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Generate the loop for `step src -> dst { … }`
+    /// (`docs/SIMULATION.md` §4.3), mirroring `lower_for`'s scaffolding:
+    /// a head region carrying `i` and the destination struct, a guard
+    /// `i < n` with `n` the source column length, the body with `i` and
+    /// `dst` declared, and a back edge. Neighbour reads of the source
+    /// never reach this loop's body lowering unadjusted — the index
+    /// hook rewrites them with the field's edge policy.
+    fn lower_step(
+        &mut self,
+        src_id: &Ident,
+        dst_id: &Ident,
+        body: &Block,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let src_name = src_id.name.clone();
+        let dst_name = dst_id.name.clone();
+        if src_name == dst_name {
+            return Err(step_err(
+                span,
+                "STEP_SAME_BUFFER",
+                format!(
+                    "`step {src_name} -> {dst_name}` would read and write \
+                     one buffer: a step is synchronous, so it needs a \
+                     second field buffer as destination — step into it, \
+                     then swap the two (the caller owns the buffers; the \
+                     step never allocates or copies)"
+                ),
+            ));
+        }
+        let src_bind = self
+            .lookup(&src_name)
+            .cloned()
+            .ok_or_else(|| self.unknown_name(&src_name, src_id.span))?;
+        let dst_bind = self
+            .lookup(&dst_name)
+            .cloned()
+            .ok_or_else(|| self.unknown_name(&dst_name, dst_id.span))?;
+        // The field type, seen through `own`/`&` on the source.
+        let mut field_ty = src_bind.ty.clone();
+        while let TypeKind::Borrow { inner, .. } | TypeKind::Own(inner) = &field_ty.kind {
+            field_ty = (**inner).clone();
+        }
+        let head = head_name(&field_ty);
+        let info = {
+            let qualified_key = if self.module.is_empty() {
+                head.clone()
+            } else {
+                format!("{}::{head}", self.module.join("::"))
+            };
+            self.table
+                .field_infos
+                .get(&qualified_key)
+                .or_else(|| self.table.field_infos.get(&head))
+                .cloned()
+        };
+        let Some(info) = info else {
+            return Err(step_err(
+                src_id.span,
+                "STEP_NOT_A_FIELD",
+                format!(
+                    "`{src_name}` has type `{}`: `step` steps fields, so \
+                     the source must have a `field` type",
+                    src_bind.ty.describe()
+                ),
+            ));
+        };
+        if matches!(dst_bind.ty.kind, TypeKind::Borrow { .. }) {
+            return Err(step_err(
+                dst_id.span,
+                "STEP_DST_BORROW",
+                format!(
+                    "step destination `{dst_name}` must be an owned local \
+                     of the field type (declared `mut`, or a parameter): \
+                     the sweep writes its columns cell by cell"
+                ),
+            ));
+        }
+        if !self.types_match(&dst_bind.ty, &field_ty) {
+            return Err(step_err(
+                dst_id.span,
+                "STEP_TYPE_MISMATCH",
+                format!(
+                    "step destination `{dst_name}` has type `{}`, source \
+                     `{src_name}` has type `{}`: a step keeps one field \
+                     type for the whole frame",
+                    dst_bind.ty.describe(),
+                    field_ty.describe()
+                ),
+            ));
+        }
+        if !dst_bind.mutable && !dst_bind.param {
+            return Err(step_err(
+                dst_id.span,
+                "STEP_DST_NOT_MUT",
+                format!(
+                    "step destination `{dst_name}` must be declared `mut`: \
+                     the sweep writes into it (§3.4)"
+                ),
+            ));
+        }
+        let sinfo = self
+            .table
+            .struct_for(&field_ty, &self.module)
+            .cloned()
+            .ok_or_else(|| {
+                step_err(
+                    src_id.span,
+                    "STEP_NOT_A_FIELD",
+                    format!("`{src_name}` is not a field type"),
+                )
+            })?;
+        self.scan_step_body(body, &src_name, &dst_name, &info.columns, span)?;
+        // Column shapes under the source's instantiation.
+        let subs: BTreeMap<String, TypeArg> = sinfo
+            .generic_arities
+            .iter()
+            .zip(type_args(&field_ty))
+            .map(|(n, a)| (n.clone(), a.clone()))
+            .collect();
+        let mut cols: Vec<StepCol> = Vec::new();
+        for cname in &info.columns {
+            let Some((_, fty)) = sinfo.fields.iter().find(|(n, _)| n == cname) else {
+                continue;
+            };
+            let col_ty = substitute(fty, &subs);
+            let elem_ty = elem_of(&col_ty).unwrap_or_else(|| path_type("u8", span));
+            let len_lin = bound_of(&col_ty)
+                .unwrap_or_else(|| LinExpr::var(format!("#len({src_name}.{cname})")));
+            cols.push(StepCol {
+                name: cname.clone(),
+                elem_ty,
+                col_ty,
+                len_lin,
+            });
+        }
+        if cols.is_empty() {
+            return Err(step_err(
+                src_id.span,
+                "STEP_NOT_A_FIELD",
+                format!("`{src_name}` is not a field type"),
+            ));
+        }
+        let index_ty = path_type("u64", span);
+        // The population size `n`, read off the first column once. The
+        // guard and every boundary computation use this one value, so a
+        // symbolic `N` and a concrete `N` take the same path (a closed
+        // column's length folds to its constant in erasure, D-136).
+        let src_typed = Typed {
+            op: src_bind.op.clone(),
+            ty: src_bind.ty.clone(),
+            label: src_bind.label,
+        };
+        let src_op = self.materialise(&src_typed);
+        let col0_pos = sinfo
+            .fields
+            .iter()
+            .position(|(n, _)| n == &cols[0].name)
+            .unwrap_or(0) as u32;
+        let col0_op = self.emit_typed(
+            Op::Field {
+                index: col0_pos,
+                ty: head.clone(),
+            },
+            vec![src_op],
+            vec![LitVal::Sym(cols[0].name.clone())],
+            cols[0].col_ty.clone(),
+        );
+        let hi_v = self.emit(Op::Len, vec![col0_op], vec![]);
+        let hi_lin = cols[0].len_lin.clone();
+        let dst_typed = Typed {
+            op: dst_bind.op.clone(),
+            ty: dst_bind.ty.clone(),
+            label: dst_bind.label,
+        };
+        let dst_init = self.materialise(&dst_typed);
+        let zero_v = self.materialise(&Typed::lit(LitVal::Int(0), index_ty.clone()));
+        let dst_home = self.binding_scope(&dst_name);
+        let head_r = self.new_region("step.head");
+        let body_r = self.new_region("step.body");
+        let exit = self.new_region("step.exit");
+        let pre_region = self.regions[self.cur].id;
+        self.set_term(
+            pre_region,
+            Terminator::Jmp {
+                target: head_r,
+                args: vec![zero_v, dst_init],
+            },
+        );
+        // Head parameters: `i` and the destination frame.
+        self.cur = self.index_of(head_r);
+        let iv = self.fresh_value();
+        self.regions[self.cur].params.push((iv, index_ty.clone()));
+        let dst_param = self.fresh_value();
+        self.regions[self.cur]
+            .params
+            .push((dst_param, field_ty.clone()));
+        let guard = self.emit_to(
+            head_r,
+            Op::Cmp(lattice_ast::core::CmpPred::Lt),
+            vec![iv, hi_v],
+            vec![],
+        );
+        self.set_term(
+            head_r,
+            Terminator::Br {
+                cond: guard,
+                then_args: vec![],
+                then_region: body_r,
+                else_args: vec![dst_param],
+                else_region: exit,
+            },
+        );
+        // Body: `0 <= i < n` are the hypotheses; `i` is not assignable
+        // and the destination is the carried frame.
+        let saved_hyps = self.hyps.clone();
+        let head_facts = vec![
+            sub_const(LinExpr::var(ghost_name("i")).sub(&hi_lin), -1),
+            LinExpr::var(ghost_name("i")).neg(),
+        ];
+        self.cur = self.index_of(body_r);
+        self.push_scope();
+        self.invalidate_value_facts(&dst_name);
+        self.declare(
+            "i",
+            index_ty.clone(),
+            Operand::Value(iv),
+            Label::Public,
+            false,
+        );
+        self.push_binding_facts("i", &index_ty);
+        self.declare(
+            &dst_name,
+            field_ty.clone(),
+            Operand::Value(dst_param),
+            Label::Public,
+            true,
+        );
+        self.mark_mutable(&dst_name, true);
+        self.push_binding_facts(&dst_name, &field_ty);
+        self.hyps.extend(head_facts);
+        self.capture_region_context(body_r);
+        self.fixed.push("i".to_string());
+        self.loop_state_args = vec![iv, dst_param];
+        self.step_ctxs.push(StepCtx {
+            src: src_name.clone(),
+            dst: dst_name.clone(),
+            cols: cols.clone(),
+            edge: info
+                .edge
+                .clone()
+                .unwrap_or(lattice_ast::surface::FieldEdge::Clamp),
+            radius: info.radius as i64,
+            iv,
+            hi: hi_v,
+        });
+        let body_result = self.lower_block(body);
+        let dst_after = self.snapshot_state(&[(dst_name.clone(), field_ty.clone())]);
+        self.step_ctxs.pop();
+        self.fixed.pop();
+        self.pop_scope();
+        let _ = body_result?;
+        self.hyps.assign(saved_hyps);
+        // Back edge: `i + 1` and the destination frame the body produced.
+        let one = self.emit(
+            Op::Ghost {
+                note: "const 1".into(),
+            },
+            vec![],
+            vec![LitVal::Int(1)],
+        );
+        self.value_ty.insert(one, path_type("u64", span));
+        let iv_next = self.emit(
+            Op::Arith {
+                kind: ArithKind::Add,
+                ty: PrimTy::U64,
+                mode: ArithMode::Wrap,
+            },
+            vec![iv, one],
+            vec![],
+        );
+        if !matches!(
+            self.current_term(),
+            Terminator::Ret(_, _)
+                | Terminator::Jmp { .. }
+                | Terminator::Stop(_)
+                | Terminator::Yield(_)
+        ) {
+            let cur = self.regions[self.cur].id;
+            self.set_term(
+                cur,
+                Terminator::Jmp {
+                    target: head_r,
+                    args: vec![iv_next, dst_after.into_iter().next().unwrap_or(dst_param)],
+                },
+            );
+        }
+        // Exit: the destination name denotes the stepped frame again.
+        self.cur = self.index_of(exit);
+        let dst_exit = self.fresh_value();
+        self.regions[self.cur]
+            .params
+            .push((dst_exit, field_ty.clone()));
+        self.rebind_carried(
+            &[dst_home],
+            &[(dst_name.clone(), field_ty.clone())],
+            &[dst_exit],
+        );
+        Ok(Typed::unit(span))
+    }
+
+    /// A neighbour read of the step source, rewritten with the field's
+    /// edge policy (`docs/SIMULATION.md` §4.3). Called from `lower_index`
+    /// before the ordinary path: `src.<col>[i]` (offset 0) and every
+    /// non-source index fall through; `src.<col>[i ± k]` becomes a guard
+    /// region — in range, the ordinary load at `i ± k` under the branch
+    /// fact that proves it in bounds; past the seam, the policy's value
+    /// (wrapped index, clamped index, or the declared fixed literal),
+    /// with the index obligations stated over the branch facts, so the
+    /// boundary logic is discharged by construction and never by an
+    /// SMT search over user-shaped arithmetic.
+    fn try_step_read(
+        &mut self,
+        recv: &Expr,
+        index: &Expr,
+        range_end: &Option<Option<Box<Expr>>>,
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        let Some(ctx) = self.step_ctxs.last().cloned() else {
+            return Ok(None);
+        };
+        if expr_root_name(recv).as_deref() == Some(ctx.dst.as_str()) {
+            return Err(step_err(
+                span,
+                "STEP_READ_DST",
+                format!(
+                    "a step body never reads its destination `{}`: reads \
+                     see the previous frame, so a read of the half-written \
+                     destination would be a sequential sweep, not a \
+                     synchronous step",
+                    ctx.dst
+                ),
+            ));
+        }
+        let ExprKind::Field {
+            recv: inner,
+            name: col,
+        } = &recv.kind
+        else {
+            return Ok(None);
+        };
+        let ExprKind::Path { path, .. } = &inner.kind else {
+            return Ok(None);
+        };
+        if path.segments.len() != 1 || path.segments[0].name != ctx.src {
+            return Ok(None);
+        }
+        let Some(colinfo) = ctx.cols.iter().find(|c| c.name == col.name).cloned() else {
+            return Ok(None);
+        };
+        if range_end.is_some() {
+            return Ok(None);
+        }
+        let k = step_offset(index, ctx.radius, span)?;
+        if k == 0 {
+            return Ok(None);
+        }
+        let i_is_ours = self
+            .lookup("i")
+            .is_some_and(|b| b.op == Operand::Value(ctx.iv));
+        if !i_is_ours {
+            return Err(step_err(
+                span,
+                "STEP_INDEX_FORM",
+                "this `i` is not the step's cell index (it was shadowed); \
+                 neighbour reads are stated over the step's own `i`",
+            ));
+        }
+        // The column projection, once, in the current region: both arms
+        // load from it.
+        let base_t = self.lower_expr(recv)?;
+        let base_op = self.materialise(&base_t);
+        let base_typed = Typed {
+            op: Operand::Value(base_op),
+            ty: base_t.ty.clone(),
+            label: base_t.label,
+        };
+        self.step_boundary_read(&ctx, &colinfo, recv, base_typed, k, span)
+            .map(Some)
+    }
+
+    /// The two-arm region pair for one neighbour read at offset `k`
+    /// (`k != 0`, `|k| <= radius`): in-range load vs. the edge policy.
+    fn step_boundary_read(
+        &mut self,
+        ctx: &StepCtx,
+        col: &StepCol,
+        recv: &Expr,
+        base_typed: Typed,
+        k: i64,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        use lattice_ast::surface::FieldEdge;
+        let index_ty = path_type("u64", span);
+        let gi = LinExpr::var(ghost_name("i"));
+        let len_lin = col.len_lin.clone();
+        let m = k.unsigned_abs() as i128;
+        let m_const = self.materialise(&Typed::lit(LitVal::Int(m), index_ty.clone()));
+        let (guard, then_facts, else_facts): (ValueId, Vec<LinExpr>, Vec<LinExpr>) = if k < 0 {
+            // `i - m`: in range iff `i >= m`.
+            let g = self.emit(
+                Op::Cmp(lattice_ast::core::CmpPred::Ge),
+                vec![ctx.iv, m_const],
+                vec![],
+            );
+            (
+                g,
+                vec![LinExpr::constant(m).sub(&gi)],
+                vec![gi.clone().sub(&LinExpr::constant(m - 1))],
+            )
+        } else {
+            // `i + k`: in range iff `i + k < n`.
+            let ivk = self.emit_typed(
+                Op::Arith {
+                    kind: ArithKind::Add,
+                    ty: PrimTy::U64,
+                    mode: ArithMode::Wrap,
+                },
+                vec![ctx.iv, m_const],
+                vec![],
+                index_ty.clone(),
+            );
+            let g = self.emit(
+                Op::Cmp(lattice_ast::core::CmpPred::Lt),
+                vec![ivk, ctx.hi],
+                vec![],
+            );
+            (
+                g,
+                vec![gi.clone().add(&LinExpr::constant(m + 1)).sub(&len_lin)],
+                vec![len_lin.clone().sub(&gi).sub(&LinExpr::constant(m))],
+            )
+        };
+        let saved_hyps = self.hyps.clone();
+        let saved_ranges = self.ranges.clone();
+        let then_r = self.new_region("step.read.in");
+        let else_r = self.new_region("step.read.out");
+        let join = self.new_region("step.read.join");
+        let join_idx = self.index_of(join);
+        let pv = self.fresh_value();
+        self.regions[join_idx]
+            .params
+            .push((pv, col.elem_ty.clone()));
+        let cur_id = self.regions[self.cur].id;
+        self.set_term(
+            cur_id,
+            Terminator::Br {
+                cond: guard,
+                then_args: vec![],
+                then_region: then_r,
+                else_args: vec![],
+                else_region: else_r,
+            },
+        );
+        // In-range arm: the ordinary index machinery at `i ± k`, under
+        // the branch fact that makes its obligations provable.
+        self.cur = self.index_of(then_r);
+        self.hyps.assign(saved_hyps.clone());
+        self.hyps.extend(then_facts);
+        self.capture_region_context(then_r);
+        let synth = step_index_expr(k, span);
+        let then_v = match self.lower_index_parts(
+            recv,
+            Some(base_typed.clone()),
+            &synth,
+            &None,
+            &None,
+            span,
+        )? {
+            IndexPlace::Element { base, index, .. } => self.emit_typed(
+                Op::Read {
+                    ty: type_key(&col.elem_ty),
+                },
+                vec![base, index],
+                vec![],
+                col.elem_ty.clone(),
+            ),
+            IndexPlace::Slice(_) => {
+                return Err(step_err(
+                    span,
+                    "STEP_INDEX_FORM",
+                    "a synthetic neighbour index unexpectedly took a slice",
+                ))
+            }
+        };
+        let then_end = self.regions[self.cur].id;
+        self.set_term(
+            then_end,
+            Terminator::Jmp {
+                target: join,
+                args: vec![then_v],
+            },
+        );
+        // Boundary arm: the edge policy, with its index obligations
+        // stated over the branch facts.
+        self.cur = self.index_of(else_r);
+        self.hyps.assign(saved_hyps.clone());
+        self.hyps.extend(else_facts);
+        self.capture_region_context(else_r);
+        let base_op = match base_typed.op {
+            Operand::Value(v) => v,
+            _ => unreachable!("base was materialised"),
+        };
+        let else_v = match &ctx.edge {
+            FieldEdge::Fixed(lit_expr) => {
+                let t = self.lower_expr_expected(lit_expr, Some(&col.elem_ty))?;
+                self.materialise(&t)
+            }
+            FieldEdge::Tor | FieldEdge::Clamp => {
+                let (idx_v, idx_lin): (ValueId, LinExpr) = if k < 0 {
+                    match &ctx.edge {
+                        FieldEdge::Tor => {
+                            let tmp = self.emit_typed(
+                                Op::Arith {
+                                    kind: ArithKind::Add,
+                                    ty: PrimTy::U64,
+                                    mode: ArithMode::Wrap,
+                                },
+                                vec![ctx.iv, ctx.hi],
+                                vec![],
+                                index_ty.clone(),
+                            );
+                            let v = self.emit_typed(
+                                Op::Arith {
+                                    kind: ArithKind::Sub,
+                                    ty: PrimTy::U64,
+                                    mode: ArithMode::Wrap,
+                                },
+                                vec![tmp, m_const],
+                                vec![],
+                                index_ty.clone(),
+                            );
+                            (v, gi.clone().add(&len_lin).sub(&LinExpr::constant(m)))
+                        }
+                        _ => (
+                            self.materialise(&Typed::lit(LitVal::Int(0), index_ty.clone())),
+                            LinExpr::constant(0),
+                        ),
+                    }
+                } else {
+                    match &ctx.edge {
+                        FieldEdge::Tor => {
+                            let ivk = self.emit_typed(
+                                Op::Arith {
+                                    kind: ArithKind::Add,
+                                    ty: PrimTy::U64,
+                                    mode: ArithMode::Wrap,
+                                },
+                                vec![ctx.iv, m_const],
+                                vec![],
+                                index_ty.clone(),
+                            );
+                            let v = self.emit_typed(
+                                Op::Arith {
+                                    kind: ArithKind::Sub,
+                                    ty: PrimTy::U64,
+                                    mode: ArithMode::Wrap,
+                                },
+                                vec![ivk, ctx.hi],
+                                vec![],
+                                index_ty.clone(),
+                            );
+                            (v, gi.clone().add(&LinExpr::constant(m)).sub(&len_lin))
+                        }
+                        _ => {
+                            let one =
+                                self.materialise(&Typed::lit(LitVal::Int(1), index_ty.clone()));
+                            let v = self.emit_typed(
+                                Op::Arith {
+                                    kind: ArithKind::Sub,
+                                    ty: PrimTy::U64,
+                                    mode: ArithMode::Wrap,
+                                },
+                                vec![ctx.hi, one],
+                                vec![],
+                                index_ty.clone(),
+                            );
+                            (v, len_lin.clone().sub(&LinExpr::constant(1)))
+                        }
+                    }
+                };
+                let before = self.regions[self.cur].instrs.len();
+                let conn = self.regions[self.cur].id;
+                let site = Some(CertSite {
+                    region: conn,
+                    instr: before,
+                });
+                self.obligation(
+                    ObligationKind::Index,
+                    self.make_goal(
+                        idx_lin.clone().neg(),
+                        &[],
+                        "step neighbour index is non-negative".to_string(),
+                    ),
+                    span,
+                    "lia",
+                    site,
+                );
+                self.obligation(
+                    ObligationKind::Index,
+                    self.make_goal(
+                        idx_lin.sub(&len_lin).add(&LinExpr::constant(1)),
+                        &[],
+                        "step neighbour index is within the field".to_string(),
+                    ),
+                    span,
+                    "lia",
+                    site,
+                );
+                self.emit_typed(
+                    Op::Read {
+                        ty: type_key(&col.elem_ty),
+                    },
+                    vec![base_op, idx_v],
+                    vec![],
+                    col.elem_ty.clone(),
+                )
+            }
+        };
+        let else_end = self.regions[self.cur].id;
+        self.set_term(
+            else_end,
+            Terminator::Jmp {
+                target: join,
+                args: vec![else_v],
+            },
+        );
+        self.cur = join_idx;
+        self.hyps.assign(saved_hyps);
+        self.ranges = saved_ranges;
+        self.capture_region_context(join);
+        Ok(Typed {
+            op: Operand::Value(pv),
+            ty: col.elem_ty.clone(),
+            label: base_typed.label,
+        })
+    }
+
     fn lower_for(
         &mut self,
         var: &Ident,
@@ -20398,8 +22603,16 @@ impl<'a> Lowerer<'a> {
         let cval = self.materialise(&c);
         let mut exit_args = params.clone();
         exit_args.extend(carried_params.iter().copied());
+        // The branch leaves from wherever the condition ended, not from
+        // the head: a short-circuit `&&`/`||` (or an if-expression)
+        // condition splits the head region and sets the head's own
+        // terminator to reach its eval/join regions, and overwriting it
+        // here orphaned them — the loop head then branched on a join
+        // parameter no edge fed, and the body never ran (D-125). This is
+        // the same shape `lower_if` uses after its condition.
+        let cond_end = self.regions[self.cur].id;
         self.set_term(
-            head,
+            cond_end,
             Terminator::Br {
                 cond: cval,
                 then_args: vec![],
@@ -21845,6 +24058,8 @@ impl<'a> Lowerer<'a> {
         probe.env = self.env.clone();
         probe.generic_names = self.generic_names.clone();
         probe.generic_bounds = self.generic_bounds.clone();
+        probe.macros = self.macros.clone();
+        probe.macro_depth = self.macro_depth;
         probe.self_ty = self.self_ty.clone();
         probe.push_scope();
         for p in params {
@@ -21948,6 +24163,8 @@ impl<'a> Lowerer<'a> {
         let mut body_lowerer = Lowerer::new(self.table, self.module.clone(), target.clone());
         body_lowerer.generic_names = self.generic_names.clone();
         body_lowerer.generic_bounds = self.generic_bounds.clone();
+        body_lowerer.macros = self.macros.clone();
+        body_lowerer.macro_depth = self.macro_depth;
         body_lowerer.self_ty = self.self_ty.clone();
         let closure_fn = body_lowerer.lower_fn(&decl, FnKind::Sync);
         self.diags.extend(body_lowerer.take_diags());

@@ -16,7 +16,7 @@ use std::process::{Command, Output};
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
 
 fn lat(args: &[&str]) -> Output {
-    Command::new(BIN).args(args).output().expect("run lat")
+    lattice_tool::driver::with_driver(BIN, |d| d.run(args, &[], None).into_output())
 }
 
 fn scratch(name: &str, src: &str) -> PathBuf {
@@ -50,6 +50,28 @@ fn assert_vm(name: &str, src: &str, expected: &str) {
     let (code, out) = run_vm(name, src);
     assert_eq!(code, 0, "{out}");
     assert_eq!(out.trim(), expected, "{out}");
+}
+
+fn run_native(name: &str, src: &str) -> i64 {
+    let p = scratch(name, src);
+    let exe = p.with_extension("native");
+    let o = lat(&[
+        "build",
+        p.to_str().unwrap(),
+        "--target",
+        "llvm",
+        "-o",
+        exe.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "native build failed: {}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let out = Command::new(&exe).output().expect("run native program");
+    out.status.code().unwrap_or(-1) as i64
 }
 
 #[test]
@@ -1161,4 +1183,191 @@ fn a_skipped_field_without_default_is_rejected() {
          pub fn main() -> i64 { 0 }\n",
     );
     assert_eq!(code, 0, "{out}");
+}
+
+/// An owned `String` field reaches the derive boundary as a heap-object
+/// pointer; materialisation must read the `{len, cap, data}` header and hand
+/// the walker the text. Before the fix the pointer fell through cloned and
+/// every traversal trapped (`lat run` answered -1).
+#[test]
+fn derived_json_materialises_an_owned_string_field() {
+    assert_vm(
+        "json-owned-string",
+        "use std::ser::json::to_json;\n\
+         #[derive(Serialize, Free)]\n\
+         pub struct Doc { name: own String, n: u64 }\n\
+         pub fn main() -> i64\n\
+           eff() cost(time <= 1000000, work <= 1000000, mem <= 1000000)\n\
+         {\n\
+           let d = Doc { name: String::from_str(\"hi\"), n: 7u64 };\n\
+           let r = match to_json(&d) {\n\
+             Ok(text) => { let n = text.len(); text.free(); n }\n\
+             Err(_) => 0u64,\n\
+           };\n\
+           d.free();\n\
+           if r == 19u64 { 42i64 } else { -1i64 }\n\
+         }\n",
+        "42",
+    );
+}
+
+/// The same boundary for derived `Debug` over `std::fmt::to_string`.
+#[test]
+fn derived_debug_materialises_an_owned_string_field() {
+    assert_vm(
+        "debug-owned-string",
+        "use std::fmt::to_string;\n\
+         #[derive(Debug, Free)]\n\
+         pub struct Doc { name: own String, n: u64 }\n\
+         pub fn main() -> i64\n\
+           eff() cost(time <= 1000000, work <= 1000000, mem <= 1000000)\n\
+         {\n\
+           let d = Doc { name: String::from_str(\"hi\"), n: 7u64 };\n\
+           let r = match to_string(&d) {\n\
+             Ok(text) => { let n = text.len(); text.free(); n }\n\
+             Err(_) => 0u64,\n\
+           };\n\
+           d.free();\n\
+           if r > 0u64 { 42i64 } else { -1i64 }\n\
+         }\n",
+        "42",
+    );
+}
+
+/// An owned `Vec[T]` field: scalar elements are packed lanes in the arena
+/// block (the side table stays empty), so materialisation must read the
+/// header's lane width and decode the block — a table-only read serialised
+/// every such vector as `[]`.
+#[test]
+fn derived_json_materialises_an_owned_vec_field() {
+    assert_vm(
+        "json-owned-vec",
+        "use std::ser::json::to_json;\n\
+         #[derive(Serialize, Free)]\n\
+         pub struct Doc { xs: own Vec[u64], n: u64 }\n\
+         pub fn main() -> i64\n\
+           eff() cost(time <= 1000000, work <= 1000000, mem <= 1000000)\n\
+         {\n\
+           let mut xs: own Vec[u64] = Vec::new();\n\
+           xs.push(1u64);\n\
+           xs.push(2u64);\n\
+           let d = Doc { xs: xs, n: 7u64 };\n\
+           let r = match to_json(&d) {\n\
+             Ok(text) => { let n = text.len(); text.free(); n }\n\
+             Err(_) => 0u64,\n\
+           };\n\
+           d.free();\n\
+           if r == 18u64 { 42i64 } else { -1i64 }\n\
+         }\n",
+        "42",
+    );
+}
+
+/// The derived `Clone` body calls `self.field.clone()` per field, so an
+/// owned `String`/`Vec` field needs the intrinsic clone answer. Before it,
+/// deriving `Clone` on such a struct was rejected `E1004` at the field.
+#[test]
+fn derived_clone_copies_owned_string_and_vec_fields() {
+    assert_vm(
+        "clone-owned-fields",
+        "#[derive(Clone, Free)]\n\
+         pub struct Doc { name: own String, xs: own Vec[u64], n: u64 }\n\
+         pub fn main() -> i64\n\
+           eff() cost(time <= 1000000, work <= 1000000, mem <= 1000000)\n\
+         {\n\
+           let mut xs: own Vec[u64] = Vec::new();\n\
+           xs.push(1u64);\n\
+           xs.push(2u64);\n\
+           let d = Doc { name: String::from_str(\"hi\"), xs: xs, n: 7u64 };\n\
+           let c = d.clone();\n\
+           let ok = c.name.len() == 2u64 && c.xs.len() == 2u64 && c.n == 7u64;\n\
+           c.free();\n\
+           d.free();\n\
+           if ok { 42i64 } else { -1i64 }\n\
+         }\n",
+        "42",
+    );
+}
+
+/// A `Vec[own String]` clone is deep: popping and growing the clone's
+/// element leaves the source element untouched (the side-table elements are
+/// cloned, not aliased).
+#[test]
+fn a_vec_of_owned_strings_clones_deeply() {
+    assert_vm(
+        "clone-vec-string",
+        "pub fn main() -> i64\n\
+           eff() cost(time <= 1000000, work <= 1000000, mem <= 1000000)\n\
+         {\n\
+           let mut names: own Vec[own String] = Vec::new();\n\
+           names.push(String::from_str(\"ab\"));\n\
+           let c = (&names).clone();\n\
+           let a = names.pop();\n\
+           let b = c.pop();\n\
+           let ok = match (a, b) {\n\
+             (Some(x), Some(y)) => {\n\
+               let mut x = x;\n\
+               let mut y = y;\n\
+               x.push_str(\"!\");\n\
+               let r = x.len() == 3u64 && y.len() == 2u64;\n\
+               x.free();\n\
+               y.free();\n\
+               r\n\
+             }\n\
+             _ => false,\n\
+           };\n\
+           names.free();\n\
+           c.free();\n\
+           if ok { 42i64 } else { -1i64 }\n\
+         }\n",
+        "42",
+    );
+}
+
+/// The same clones on the native leg: the C runtime spells the copies
+/// (`lat_str_clone`, `lat_vec_clone`), and agreement there is the point of
+/// the pair of executors.
+#[test]
+fn derived_clone_runs_on_the_native_leg() {
+    let src = "#[derive(Clone, Free)]\n\
+         pub struct Doc { name: own String, xs: own Vec[u64], n: u64 }\n\
+         pub fn main() -> i64\n\
+           eff() cost(time <= 1000000, work <= 1000000, mem <= 1000000)\n\
+         {\n\
+           let mut xs: own Vec[u64] = Vec::new();\n\
+           xs.push(1u64);\n\
+           xs.push(2u64);\n\
+           let d = Doc { name: String::from_str(\"hi\"), xs: xs, n: 7u64 };\n\
+           let c = d.clone();\n\
+           let ok = c.name.len() == 2u64 && c.xs.len() == 2u64 && c.n == 7u64;\n\
+           c.free();\n\
+           d.free();\n\
+           if ok { 42i64 } else { -1i64 }\n\
+         }\n";
+    assert_eq!(run_native("clone-native", src), 42);
+}
+
+/// A vector of nominal elements cannot clone through the runtime: the
+/// element's clone is program glue (DEVIATIONS D-01.2), so the refusal is a
+/// named diagnostic at check time, never a runtime trap.
+#[test]
+fn cloning_a_vec_of_nominal_elements_is_refused() {
+    let (code, out) = check(
+        "clone-nominal-vec",
+        "#[derive(Free)]\n\
+         pub struct Item { name: own String }\n\
+         pub fn main() -> i64\n\
+           eff() cost(time <= 1000000, work <= 1000000, mem <= 1000000)\n\
+         {\n\
+           let mut items: own Vec[Item] = Vec::new();\n\
+           items.push(Item { name: String::from_str(\"x\") });\n\
+           let c = (&items).clone();\n\
+           c.free();\n\
+           items.free();\n\
+           42i64\n\
+         }\n",
+    );
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("VEC_ELEMENT"), "{out}");
+    assert!(out.contains("cannot clone"), "{out}");
 }

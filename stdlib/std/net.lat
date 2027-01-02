@@ -1,0 +1,645 @@
+//! `std::net` — the datagram facade (SPEC §12.2 *Networking*): a
+//! `UdpSocket` over the sealed datagram surface of `std::sys::net`,
+//! exactly as `std::fs` stands over `std::sys::fs`. This module declares
+//! no bind of its own: every syscall goes through the `net` provider
+//! trait's methods on the `&mut Cap[net]` borrow, so the surface is
+//! written once for both instantiations (D-119): the sealed sys handler
+//! (`std::sys::net`) answers in the default one, a provider
+//! (`std::sim::net::Loopback`) under `provides(net = …)`.
+//!
+//! Measured deviations from the SPEC text, all forced by what the sys
+//! layer can cross today and all value-preserving:
+//!
+//! * UDP only. Streams (`TcpListener`/`TcpStream`) ride the generic
+//!   `std::io` layer (SPEC §12.3: `TcpStream` implements the read/write
+//!   traits, whose methods take no cap) — that layer has not landed, so
+//!   neither have they. `stdx::chor::tcp` (the wire-v3 transport) waits
+//!   on the same layer.
+//! * IPv4 only in the substrate and the parser. An IPv6-form
+//!   `SockAddr` exists as a type, but binding or sending to
+//!   one answers `IoErr::Failed` before the trait is asked, and
+//!   `parse_sock_addr` accepts only the `a.b.c.d:port` form — the
+//!   capability table below is the honest statement of that, re-exported
+//!   for programs to branch on as SPEC requires.
+//! * The error type is `std::fs::IoErr`, re-exported here as
+//!   `IoErr` for naming: this build has no shared `std` IoErr, and
+//!   one error vocabulary for the facade family beats three
+//!   lookalikes. Its kinds are the fs deviation's (no errno kinds
+//!   crossed), here too. Facade signatures go through in-module
+//!   result aliases whose right-hand sides spell the qualified
+//!   name: measured, an alias whose right-hand side is itself a
+//!   cross-module re-export (`std::fs::ResultU64IoErr`, bare
+//!   `IoErr` for `std::fs::IoErr`) in a signature loops the
+//!   elaborator (stack overflow, no diagnostic).
+//! * The cap arrives as `&mut Cap[net]`, not the shared `&Cap[net]` of
+//!   SPEC §12.2: a provider table's queues advance when datagrams move,
+//!   so the trait's methods take `&mut self` — the `fs`/`rand`
+//!   precedent, recorded there and here for the same reason.
+//! * Closing is the module function `net::close(own sock, cap)`, not
+//!   `Free` on the socket: SPEC spells `UdpSocket: Free` (`eff ∅` —
+//!   closing a descriptor needs no capability). That is true of the
+//!   sys descriptor and false of a provider table, whose close must
+//!   reach the table; and the derived `free` would not cross this
+//!   module's per-item splice in any case (the `PathBuf` measure in
+//!   `std::fs`). The free-function spelling keeps the same consumption
+//!   discipline; the deviation closes when both halves land.
+//! * `RecvMeta` rides along with the one adapter form: `dst = None`,
+//!   `ts = None`, `ecn = NotEct`, `truncated = false` — the adapter
+//!   issues plain `recvfrom` (no `recvmsg` ancillary data), and the
+//!   capability table says exactly that (`dst_addr`/`timestamping`/
+//!   `ecn` all `false`). A datagram longer than the caller's buffer is
+//!   truncated by the kernel and discarded, `recvfrom`'s behaviour;
+//!   `truncated` reporting waits for the `recvmsg` adapter.
+//! * `SockAddr` is a struct with a `v6` tag, not the SPEC's
+//!   `V4`/`V6` enum, and its fields are private scalars behind
+//!   accessors. Measured across this module's splice: the enum
+//!   spelling elaborates and runs on the VM, but reading a struct
+//!   payload (`Ipv4Addr`) out of a spliced-enum match segfaults the
+//!   native backend, and indexing an `Arr` field of a spliced
+//!   struct traps it — while scalar-field structs cross both
+//!   backends fine (`std::fs`'s `File`/`Metadata` precedent). So
+//!   the address travels packed (`ip` the v4 word, `hi6`/`lo6` the
+//!   v6 halves, the unused side zero) and the surface is
+//!   `v4`/`v6` constructors, `port()`, `is_v4()`, `ipv4()`/`ipv6()`.
+//!   This closes when the splice carries enum payloads natively
+//!   (the compiler fix queued with the derive crossing).
+//! * `with_udp_socket` (SPEC's scoped-helper paragraph) is not here
+//!   yet: it needs the higher-order consuming-closure layer the
+//!   facade family has not grown. The explicit bind/close pair above
+//!   is its manual form.
+//!
+//! Landed: the address types and `parse_sock_addr`, `UdpSocket` with
+//! `bind`/`send_to`/`send_all_to`/`recv_into` over one blocking
+//! `sendto`/`recvfrom` per call, `close`, and `capabilities()`.
+
+/// The facade family's one error vocabulary (the `std::fs` header
+/// records why it carries no errno kind), re-exported so programs
+/// can name it `std::net::IoErr`. Signatures reach it through
+/// in-module aliases spelling the qualified name (the header's
+/// deviation).
+pub type IoErr = std::fs::IoErr;
+
+/// The result of a datagram send: a byte count — spelled once, as the
+/// module's repeated composite type (§12.4 `TYPE_REPEAT`).
+pub type ResultU64IoErr = Result[u64, std::fs::IoErr];
+
+/// The result of an operation with nothing to count.
+pub type ResultIoErr = Result[(), std::fs::IoErr];
+
+/// An IPv4 address (SPEC §12.2): four octets. Construction is `new` (the
+/// fields are private so a wrong-length literal cannot be spelled);
+/// `pack`/`from_packed` are the substrate's wire form, not surface a
+/// program needs beyond the trait's own crossing.
+#[example(r#"use std::net::Ipv4Addr;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  let a = Ipv4Addr::new(127u8, 0u8, 0u8, 1u8);
+  if a.packed() == 2130706433u32 { 0 } else { 1 }
+}"#)]
+pub struct Ipv4Addr { a: u8, b: u8, c: u8, d: u8 }
+
+impl Ipv4Addr {
+    /// The address `a.b.c.d`, octets in order.
+    fn new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr
+        eff() cost(time <= 16, work <= 16, mem = 0)
+    {
+        Ipv4Addr { a: a, b: b, c: c, d: d }
+    }
+
+    /// The four octets, in order.
+    fn octets(&self) -> Arr[u8, 4]
+        eff() cost(time <= 16, work <= 16, mem = 0)
+    {
+        [self.a, self.b, self.c, self.d]
+    }
+
+    /// The packed word `a<<24 | b<<16 | c<<8 | d` — the form the
+    /// trait surface carries across both instantiations.
+    fn packed(&self) -> u32
+        eff() cost(time <= 32, work <= 32, mem = 0)
+    {
+        ((self.a as u32) << 24u32)
+            | ((self.b as u32) << 16u32)
+            | ((self.c as u32) << 8u32)
+            | (self.d as u32)
+    }
+
+    /// The low byte of `x` (zero above 255) — the guarded narrowing
+    /// the checker accepts (a bare cast of a loop-carried value is
+    /// outside its fragment; the guard here is on a parameter).
+    /// Inherent (not a free fn) because the dead-declaration gate
+    /// only reaches free functions.
+    fn byte_lo32(x: u32) -> u8
+        eff() cost(time <= 16, work <= 16, mem = 0)
+    {
+        if x < 256u32 { x as u8 } else { 0u8 }
+    }
+
+    /// The low byte of `x` (zero above 255).
+    fn byte_lo64(x: u64) -> u8
+        eff() cost(time <= 16, work <= 16, mem = 0)
+    {
+        if x < 256u64 { x as u8 } else { 0u8 }
+    }
+
+    /// The low 16 bits of `x` (zero above 65535).
+    fn word_lo64(x: u64) -> u16
+        eff() cost(time <= 16, work <= 16, mem = 0)
+    {
+        if x < 65536u64 { x as u16 } else { 0u16 }
+    }
+
+    /// The address a packed word names (the inverse of `packed`).
+    fn from_packed(x: u32) -> Ipv4Addr
+        eff() cost(time <= 32, work <= 32, mem = 0)
+    {
+        Ipv4Addr::new(
+            Ipv4Addr::byte_lo32(x >> 24u32),
+            Ipv4Addr::byte_lo32((x >> 16u32) & 0xFFu32),
+            Ipv4Addr::byte_lo32((x >> 8u32) & 0xFFu32),
+            Ipv4Addr::byte_lo32(x & 0xFFu32)
+        )
+    }
+}
+
+/// An IPv6 address (SPEC §12.2): sixteen octets. The type is
+/// landed; the substrate and the parser are IPv4-only today (see the
+/// header), so an IPv6 address can be built and carried (inside
+/// `SockAddr::v6`) but not yet bound, sent to, or parsed.
+#[example(r#"use std::net::Ipv6Addr;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  let a = Ipv6Addr::new([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]);
+  if a.lo() == 1u64 { 0 } else { 1 }
+}"#)]
+pub struct Ipv6Addr { hi: u64, lo: u64 }
+
+impl Ipv6Addr {
+    /// The address those sixteen octets name, in order.
+    fn new(octets: Arr[u8, 16]) -> Ipv6Addr
+        eff() cost(time <= 64, work <= 64, mem = 0)
+    {
+        Ipv6Addr {
+            hi: ((octets[0u64] as u64) << 56u64)
+                | ((octets[1u64] as u64) << 48u64)
+                | ((octets[2u64] as u64) << 40u64)
+                | ((octets[3u64] as u64) << 32u64)
+                | ((octets[4u64] as u64) << 24u64)
+                | ((octets[5u64] as u64) << 16u64)
+                | ((octets[6u64] as u64) << 8u64)
+                | (octets[7u64] as u64),
+            lo: ((octets[8u64] as u64) << 56u64)
+                | ((octets[9u64] as u64) << 48u64)
+                | ((octets[10u64] as u64) << 40u64)
+                | ((octets[11u64] as u64) << 32u64)
+                | ((octets[12u64] as u64) << 24u64)
+                | ((octets[13u64] as u64) << 16u64)
+                | ((octets[14u64] as u64) << 8u64)
+                | (octets[15u64] as u64),
+        }
+    }
+
+    /// The sixteen octets, in order.
+    fn octets(&self) -> Arr[u8, 16]
+        eff() cost(time <= 64, work <= 64, mem = 0)
+    {
+        [
+            Ipv4Addr::byte_lo64(self.hi >> 56u64), Ipv4Addr::byte_lo64((self.hi >> 48u64) & 0xFFu64),
+            Ipv4Addr::byte_lo64((self.hi >> 40u64) & 0xFFu64), Ipv4Addr::byte_lo64((self.hi >> 32u64) & 0xFFu64),
+            Ipv4Addr::byte_lo64((self.hi >> 24u64) & 0xFFu64), Ipv4Addr::byte_lo64((self.hi >> 16u64) & 0xFFu64),
+            Ipv4Addr::byte_lo64((self.hi >> 8u64) & 0xFFu64), Ipv4Addr::byte_lo64(self.hi & 0xFFu64),
+            Ipv4Addr::byte_lo64(self.lo >> 56u64), Ipv4Addr::byte_lo64((self.lo >> 48u64) & 0xFFu64),
+            Ipv4Addr::byte_lo64((self.lo >> 40u64) & 0xFFu64), Ipv4Addr::byte_lo64((self.lo >> 32u64) & 0xFFu64),
+            Ipv4Addr::byte_lo64((self.lo >> 24u64) & 0xFFu64), Ipv4Addr::byte_lo64((self.lo >> 16u64) & 0xFFu64),
+            Ipv4Addr::byte_lo64((self.lo >> 8u64) & 0xFFu64), Ipv4Addr::byte_lo64(self.lo & 0xFFu64),
+        ]
+    }
+
+    /// The last eight octets as one word, big-endian.
+    fn lo(&self) -> u64
+        eff() cost(time <= 16, work <= 16, mem = 0)
+    {
+        self.lo
+    }
+}
+
+/// A socket address (SPEC §12.2): an IP address and a port — a
+/// struct with a `v6` tag where the SPEC spells a `V4`/`V6` enum
+/// (the header's deviation). The address travels packed in scalar
+/// fields (the unused side zero): `ip` the IPv4 word, `hi6`/`lo6`
+/// the IPv6 halves. Only the IPv4 form reaches the substrate today.
+pub struct SockAddr { port: u16, ip: u32, hi6: u64, lo6: u64, v6: bool }
+
+impl SockAddr {
+    /// An IPv4 socket address.
+    fn v4(ip: Ipv4Addr, port: u16) -> SockAddr
+        eff() cost(time <= 32, work <= 32, mem <= 32)
+    {
+        SockAddr { port: port, ip: ip.packed(), hi6: 0u64, lo6: 0u64, v6: false }
+    }
+
+    /// An IPv6 socket address. Carried, never bound or sent to today
+    /// (the header's deviation).
+    fn v6(ip6: Ipv6Addr, port: u16) -> SockAddr
+        eff() cost(time <= 32, work <= 32, mem <= 32)
+    {
+        SockAddr { port: port, ip: 0u32, hi6: ip6.hi, lo6: ip6.lo, v6: true }
+    }
+
+    /// The port.
+    fn port(&self) -> u16
+        eff() cost(time <= 16, work <= 16, mem = 0)
+    {
+        self.port
+    }
+
+    /// Whether this is the IPv4 form.
+    fn is_v4(&self) -> bool
+        eff() cost(time <= 16, work <= 16, mem = 0)
+    {
+        !self.v6
+    }
+
+    /// The IPv4 address (zero on an IPv6-form address).
+    fn ipv4(&self) -> Ipv4Addr
+        eff() cost(time <= 16, work <= 16, mem = 0)
+    {
+        Ipv4Addr::from_packed(self.ip)
+    }
+
+    /// The IPv6 address (zero on an IPv4-form address).
+    fn ipv6(&self) -> Ipv6Addr
+        eff() cost(time <= 32, work <= 32, mem = 0)
+    {
+        Ipv6Addr { hi: self.hi6, lo: self.lo6 }
+    }
+}
+
+/// Explicit Congestion Notification markings of a received datagram
+/// (SPEC §12.2). The one-form adapter reports `NotEct` always; the
+/// variants exist so the type is the SPEC's when the `recvmsg`
+/// adapter lands.
+pub enum Ecn {
+    /// Not ECN-capable (the transport was not ECT-marked).
+    NotEct,
+    /// ECT(1) — experimental/short.
+    Ect1,
+    /// ECT(0) — ECN-capable transport.
+    Ect0,
+    /// Congestion Experienced.
+    Ce,
+}
+
+/// What one receive learned besides the bytes (SPEC §12.2): where the
+/// datagram came from, and — where the adapter has it — where it was
+/// addressed, when it arrived, how it was ECN-marked, and whether it
+/// was truncated. This adapter: `src` always, the rest at their empty
+/// answers (see the header).
+#[example(r#"use std::net::Ecn;
+use std::net::Ipv4Addr;
+use std::net::RecvMeta;
+use std::net::SockAddr;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  let src = SockAddr::v4(Ipv4Addr::new(127u8, 0u8, 0u8, 1u8), 9000u16);
+  let m = RecvMeta { src: src, dst: Option::None, ts: Option::None, ecn: Ecn::NotEct, truncated: false };
+  if m.src.port() == 9000u16 && !m.truncated { 0 } else { 1 }
+}"#)]
+pub struct RecvMeta {
+    /// Where the datagram came from.
+    pub src: SockAddr,
+    /// Where the OS delivered it, where the adapter reports it.
+    pub dst: Option[SockAddr],
+    /// The monotonic packet timestamp, where available.
+    pub ts: Option[std::time::Instant],
+    /// The ECN marking it arrived with.
+    pub ecn: Ecn,
+    /// Whether the datagram was longer than the supplied buffer.
+    pub truncated: bool,
+}
+
+/// Options for one send (SPEC §12.2): a GSO segment size and a
+/// do-not-route flag. The one-form adapter consumes neither yet; the
+/// type is landed so the surface is the SPEC's shape.
+#[example(r#"use std::net::SendOpts;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  let o = SendOpts { gso_segment: Option::None, dont_route: false };
+  match o.gso_segment {
+    Option::None => { if o.dont_route { 1 } else { 0 } }
+    Option::Some(_) => 1,
+  }
+}"#)]
+pub struct SendOpts {
+    /// Segment size for generic segmentation offload, where offered.
+    pub gso_segment: Option[u64],
+    /// Do not route: deliver only to a directly attached neighbour.
+    pub dont_route: bool,
+}
+
+/// The datagram adapter's capability table (SPEC §12.2): what this
+/// target's sys adapter actually issues per call. A lying table is a
+/// conformance bug, not UB — this one answers `false` everywhere the
+/// adapter does not go: one plain `sendto`/`recvfrom` per call, no
+/// scatter/gather, no batched forms, no ancillary metadata. Programs
+/// MUST NOT assume any field is `true` (SPEC); performance code
+/// branches on the table instead.
+#[example(r#"use std::net::UdpCaps;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  let c = std::net::capabilities();
+  let t = UdpCaps { scatter_gather: false, gather_write: false, recv_many: false, send_many: false, gso: false, gro: false, timestamping: false, ecn: false, dst_addr: false };
+  if c.gso != t.gso || c.ecn != t.ecn { 1 } else { 0 }
+}"#)]
+pub struct UdpCaps {
+    /// Scatter/gather receives (`recvmsg` with iovecs).
+    pub scatter_gather: bool,
+    /// Gather writes (`sendmsg` with iovecs).
+    pub gather_write: bool,
+    /// Batched receives (`recvmmsg`).
+    pub recv_many: bool,
+    /// Batched sends (`sendmmsg`).
+    pub send_many: bool,
+    /// Generic segmentation offload on send.
+    pub gso: bool,
+    /// Generic receive offload.
+    pub gro: bool,
+    /// Kernel packet timestamps on receive.
+    pub timestamping: bool,
+    /// ECN markings reported on receive.
+    pub ecn: bool,
+    /// Destination address reported on receive.
+    pub dst_addr: bool,
+}
+
+/// The target adapter's capability table: a pure query (`eff()`),
+/// constant per target. See `UdpCaps` for what `false` means here.
+#[example(r#"use std::net::capabilities;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  let c = capabilities();
+  if c.scatter_gather || c.gso || c.ecn { 1 } else { 0 }
+}"#)]
+pub fn capabilities() -> UdpCaps
+    eff() cost(time <= 16, work <= 16, mem = 0)
+{
+    UdpCaps {
+        scatter_gather: false,
+        gather_write: false,
+        recv_many: false,
+        send_many: false,
+        gso: false,
+        gro: false,
+        timestamping: false,
+        ecn: false,
+        dst_addr: false,
+    }
+}
+
+/// The result of one receive: the filled length, the sender, and what
+/// the adapter learned — spelled once (§12.4 `TYPE_REPEAT`).
+pub type ResultRecvIoErr = Result[(u64, SockAddr, RecvMeta), std::fs::IoErr];
+
+/// The result of parsing a socket address — spelled once (§12.4
+/// `TYPE_REPEAT`). The payload is the scalar pair `(packed IPv4,
+/// port)`, not a `SockAddr`: measured, a struct directly as a
+/// `Result` payload does not survive the stdlib splice on the
+/// native backend (fields read back wrong), while tuple-of-scalar
+/// and bare-struct returns do. Build the address with
+/// `SockAddr::v4(Ipv4Addr::from_packed(ip), port)`.
+pub type ResultIpPortIoErr = Result[(u32, u16), std::fs::IoErr];
+
+/// Parse `"192.0.2.1:4433"` into `(packed IPv4, port)` (SPEC §12.2;
+/// the scalar pair rather than a `SockAddr` — see
+/// `ResultIpPortIoErr` for the measured splice reason). Strictly
+/// the dotted-quad form: four decimal octets (each `0`–`255`, no
+/// empty fields, no sign, no spaces), one `:`, a decimal port
+/// (`0`–`65535`), nothing else — any departure is `IoErr::Failed`
+/// (the kind is not crossed, as everywhere in the facade family; the
+/// IPv6 bracketed form waits for the v6 substrate).
+#[example(r#"use std::net::parse_sock_addr;
+
+pub fn main() -> i64
+  eff() cost(time <= 256, work <= 256, mem <= 32)
+{
+  let good = match parse_sock_addr("127.0.0.1:8080") {
+    Result::Ok((ip, port)) => ip == 2130706433u32 && port == 8080u16,
+    Result::Err(_) => false,
+  };
+  let bad = match parse_sock_addr("127.0.0.1") {
+    Result::Ok(_) => false,
+    Result::Err(_) => true,
+  };
+  if good && bad { 0 } else { 1 }
+}"#)]
+pub fn parse_sock_addr(s: &str) -> ResultIpPortIoErr
+    eff() cost(time <= 64 * (s.len() + 1), work <= 64 * (s.len() + 1), mem <= 64 * (s.len() + 1))
+{
+    let n = s.len();
+    let mut o0: u64 = 0u64;
+    let mut o1: u64 = 0u64;
+    let mut o2: u64 = 0u64;
+    let mut o3: u64 = 0u64;
+    let mut stage: u64 = 0u64;
+    let mut acc: u64 = 0u64;
+    let mut digits: bool = false;
+    let mut ok: bool = true;
+    let mut k: u64 = 0u64;
+    // Flat sequential guards, each store guarded directly on
+    // byte/stage: the shape the checker proves store by store.
+    while k < n {
+        let b = s[k];
+        if b >= 48u8 && b <= 57u8 {
+            let raw: u64 = acc * 10u64 + ((b - 48u8) as u64);
+            if stage == 4u64 && raw > 65535u64 { ok = false; }
+            if stage != 4u64 && raw > 255u64 { ok = false; }
+            acc = if raw > 70000u64 { 70000u64 } else { raw };
+            digits = true;
+        }
+        if b == 46u8 && stage == 0u64 { o0 = acc; }
+        if b == 46u8 && stage == 1u64 { o1 = acc; }
+        if b == 46u8 && stage == 2u64 { o2 = acc; }
+        if b == 46u8 {
+            if stage >= 3u64 || !digits { ok = false; }
+            stage = stage + 1u64;
+            acc = 0u64;
+            digits = false;
+        }
+        if b == 58u8 {
+            if stage != 3u64 || !digits { ok = false; }
+            o3 = acc;
+            stage = 4u64;
+            acc = 0u64;
+            digits = false;
+        }
+        if b != 46u8 && b != 58u8 && (b < 48u8 || b > 57u8) { ok = false; }
+        k = k + 1u64;
+    }
+    if stage == 4u64 && digits && ok {
+        let port: u16 = Ipv4Addr::word_lo64(acc);
+        let b0: u8 = Ipv4Addr::byte_lo64(o0);
+        let b1: u8 = Ipv4Addr::byte_lo64(o1);
+        let b2: u8 = Ipv4Addr::byte_lo64(o2);
+        let b3: u8 = Ipv4Addr::byte_lo64(o3);
+        let packed: u32 = ((b0 as u32) << 24u32) | ((b1 as u32) << 16u32) | ((b2 as u32) << 8u32) | (b3 as u32);
+        Ok((packed, port))
+    } else {
+        Err(std::fs::IoErr::Failed)
+    }
+}
+/// A bound UDP socket (SPEC §12.2): the `own` token a program sends
+/// datagrams from and receives them on. Linear at every use site;
+/// `close` consumes it, so a socket cannot be closed twice or used
+/// after closing by construction.
+///
+/// No `#[example]` on the type: every way to obtain a socket splices
+/// the sys bind blocks, and a program that calls one is refused under
+/// default-options analysis (E5003 — see `std::sys`). The executing
+/// forms are regression-tested in
+/// `bind_execution::net_datagrams_execute_over_sys` and
+/// `..._over_sim_provider`.
+pub struct UdpSocket { fd: i32 }
+
+/// The result of binding a socket — spelled once (§12.4 `TYPE_REPEAT`).
+pub type ResultOwnUdpSocketIoErr = Result[own UdpSocket, std::fs::IoErr];
+
+
+impl UdpSocket {
+    /// Bind a datagram socket to `addr` (SPEC §12.2 `UdpSocket::bind`).
+    /// An IPv6-form address answers `Err` before the trait is asked
+    /// (the header's deviation); a refused bind is `IoErr::Failed`.
+    fn bind(addr: SockAddr, cap: &mut Cap[net]) -> ResultOwnUdpSocketIoErr
+        eff(net) cost(time <= 64, work <= 64, mem <= 64)
+    {
+        if addr.v6 {
+            Err(std::fs::IoErr::Failed)
+        } else {
+            let fd = cap.udp_bind(addr.ip, addr.port);
+            if fd >= 0i32 {
+                Ok(UdpSocket { fd: fd })
+            } else {
+                Err(std::fs::IoErr::Failed)
+            }
+        }
+    }
+
+    /// Send `data` to a packed IPv4 destination — the scalar form
+    /// `send_all_to`'s loop drives (the destination, read once by
+    /// the caller, is two scalars by then).
+    fn send_packed(&self, data: &[u8], ip: u32, port: u16, cap: &mut Cap[net]) -> ResultU64IoErr
+        eff(net) cost(time <= 64 * (data.len() + 1), work <= 64 * (data.len() + 1), mem <= 64 * (data.len() + 1))
+    {
+        let sent = cap.udp_send(self.fd, ip, port, data);
+        if sent >= 0i64 {
+            Ok(sent as u64)
+        } else {
+            Err(std::fs::IoErr::Failed)
+        }
+    }
+
+    /// Receive one datagram into `buf` (SPEC §12.2 `recv_into`):
+    /// `(filled, src, meta)` on success. The filled length never
+    /// exceeds `buf.len()` — the trait substrate answers a count
+    /// bounded by the buffer it was handed, which is the `ensures
+    /// n <= cap` of the SPEC's `ByteBuf[cap]` form with `cap` the
+    /// slice's length here (see the header on spellings). A refusal —
+    /// over the sys handler, the socket; over a sim provider, nothing
+    /// queued — is `IoErr::Failed`.
+    fn recv_into(&mut self, buf: &mut [u8], cap: &mut Cap[net]) -> ResultRecvIoErr
+        eff(net) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+    {
+        let (count, src_ip, src_port) = cap.udp_recv(self.fd, buf);
+        if count >= 0i64 {
+            let src = SockAddr::v4(Ipv4Addr::from_packed(src_ip), src_port);
+            Ok((
+                count as u64,
+                src,
+                RecvMeta {
+                    src: src,
+                    dst: Option::None,
+                    ts: Option::None,
+                    ecn: Ecn::NotEct,
+                    truncated: false,
+                },
+            ))
+        } else {
+            Err(std::fs::IoErr::Failed)
+        }
+    }
+    /// Send one datagram `data` to `dst` (SPEC §12.2 `send_to`): the
+    /// count sent. A short count is possible — the adapter issues one
+    /// `sendto` — so a caller that must send all of it uses
+    /// `send_all_to`.
+    fn send_to(&self, data: &[u8], dst: SockAddr, cap: &mut Cap[net]) -> ResultU64IoErr
+        eff(net) cost(time <= 64 * (data.len() + 1), work <= 64 * (data.len() + 1), mem <= 64 * (data.len() + 1))
+    {
+        if dst.v6 {
+            Err(std::fs::IoErr::Failed)
+        } else {
+            self.send_packed(data, dst.ip, dst.port, cap)
+        }
+    }
+
+    /// Send all of `data` to `dst`, looping over short sends (SPEC
+    /// §12.2 `send_all_to` — the form application code should use). A
+    /// zero-progress send answers `Err` rather than spinning, the
+    /// `write_all` rule: with this surface there is no interrupt to
+    /// retry through, and a silent infinite loop is worse than a
+    /// refusal.
+    fn send_all_to(&self, data: &[u8], dst: SockAddr, cap: &mut Cap[net]) -> ResultIoErr
+        eff(net) cost(time <= 64 * (data.len() + 1), work <= 64 * (data.len() + 1), mem <= 64 * (data.len() + 1))
+    {
+        if dst.v6 {
+            Err(std::fs::IoErr::Failed)
+        } else {
+            let packed = dst.ip;
+            let port = dst.port;
+            let n: u64 = data.len();
+                fold (off = 0u64) meas(n - off, LINEAR) inv(off <= n) init by lia {
+                    if off < n {
+                        match self.send_packed(&data[off..], packed, port, cap) {
+                            Ok(0u64) => { done Err(std::fs::IoErr::Failed); }
+                            Ok(w) => {
+                                let nxt = off + w;
+                                if nxt > off && nxt <= n {
+                                    next off = nxt;
+                                } else {
+                                    done Err(std::fs::IoErr::Failed);
+                                }
+                            }
+                            Err(std::fs::IoErr::Failed) => { done Err(std::fs::IoErr::Failed); }
+                            Err(std::fs::IoErr::UnexpectedEof) => { done Err(std::fs::IoErr::Failed); }
+                        }
+                    } else {
+                        done Ok(());
+                    }
+                }
+            }
+    }
+
+
+}
+
+/// Close `sock`'s descriptor, consuming the socket (the header
+/// records why this is a module function and not `Free`). A refused
+/// close is `IoErr::Failed` — the descriptor state afterwards is the
+/// provider's to answer for, as with `fs::close`.
+pub fn close(sock: own UdpSocket, cap: &mut Cap[net]) -> ResultIoErr
+    eff(net) cost(time <= 64, work <= 64, mem <= 64)
+{
+    let UdpSocket { fd } = sock;
+    let rc = cap.udp_close(fd);
+    if rc == 0i32 { Ok(()) } else { Err(std::fs::IoErr::Failed) }
+}

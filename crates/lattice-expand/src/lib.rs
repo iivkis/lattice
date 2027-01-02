@@ -15,6 +15,7 @@ pub mod cost;
 pub mod derive;
 pub mod derive_schema;
 pub mod effects;
+pub mod field_expand;
 pub mod gates;
 pub mod lower;
 pub mod macros;

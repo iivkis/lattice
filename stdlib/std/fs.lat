@@ -1,0 +1,1190 @@
+//! `std::fs` — the filesystem facade (SPEC §12.2 *Filesystem and paths*):
+//! `File` over the sealed descriptor surface of `std::sys::fs`.
+//!
+//! The facade split of §12.2: this module declares no bind of its own.
+//! Every syscall goes through the `fs` provider trait's descriptor
+//! methods on the `&mut Cap[fs]` borrow, so this surface is written once
+//! for both instantiations (D-119 step 2): the sealed sys handler
+//! (`std::sys::fs`) answers in the default one, a provider
+//! (`std::sim::fs::Mem`) under `provides(fs = …)`.
+//!
+//! Measured deviations from the SPEC text, all forced by what the sys
+//! layer can cross today and all value-preserving:
+//!
+//! * The error enums carry no errno kind. `OpenErr` has the one variant
+//!   `Failed`, and `IoErr` answers `Failed` for every syscall refusal
+//!   (plus `UnexpectedEof`, which the facade itself detects). Reading
+//!   `errno` needs a pointer-returning bind the VM host cannot spell back
+//!   into the arena yet, so the kind waits for that crossing instead of
+//!   being guessed from the return value.
+//! * `File` does not yet implement the `Read`/`Write`/`Seek` traits. The
+//!   trait methods take no `&Cap[fs]` (SPEC §12.2 spelling), so the cap is
+//!   threaded explicitly through the inherent methods below — the
+//!   `std::time::Instant::elapsed(&self, cap)` precedent. The provider
+//!   trait impl on the token has landed (D-119 step 2); what remains is
+//!   the generic layer over it (`Read`/`Write`/`Seek` impls for `File`,
+//!   whose methods take no cap), not the substitution.
+//! * The cap arrives as `&mut Cap[fs]`, not the shared `&Cap[fs]` of
+//!   `std::io`: an open table's positions advance when bytes move, so
+//!   the trait's descriptor methods take `&mut self` — the `std::rand`
+//!   precedent, recorded there as the second deviation of its kind and
+//!   here as this one's, for the same reason.
+//! * Closing is the module function `fs::close(own f, cap)`, not the
+//!   method `File::close(own self, cap)`: in this build the result of an
+//!   own-receiver method call loses its closed erased layout before the
+//!   caller's match (E2001 demands a wildcard the erasure then refuses,
+//!   E5006). The free-function spelling keeps the same consumption
+//! discipline; see its doc comment.
+//! * Paths are `&str`, not `&Path`: SPEC §12.2 spells the facade's path
+//!   parameters `&Path`, the unsized borrowed view `Path::new(&str)`
+//!   produces. This build has no unsized user structs, so the borrowed
+//!   view is spelled `&str` — the same spelling the sys binds take — and
+//!   `PathBuf::as_str` returns exactly that view. `Path` as a type waits
+//!   for unsized structs; no other signature changes when it lands.
+//! * `read_dir` answers `Vec[own PathBuf]`, as SPEC spells it: the
+//!   derived `Free` on `PathBuf` crosses the per-item splice
+//!   (D-127), so a downstream holder frees the vector and its
+//!   elements. The order is the SPEC's (ascending by path bytes,
+//!   min-extraction over the collected full paths). The substrate is
+//!   index-based (`dir_count` / `dir_entry` on the trait, the sys
+//!   handler and `Mem`): a name crosses as bytes into a caller
+//!   buffer — a spliced `&str` return cannot be spelled — and the
+//!   facade scalar-validates each name (`from_name_bytes`); one
+//!   non-UTF-8 name refuses the whole listing. `create_dir_all` and
+//!   the `PathBuf` queries
+//!   `parent` / `file_name` / `extension` have landed over the
+//!   `std::text` crossing (`read_to_string`'s validation ride), with
+//!   one spelling deviation: the queries answer *owned* values
+//!   (`OptionOwnPathBuf` / `OptionOwnString`), not the SPEC's
+//!   borrowed `Option[&Path]` / `Option[&str]` views — a sub-view of
+//!   the held string cannot be spelled in this build (index-slicing
+//!   a string is the D-123 gap, and `&Path` waits on unsized
+//!   structs, above), so `copied` walks the component out scalar by
+//!   scalar through the `String::from_utf8` staging route. The walk
+//!   itself is facade-only over the one-step `mkdir_path` substrate
+//!   (trait, sys handler and `Mem`): each `/`-bounded prefix is
+//!   created, a taken name reads back through `metadata`, and only
+//!   an existing directory counts as success.
+//! * `PathBuf` carries `#[derive(Free)]` (SPEC spells `Clone`, `Free`,
+//!   `Serialize`/`Deserialize`): the derived `free` crosses the
+//!   per-item splice since D-127 — a downstream `p.free()` resolves,
+//!   and a downstream `Vec[own PathBuf]` frees its elements through
+//!   the drop glue. Two gaps keep the rest of the SPEC list open: the
+//!   clone derive spells a field clone through `String::clone`, which
+//!   this build does not provide yet; and the serialize traversal
+//!   refuses a `String` field at run time (`Deserialize` alone already
+//!   works). Both wait on compiler work, not on this module.
+//! * `Metadata::modified` is built through `SystemTime::from_unix`, a
+//!   parts-constructor SPEC's time inventory does not list (the naming
+//!   is recorded in `time.lat` where it lives): a stat answer arrives
+//!   pre-split as `eff(fs)` data, and `SystemTime::now` reads a clock
+//!   this module has no business reaching.
+//!
+//! Landed: `File` with `read_to_end`/`write_all` loops and
+//! `sync_all`/`metadata`; the path helpers `read` / `read_to_string` /
+//! `write` / `exists` / `metadata` / `remove_file` / `rename` over the
+//! descriptor and path surfaces; `Metadata`; `PathBuf` with
+//! `from_str`/`as_str`/`join` and the component queries
+//! `parent`/`file_name`/`extension`; `create_dir_all` over the
+//! one-step `mkdir_path` substrate; and `read_dir` over the
+//! index-based `dir_count`/`dir_entry` substrate.
+//! Not yet in this module, by design order: buffering
+//! (`BufReader`/`BufWriter`, the `std::io` step).
+
+/// Why an open failed. One variant today — see the file header for the
+/// errno(kind) deviation this records honestly instead of hiding.
+pub enum OpenErr { Failed }
+
+/// The result of an open: a `File` to own, or why there is none — spelled
+/// once, as the module's repeated composite type (§12.4 `TYPE_REPEAT`).
+pub type ResultOwnFileOpenErr = Result[own File, OpenErr];
+
+/// Why a descriptor operation failed.
+pub enum IoErr {
+    /// The syscall refused (any cause — see the header on errno kinds).
+    Failed,
+    /// The operation needed more bytes than the stream had left. Produced
+    /// by the facade's own counting, never by a syscall.
+    UnexpectedEof,
+    /// The bytes read were not valid UTF-8. Produced by
+    /// `read_to_string`'s own validation (`std::text`), never by a
+    /// syscall — the SPEC's invalid-UTF-8 kind, honest like
+    /// `UnexpectedEof` above.
+    InvalidData,
+}
+
+/// The result of a byte-counting descriptor operation — spelled once, as
+/// the module's repeated composite type (§12.4 `TYPE_REPEAT`).
+pub type ResultU64IoErr = Result[u64, IoErr];
+
+/// The result of a descriptor operation with nothing to count — spelled
+/// once, as the module's repeated composite type (§12.4 `TYPE_REPEAT`).
+pub type ResultIoErr = Result[(), IoErr];
+
+/// The result of reading a whole stream into memory — spelled once, as
+/// the module's repeated composite type (§12.4 `TYPE_REPEAT`).
+pub type ResultOwnVecU8IoErr = Result[own Vec[u8], IoErr];
+
+/// The result of reading a whole stream as text — spelled once, as the
+/// module's repeated composite type (§12.4 `TYPE_REPEAT`).
+pub type ResultOwnStringIoErr = Result[own String, IoErr];
+
+/// The result of listing a directory: the full paths of its direct
+/// entries, sorted ascending by path bytes — spelled once, as the
+/// module's repeated composite type (§12.4 `TYPE_REPEAT`). The
+/// elements are owned `PathBuf`s, as SPEC spells them: the derived
+/// `Free` crosses this module's splice (D-127), so a downstream
+/// holder releases the vector and its elements. See the header.
+pub type ResultOwnVecPathBufIoErr = Result[own Vec[own PathBuf], IoErr];
+
+/// An owned string or nothing — the component queries' answer shape,
+/// spelled once (§12.4 `TYPE_REPEAT`).
+pub type OptionOwnString = Option[own String];
+
+/// An owned path or nothing — `PathBuf::parent`'s answer shape, spelled
+/// once (§12.4 `TYPE_REPEAT`).
+pub type OptionOwnPathBuf = Option[own PathBuf];
+
+/// The anchor a `File::seek` counts its offset from.
+pub enum SeekFrom {
+    /// `offset` bytes from the start of the file.
+    Start(u64),
+    /// `offset` bytes from the current position (signed).
+    Current(i64),
+    /// `offset` bytes from the end of the file (signed).
+    End(i64),
+}
+
+impl SeekFrom {
+    /// The `(offset, whence)` pair the descriptor surface is asked with:
+    /// `Start` past the largest representable offset answers whence `-1`,
+    /// which every handler refuses without moving. Factored out of
+    /// `File::seek` so the saturation rule is stated once, beside the
+    /// enum it interprets. (It arrived as the workaround for DEVIATIONS
+    /// D-122 — the VM dropped an `&mut` write-back threaded through a
+    /// `match`; the threading pass counts writebacks as uses now, and
+    /// the factoring stays because the rule belongs here.)
+    fn parts(self) -> (i64, i32)
+        eff() cost(time <= 16, work <= 16, mem <= 16)
+    {
+        match self {
+            SeekFrom::Start(o) => {
+                if o <= 9223372036854775807u64 { (o as i64, 0i32) } else { (0i64, -1i32) }
+            }
+            SeekFrom::Current(d) => (d, 1i32),
+            SeekFrom::End(d) => (d, 2i32),
+        }
+    }
+}
+
+/// What a path or an open descriptor answers to a metadata query
+/// (SPEC §12.2): the byte length, the kind bits that matter, and the
+/// modification time when the substrate keeps one. `Copy` by
+/// derivation (§4.1) — four words, no linear part — so a `Metadata` is
+/// copied freely and never consumed by reading it.
+#[example(r#"use std::fs::Metadata;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  let m = Metadata { len: 4096u64, is_dir: false, is_file: true, modified: Option::None };
+  if m.len == 4096u64 && m.is_file && !m.is_dir { 0 } else { 1 }
+}"#)]
+pub struct Metadata {
+    /// The byte length: a file's size; for a directory, whatever the
+    /// substrate reports for one (the sys handler's `st_size`; a
+    /// fixture table answers `0` — its rows have no directory sizes).
+    pub len: u64,
+    /// Whether the path names a directory.
+    pub is_dir: bool,
+    /// Whether the path names a regular file. A fifo, socket or device
+    /// is neither `is_dir` nor `is_file`.
+    pub is_file: bool,
+    /// The last-modification time, or `None` when the substrate keeps
+    /// no timestamps (a `sim` fixture table, today).
+    pub modified: Option[std::time::SystemTime],
+}
+
+/// The result of a metadata query — spelled once, as the module's
+/// repeated composite type (§12.4 `TYPE_REPEAT`).
+pub type ResultMetadataIoErr = Result[Metadata, IoErr];
+
+/// An owned path (SPEC §12.2): a `String` plus `join` over its
+/// separators — the `parent`/`file_name`/`extension` component queries
+/// wait on the bytes-to-`String` crossing the file header names. The
+/// bytes are kept exactly as given — no normalisation, no separator
+/// rewriting: the sys side takes them as `open` would, and a fixture
+/// table compares them byte by byte, so a path here means the same
+/// string in both instantiations.
+///
+/// `#[derive(Free)]` is spelled on the type: the derived `free`
+/// crosses this module's per-item splice (D-127), so a downstream
+/// `p.free()` resolves and a downstream `Vec[own PathBuf]` releases
+/// its elements through it. See the file header for what of
+/// the SPEC derive list still waits (`Clone`, `Serialize`).
+#[example(r#"use std::fs::PathBuf;
+
+pub fn main() -> i64
+  eff() cost(time <= 256, work <= 256, mem <= 256)
+{
+  let p = PathBuf::from_str("logs");
+  let q = p.join("app.log");
+  let n = q.as_str().len();
+  p.free();
+  q.free();
+  if n == 12u64 { 0 } else { 1 }
+}"#)]
+#[derive(Free)]
+pub struct PathBuf { inner: own String }
+
+impl PathBuf {
+    /// The path `s` names, byte for byte (see the type's note: nothing
+    /// is normalised on the way in).
+    fn from_str(s: &str) -> PathBuf
+        eff() cost(time <= 64 * (s.len() + 1), work <= 64 * (s.len() + 1), mem <= 64 * (s.len() + 1))
+    {
+        PathBuf { inner: String::from_str(s) }
+    }
+
+    /// The borrowed view of this path: the `&str` every facade
+    /// function and sys bind already takes.
+    fn as_str(&self) -> &str
+        eff() cost(time <= 8, work <= 8, mem = 0)
+    {
+        self.inner.as_str()
+    }
+
+    /// `rel` appended to this path, as a new value: a `rel` with a root
+    /// (`/` first) replaces wholesale; an empty base takes `rel` as it
+    /// stands; a base already ending in `/` takes no second separator.
+    fn join(&self, rel: &str) -> PathBuf
+        eff() cost(time <= 64 * (self.inner.len() + rel.len() + 1), work <= 64 * (self.inner.len() + rel.len() + 1), mem <= 64 * (self.inner.len() + rel.len() + 1))
+    {
+        let rn = rel.len();
+        let mut rooted: bool = false;
+        if rn > 0u64 {
+            rooted = rel[0u64] == 47u8;
+        }
+        if rooted {
+            PathBuf::from_str(rel)
+        } else if self.inner.len() == 0u64 {
+            PathBuf::from_str(rel)
+        } else {
+            let base = self.as_str();
+            let bn = base.len();
+            let mut slash: bool = false;
+            if bn > 0u64 {
+                slash = base[bn - 1u64] == 47u8;
+            }
+            if slash {
+                PathBuf { inner: format!("{}{}", base, rel) }
+            } else {
+                PathBuf { inner: format!("{}/{}", base, rel) }
+            }
+        }
+    }
+
+    /// The directory this path lives in, as a new owned value (SPEC
+    /// §12.2 `parent(&self) -> Option[&Path]` — owned, not the borrowed
+    /// view: a sub-`&str` of the held string cannot be spelled in this
+    /// build, and `&Path` itself waits on unsized structs; see the
+    /// header). The rules are byte rules over the path as spelled (the
+    /// type normalises nothing): trailing `/`s are ignored, then the
+    /// cut is at the last remaining `/` — `a/b/c` → `a/b`, `a/b/` →
+    /// `a`, `/a` → `/`, a path with no `/` → the empty path, and the
+    /// empty path or a root alone → `None`.
+    fn parent(&self) -> OptionOwnPathBuf
+        eff() cost(time <= 1024 * (self.inner.len() + 1), work <= 1024 * (self.inner.len() + 1), mem <= 512 * (self.inner.len() + 1))
+    {
+        let e = self.trimmed_end();
+        if e == 0u64 {
+            Option::None
+        } else {
+            let (found, k) = self.last_slash(e);
+            if !found {
+                Option::Some(PathBuf { inner: self.copied(0u64, 0u64) })
+            } else if k == 0u64 {
+                Option::Some(PathBuf { inner: self.copied(0u64, 1u64) })
+            } else {
+                Option::Some(PathBuf { inner: self.copied(0u64, k) })
+            }
+        }
+    }
+
+    /// The final component of this path, as a new owned string (SPEC
+    /// §12.2 `file_name(&self) -> Option[&str]` — owned, for the same
+    /// reason as `parent`'s): trailing `/`s ignored, then everything
+    /// after the last remaining `/`. A final component of `.` or `..`
+    /// has no file name (`None`, as the host rules have it), and so do
+    /// the empty path and a root alone.
+    fn file_name(&self) -> OptionOwnString
+        eff() cost(time <= 1024 * (self.inner.len() + 1), work <= 1024 * (self.inner.len() + 1), mem <= 512 * (self.inner.len() + 1))
+    {
+        let e = self.trimmed_end();
+        if e == 0u64 {
+            Option::None
+        } else {
+            let (found, k) = self.last_slash(e);
+            let lo: u64 = if found { k + 1u64 } else { 0u64 };
+            let s = self.as_str();
+            let clen: u64 = e - lo;
+            let mut dotty: bool = false;
+            if clen == 1u64 { if lo < s.len() { if s[lo] == 46u8 { dotty = true; } } }
+            if clen == 2u64 { if lo < s.len() { if s[lo] == 46u8 { if lo + 1u64 < s.len() { if s[lo + 1u64] == 46u8 { dotty = true; } } } } }
+            if dotty {
+                Option::None
+            } else {
+                Option::Some(self.copied(lo, e))
+            }
+        }
+    }
+
+    /// The extension of the final component, as a new owned string
+    /// (SPEC §12.2 `extension(&self) -> Option[&str]` — owned, for the
+    /// same reason as `parent`'s): what follows the component's last
+    /// `.`. No dot, a dot leading the component (a hidden file —
+    /// `.gitignore` has no extension), or no file name at all answers
+    /// `None`; a trailing dot answers the empty string.
+    fn extension(&self) -> OptionOwnString
+        eff() cost(time <= 1024 * (self.inner.len() + 1), work <= 1024 * (self.inner.len() + 1), mem <= 512 * (self.inner.len() + 1))
+    {
+        let e = self.trimmed_end();
+        if e == 0u64 {
+            Option::None
+        } else {
+            let (found, k) = self.last_slash(e);
+            let lo: u64 = if found { k + 1u64 } else { 0u64 };
+            let s = self.as_str();
+            let n: u64 = s.len();
+            let (dfound, dlast): (bool, u64) = fold (i = 0u64, last = 0u64, f2 = false)
+              meas(n - i, LINEAR) inv(i <= n && last <= n) init by lia
+            {
+                if i < n {
+                    if i >= lo {
+                        if i < e {
+                            if s[i] == 46u8 {
+                                next i = i + 1u64, last = i, f2 = true;
+                            } else {
+                                next i = i + 1u64, last = last, f2 = f2;
+                            }
+                        } else {
+                            next i = i + 1u64, last = last, f2 = f2;
+                        }
+                    } else {
+                        next i = i + 1u64, last = last, f2 = f2;
+                    }
+                } else {
+                    done (f2, last);
+                }
+            };
+            if !dfound {
+                Option::None
+            } else if dlast == lo {
+                Option::None
+            } else {
+                Option::Some(self.copied(dlast + 1u64, e))
+            }
+        }
+    }
+
+    /// The owned string holding bytes `[lo, hi)` of this path (the
+    /// queries' and `create_dir_all`'s prefix spelling): both bounds
+    /// must sit on scalar boundaries — every caller cuts at an ASCII
+    /// separator or dot, or at the ends, so the range is valid UTF-8
+    /// by the string's own validity. Built scalar by scalar through a
+    /// `ByteBuf[4]` stage and `push_str`, the `String::from_utf8`
+    /// route (`std::text`): a sub-slice view of the held string is the
+    /// D-123 gap, so the bytes are walked by direct index instead. A
+    /// range outside the string, or misaligned, is clamped/dropped
+    /// rather than trapped — the callers' ranges are exact by
+    /// construction and this helper is not part of the surface.
+    fn copied(&self, lo: u64, hi: u64) -> own String
+        eff() cost(time <= 512 * (self.inner.len() + 1), work <= 512 * (self.inner.len() + 1), mem <= 512 * (self.inner.len() + 1))
+    {
+        let s = self.as_str();
+        let n: u64 = s.len();
+        let mut out: own String = String::new();
+        let mut stage: own ByteBuf[4] = ByteBuf::new();
+        if lo <= hi {
+            if hi <= n {
+                fold (i = lo, left = 0u64)
+                  meas(hi - i, LINEAR) inv(i <= hi && hi <= n) init by lia
+                {
+                    if i < hi {
+                        let b: u8 = s[i];
+                        match stage.try_push(b) { Ok(_) => {} Err(_) => {} }
+                        if left == 0u64 {
+                            if b < 0x80u8 {
+                                match std::text::validate(stage.as_bytes()) {
+                                    Ok(view) => { out.push_str(view); }
+                                    Err(_) => {}
+                                }
+                                stage.clear();
+                                next i = i + 1u64, left = 0u64;
+                            } else if b < 0xE0u8 {
+                                next i = i + 1u64, left = 1u64;
+                            } else if b < 0xF0u8 {
+                                next i = i + 1u64, left = 2u64;
+                            } else {
+                                next i = i + 1u64, left = 3u64;
+                            }
+                        } else if left == 1u64 {
+                            match std::text::validate(stage.as_bytes()) {
+                                Ok(view) => { out.push_str(view); }
+                                Err(_) => {}
+                            }
+                            stage.clear();
+                            next i = i + 1u64, left = 0u64;
+                        } else {
+                            next i = i + 1u64, left = left - 1u64;
+                        }
+                    } else {
+                        done ();
+                    }
+                }
+            }
+        }
+        stage.free();
+        out
+    }
+
+    /// The end of this path with trailing `/`s ignored: the index just
+    /// past the last non-`/` byte, `0` when the path is empty or all
+    /// separators. The queries' shared first step.
+    fn trimmed_end(&self) -> u64
+        eff() cost(time <= 256 * (self.inner.len() + 1), work <= 256 * (self.inner.len() + 1), mem = 0)
+    {
+        let s = self.as_str();
+        let n: u64 = s.len();
+        fold (i = 0u64, e = 0u64)
+          meas(n - i, LINEAR) inv(i <= n && e <= i) init by lia
+        {
+            if i < n {
+                if s[i] == 47u8 {
+                    next i = i + 1u64, e = e;
+                } else {
+                    next i = i + 1u64, e = i + 1u64;
+                }
+            } else {
+                done e;
+            }
+        }
+    }
+
+    /// Whether a `/` occurs before `end`, and where the last one is:
+    /// the queries' shared second step. An `end` past the string scans
+    /// the whole string (every caller passes a `trimmed_end`, which
+    /// never does).
+    fn last_slash(&self, end: u64) -> (bool, u64)
+        eff() cost(time <= 256 * (self.inner.len() + 1), work <= 256 * (self.inner.len() + 1), mem = 0)
+    {
+        let s = self.as_str();
+        let n: u64 = s.len();
+        fold (i = 0u64, last = 0u64, found = false)
+          meas(n - i, LINEAR) inv(i <= n && last <= n) init by lia
+        {
+            if i < n {
+                if i < end {
+                    if s[i] == 47u8 {
+                        next i = i + 1u64, last = i, found = true;
+                    } else {
+                        next i = i + 1u64, last = last, found = found;
+                    }
+                } else {
+                    next i = i + 1u64, last = last, found = found;
+                }
+            } else {
+                done (found, last);
+            }
+        }
+    }
+
+/// Byte-wise lexicographic order on two strings: `-1`, `0`, `1` —
+/// the order `read_dir` sorts by (SPEC: ascending by path bytes).
+/// A whole-range fold over the left string with the comparison
+/// recorded at the first differing byte inside the right string's
+/// length (the clamped-index shape the checker accepts — a
+/// min-length bound local does not export into the fold); the
+/// length comparison decides when no byte differs.
+    fn cmp_bytes_of(a: &str, b: &str) -> i32
+    eff() cost(time <= 1024 * (a.len() + b.len() + 1), work <= 1024 * (a.len() + b.len() + 1), mem = 0)
+{
+    let sa = a;
+    let sb = b;
+    let la: u64 = sa.len();
+    let lb: u64 = sb.len();
+    let (found, diff): (bool, i32) = fold (i = 0u64, d = 0i32, f2 = false)
+      meas(la - i, LINEAR) inv(i <= la) init by lia
+    {
+        if i < la {
+            if f2 {
+                next i = i + 1u64, d = d, f2 = f2;
+            } else if i < lb {
+                let ca: u8 = sa[i];
+                let cb: u8 = sb[i];
+                if ca == cb {
+                    next i = i + 1u64, d = d, f2 = f2;
+                } else if ca < cb {
+                    next i = i + 1u64, d = -1i32, f2 = true;
+                } else {
+                    next i = i + 1u64, d = 1i32, f2 = true;
+                }
+            } else {
+                next i = i + 1u64, d = d, f2 = f2;
+            }
+        } else {
+            done (f2, d);
+        }
+    };
+    if found {
+        diff
+    } else if la < lb {
+        -1i32
+    } else if la > lb {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+/// Sort owned paths ascending by bytes, by repeated extraction of
+/// the minimum (`Vec` has `remove` but no `insert`/`swap`, so the
+/// sorted half is built in a second vector): each round folds the
+/// remaining vector for its smallest index — branch-guarded so the
+/// scan's entry invariant holds, the current best re-borrowed under
+/// its own bound — removes that element into the output. Equal
+/// paths keep their relative order only by accident of the scan
+/// (first minimum wins); directories have no equal names, so the
+/// result is fully determined where it matters.
+    fn sort_path_bufs(v: own Vec[own PathBuf]) -> own Vec[own PathBuf]
+    eff() cost(time <= 10000000, work <= 10000000, mem <= 1000000)
+{
+    let mut rest: own Vec[own PathBuf] = v;
+    let mut out: own Vec[own PathBuf] = Vec::new();
+    while !rest.is_empty() {
+        let n: u64 = rest.len();
+        let best: u64 = if n > 0u64 {
+            fold (j = 1u64, bi = 0u64)
+              meas(n - j, LINEAR) inv(j <= n) init by lia
+            {
+                if j < n {
+                    let cur: &PathBuf = if bi < n { &rest[bi] } else { &rest[j] };
+                    let cand: &PathBuf = &rest[j];
+                    let nb: u64 = if PathBuf::cmp_bytes_of(cand.as_str(), cur.as_str()) < 0i32 { j } else { bi };
+                    next j = j + 1u64, bi = nb;
+                } else {
+                    done bi;
+                }
+            }
+        } else {
+            0u64
+        };
+        match rest.remove(best) {
+            Option::Some(s) => { out.push(s); }
+            Option::None => {}
+        }
+    }
+    rest.free();
+    out
+}
+
+/// The owned string holding the first `n` bytes of `cv`, or `None`
+/// when they are not valid UTF-8 (a name the OS handed us in bytes
+/// this facade cannot spell as text — `read_dir` refuses rather
+/// than lossy-mangles). Built scalar by scalar through the
+/// `ByteBuf[4]` staging route (`copied`'s shape): each completed
+/// scalar is validated and pushed; a scalar that fails validation,
+/// or a tail truncated mid-scalar, answers `None`. A request past
+/// the slice's end answers `None` too.
+    fn from_name_bytes(cv: &[u8], n: u64) -> OptionOwnString
+    eff() cost(time <= 512 * (n + 1), work <= 512 * (n + 1), mem <= 512 * (n + 1))
+{
+    let m: u64 = cv.len();
+    if n > m {
+        Option::None
+    } else {
+        let mut out: own String = String::new();
+        let mut stage: own ByteBuf[4] = ByteBuf::new();
+        let mut bad: bool = false;
+        let _f: () = fold (j = 0u64, left = 0u64)
+          meas(n - j, LINEAR) inv(j <= n) init by lia
+        {
+            if j < n {
+                let byte: u8 = if j < cv.len() { cv[j] } else { 0u8 };
+                match stage.try_push(byte) { Ok(_) => {} Err(_) => {} }
+                if left == 0u64 {
+                    if byte < 0x80u8 {
+                        match std::text::validate(stage.as_bytes()) {
+                            Ok(view) => { out.push_str(view); }
+                            Err(_) => { bad = true; }
+                        }
+                        stage.clear();
+                        next j = j + 1u64, left = 0u64;
+                    } else if byte < 0xE0u8 {
+                        next j = j + 1u64, left = 1u64;
+                    } else if byte < 0xF0u8 {
+                        next j = j + 1u64, left = 2u64;
+                    } else {
+                        next j = j + 1u64, left = 3u64;
+                    }
+                } else if left == 1u64 {
+                    match std::text::validate(stage.as_bytes()) {
+                        Ok(view) => { out.push_str(view); }
+                        Err(_) => { bad = true; }
+                    }
+                    stage.clear();
+                    next j = j + 1u64, left = 0u64;
+                } else {
+                    next j = j + 1u64, left = left - 1u64;
+                }
+            } else {
+                if stage.len() > 0u64 {
+                    match std::text::validate(stage.as_bytes()) {
+                        Ok(view) => { out.push_str(view); }
+                        Err(_) => { bad = true; }
+                    }
+                    stage.clear();
+                }
+                done ();
+            }
+        };
+        stage.free();
+        if bad {
+            out.free();
+            Option::None
+        } else {
+            Option::Some(out)
+        }
+    }
+}
+
+}
+
+
+/// An open file descriptor (SPEC §12.2): the `own` token a program reads
+/// through, writes through, seeks and finally closes. Linear by its
+/// `own` bindings at every use site; `close` consumes it, so a descriptor
+/// cannot be closed twice or used after closing by construction.
+///
+/// No `#[example]` on the type: every way to obtain a `File` splices the
+/// sys bind blocks, and a program that calls one is refused under
+/// default-options analysis (E5003 — see `std::sys`). The executing form
+/// is regression-tested in `bind_execution::fs_facade_executes_over_sys`.
+pub struct File { fd: i32 }
+
+impl File {
+    /// Open `path` for reading. `Err(OpenErr::Failed)` when the open is
+    /// refused for any reason (missing file, permission, …).
+    fn open(path: &str, cap: &mut Cap[fs]) -> ResultOwnFileOpenErr
+        eff(fs) cost(time <= 64, work <= 64, mem <= 64)
+    {
+        let fd = cap.open_ro(path);
+        if fd >= 0i32 { Ok(File { fd: fd }) } else { Err(OpenErr::Failed) }
+    }
+
+    /// Open `path` for writing, creating it if needed and truncating it
+    /// if it exists. `Err(OpenErr::Failed)` when the open is refused.
+    fn create(path: &str, cap: &mut Cap[fs]) -> ResultOwnFileOpenErr
+        eff(fs) cost(time <= 64, work <= 64, mem <= 64)
+    {
+        let fd = cap.open_create(path);
+        if fd >= 0i32 { Ok(File { fd: fd }) } else { Err(OpenErr::Failed) }
+    }
+
+    /// Read up to `buf.len()` bytes into `buf`: the count read (`0` at end
+    /// of file — an answer, not an error), or why the read failed.
+    fn read(&mut self, buf: &mut [u8], cap: &mut Cap[fs]) -> ResultU64IoErr
+        eff(fs) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+    {
+        let n = cap.read_into(self.fd, buf);
+        if n >= 0i64 { Ok(n as u64) } else { Err(IoErr::Failed) }
+    }
+
+    /// Write `buf`: the count written. A short count is possible — the
+    /// descriptor is not obliged to take every byte in one call — so a
+    /// caller that must write all of `buf` uses `write_all` below.
+    fn write(&mut self, buf: &[u8], cap: &mut Cap[fs]) -> ResultU64IoErr
+        eff(fs) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+    {
+        let n = cap.write_from(self.fd, buf);
+        if n >= 0i64 { Ok(n as u64) } else { Err(IoErr::Failed) }
+    }
+
+    /// Write all of `buf`, looping over short writes. A zero-progress
+    /// write (the descriptor accepted nothing without refusing) answers
+    /// `IoErr::Failed` rather than spinning: with this sys surface there
+    /// is no interrupt to retry through, and a silent infinite loop is
+    /// worse than a refusal.
+    fn write_all(&mut self, buf: &[u8], cap: &mut Cap[fs]) -> ResultIoErr
+        eff(fs) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+    {
+        let n: u64 = buf.len();
+        fold (off = 0u64) meas(n - off, LINEAR) inv(off <= n) init by lia {
+            if off < n {
+                match self.write(&buf[off..], cap) {
+                    Ok(0u64) => { done Err(IoErr::Failed); }
+                    Ok(w) => {
+                        let nxt = off + w;
+                        if nxt > off && nxt <= n {
+                            next off = nxt;
+                        } else {
+                            done Err(IoErr::Failed);
+                        }
+                    }
+                    Err(IoErr::Failed) => { done Err(IoErr::Failed); }
+                    Err(IoErr::UnexpectedEof) => { done Err(IoErr::Failed); }
+                    Err(IoErr::InvalidData) => { done Err(IoErr::Failed); }
+                }
+            } else {
+                done Ok(());
+            }
+        }
+    }
+
+    /// Read the rest of the stream (from the current position to the end)
+    /// into a fresh vector, in 512-byte chunks. `Ok` carries every byte up
+    /// to the end of file; a failed read frees the partial vector and
+    /// answers the error — a truncated success is never returned. The
+    /// cost ceiling is a declared bound, not a measurement: the iteration
+    /// count is the file's, which no signature can name, so the caller
+    /// budgets the ceiling it can afford.
+    fn read_to_end(&mut self, cap: &mut Cap[fs]) -> ResultOwnVecU8IoErr
+        eff(fs) cost(time <= 1000000, work <= 1000000, mem <= 1000000)
+    {
+        let mut out: own Vec[u8] = Vec::new();
+        let mut chunk: own ByteBuf[512] = ByteBuf::new();
+        let mut i: u64 = 0u64;
+        while i < 512u64 {
+            match chunk.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+            i = i + 1u64;
+        }
+        let mut finished: bool = false;
+        while !finished {
+            let view = chunk.as_mut_bytes();
+            match self.read(view, cap) {
+                Ok(0u64) => { finished = true; }
+                Ok(n) => {
+                    let cv = chunk.as_bytes();
+                    fold (j = 0u64) meas(n - j, LINEAR) inv(j <= n) init by lia {
+                        if j < n {
+                            let byte: u8 = if j < cv.len() { cv[j] } else { 0u8 };
+                            out.push(byte);
+                            next j = j + 1u64;
+                        } else {
+                            done ();
+                        }
+                    }
+                }
+                Err(IoErr::Failed) => {
+                    chunk.free();
+                    out.free();
+                    return Err(IoErr::Failed);
+                }
+                Err(IoErr::UnexpectedEof) => {
+                    chunk.free();
+                    out.free();
+                    return Err(IoErr::Failed);
+                }
+                Err(IoErr::InvalidData) => {
+                    chunk.free();
+                    out.free();
+                    return Err(IoErr::Failed);
+                }
+            }
+        }
+        chunk.free();
+        Ok(out)
+    }
+
+    /// Move the file position to `pos`: the new position, or `Failed`
+    /// (including a `Start` offset past the largest representable one,
+    /// which the descriptor surface refuses with whence `-1` without
+    /// moving — see `SeekFrom::parts`).
+    fn seek(&mut self, pos: SeekFrom, cap: &mut Cap[fs]) -> ResultU64IoErr
+        eff(fs) cost(time <= 64, work <= 64, mem <= 64)
+    {
+        let (offset, whence) = pos.parts();
+        let p = cap.seek_to(self.fd, offset, whence);
+        if p >= 0i64 { Ok(p as u64) } else { Err(IoErr::Failed) }
+    }
+
+    /// Flush this file's data and metadata to the device.
+    fn sync_all(&self, cap: &mut Cap[fs]) -> ResultIoErr
+        eff(fs) cost(time <= 64, work <= 64, mem <= 64)
+    {
+        if cap.sync_fd(self.fd) == 0i32 {
+            Ok(())
+        } else {
+            Err(IoErr::Failed)
+        }
+    }
+
+    /// This file's metadata, read through the open descriptor
+    /// (SPEC §12.2 `File::metadata`): the same answers `fs::metadata`
+    /// gives for a path, without naming it again.
+    fn metadata(&self, cap: &mut Cap[fs]) -> ResultMetadataIoErr
+        eff(fs) cost(time <= 64, work <= 64, mem <= 64)
+    {
+        Metadata::from_parts(cap.stat_fd(self.fd))
+    }
+
+}
+
+/// Close `f`'s descriptor, consuming the `File`: afterwards there is
+/// nothing left to use, which is the point — a second close or a read
+/// past this line does not typecheck (E3001). A module function rather
+/// than the method `File::close(own self, …)`: the result of an
+/// own-receiver method call does not carry its closed erased layout to
+/// the caller's match in this build (E2001 without a wildcard, E5006
+/// with one), so the consuming form is spelled where the layout survives
+/// — the third measured deviation, recorded here until that erasure path
+/// is repaired. The destructure is the consumption: it hands the
+/// descriptor out and leaves no `File` behind to leak or reuse.
+pub fn close(f: own File, cap: &mut Cap[fs]) -> ResultIoErr
+    eff(fs) cost(time <= 64, work <= 64, mem <= 64)
+{
+    let File { fd } = f;
+    let rc = cap.close_fd(fd);
+    if rc == 0i32 { Ok(()) } else { Err(IoErr::Failed) }
+}
+
+/// Read the whole file at `path` into memory (SPEC §12.2 `fs::read`):
+/// open, drain to the end, close. An open refusal answers
+/// `IoErr::Failed` — the path helpers speak `IoErr`, the `OpenErr`
+/// vocabulary belongs to `File::open` itself. The close result is
+/// discarded on the success path: the bytes are already in hand, and a
+/// close that fails after a complete read changes nothing the caller
+/// can act on here.
+pub fn read(path: &str, cap: &mut Cap[fs]) -> ResultOwnVecU8IoErr
+    eff(fs) cost(time <= 2000000, work <= 2000000, mem <= 2000000)
+{
+    match File::open(path, cap) {
+        Ok(f0) => {
+            let mut f: own File = f0;
+            let r = f.read_to_end(cap);
+            match close(f, cap) {
+                Ok(_) => {}
+                Err(IoErr::Failed) => {}
+                Err(IoErr::UnexpectedEof) => {}
+                Err(IoErr::InvalidData) => {}
+            }
+            r
+        }
+        Err(OpenErr::Failed) => Err(IoErr::Failed),
+    }
+}
+
+/// Read the whole file at `path` as text (SPEC §12.2
+/// `fs::read_to_string`): the bytes of `read`, validated — valid UTF-8
+/// comes back as the owned string, anything else answers
+/// `IoErr::InvalidData` (SPEC's invalid-UTF-8 kind; produced by the
+/// facade's own validation through `String::from_utf8` — `std::text` —
+/// never by a syscall). The bytes are consumed either way: the
+/// position of the first invalid sequence is `std::text`'s report to
+/// give, not this helper's, and a caller who needs it validates the
+/// `read` bytes itself.
+pub fn read_to_string(path: &str, cap: &mut Cap[fs]) -> ResultOwnStringIoErr
+    eff(fs) cost(time <= 3000000, work <= 3000000, mem <= 3000000)
+{
+    match read(path, cap) {
+        Ok(bytes) => {
+            match String::from_utf8(bytes) {
+                Ok(s) => Ok(s),
+                Err(_) => Err(IoErr::InvalidData),
+            }
+        }
+        Err(IoErr::Failed) => Err(IoErr::Failed),
+        Err(IoErr::UnexpectedEof) => Err(IoErr::UnexpectedEof),
+        Err(IoErr::InvalidData) => Err(IoErr::InvalidData),
+    }
+}
+
+/// Create (or truncate) the file at `path` and write all of `data` to
+/// it (SPEC §12.2 `fs::write`): create, write every byte, close. The
+/// close result is the answer on the success path — a file whose close
+/// refuses may not have flushed, and that refusal is the caller's news.
+pub fn write(path: &str, data: &[u8], cap: &mut Cap[fs]) -> ResultIoErr
+    eff(fs) cost(time <= 128 * (data.len() + 1), work <= 128 * (data.len() + 1), mem <= 128 * (data.len() + 1))
+{
+    match File::create(path, cap) {
+        Ok(f0) => {
+            let mut f: own File = f0;
+            let r = f.write_all(data, cap);
+            let cres = close(f, cap);
+            match r {
+                Ok(_) => cres,
+                Err(IoErr::Failed) => Err(IoErr::Failed),
+                Err(IoErr::UnexpectedEof) => Err(IoErr::Failed),
+                Err(IoErr::InvalidData) => Err(IoErr::Failed),
+            }
+        }
+        Err(OpenErr::Failed) => Err(IoErr::Failed),
+    }
+}
+
+/// Whether `path` can be opened for reading. Any refusal — missing,
+/// unpermitted, not a file — reads as `false` (SPEC §12.2): existence is
+/// the question, the reason is `File::open`'s to give.
+pub fn exists(path: &str, cap: &mut Cap[fs]) -> bool
+    eff(fs) cost(time <= 128, work <= 128, mem <= 128)
+{
+    match File::open(path, cap) {
+        Ok(f0) => {
+            match close(f0, cap) {
+                Ok(_) => true,
+                Err(IoErr::Failed) => true,
+                Err(IoErr::UnexpectedEof) => true,
+                Err(IoErr::InvalidData) => true,
+            }
+        }
+        Err(OpenErr::Failed) => false,
+    }
+}
+
+impl Metadata {
+    /// The facade's reading of one trait stat answer: a refusal is
+    /// `IoErr::Failed`; the `i64` minimum `mtime_sec` is the
+    /// substrate's "no timestamps here" (see the trait's doc in
+    /// `std::sim::fs`) and reads as `modified = None`; anything else
+    /// is a real reading, built through the parts-constructor named
+    /// in the header. Inherent, so the reading sits with the type it
+    /// builds (and the index's example rule, which counts free
+    /// functions, leaves it to its two callers' regressions).
+    fn from_parts(parts: (i32, u64, bool, bool, i64, u64)) -> ResultMetadataIoErr
+        eff() cost(time <= 32, work <= 32, mem <= 32)
+    {
+        let (rc, len, is_dir, is_file, sec, nsec) = parts;
+        if rc != 0i32 {
+            Err(IoErr::Failed)
+        } else if sec == i64::MIN {
+            Ok(Metadata { len: len, is_dir: is_dir, is_file: is_file, modified: Option::None })
+        } else {
+            Ok(Metadata {
+                len: len,
+                is_dir: is_dir,
+                is_file: is_file,
+                modified: Option::Some(std::time::SystemTime::from_unix(sec, nsec)),
+            })
+        }
+    }
+}
+
+/// The metadata of the file at `path` (SPEC §12.2 `fs::metadata`):
+/// any refusal — missing, unpermitted — is `IoErr::Failed`, never a
+/// guessed answer. SPEC §12.2 is explicit that an unsupported probe
+/// must not read as a silent `false` here; the sys handler and both
+/// providers answer or refuse, and the refusal is the answer.
+pub fn metadata(path: &str, cap: &mut Cap[fs]) -> ResultMetadataIoErr
+    requires true
+    ensures true
+    eff(fs) cost(time <= 64, work <= 64, mem <= 64)
+{
+    Metadata::from_parts(cap.stat_path(path))
+}
+
+/// Remove the file at `path` (SPEC §12.2 `fs::remove_file`). A
+/// directory is refused, as `unlink` refuses it — this surface has no
+/// remove-directory verb; `create_dir_all`'s counterpart is
+/// deliberately not invented beyond the SPEC inventory.
+pub fn remove_file(path: &str, cap: &mut Cap[fs]) -> ResultIoErr
+    eff(fs) cost(time <= 64, work <= 64, mem <= 64)
+{
+    if cap.unlink_path(path) == 0i32 { Ok(()) } else { Err(IoErr::Failed) }
+}
+
+/// Rename `from` to `to` (SPEC §12.2 `fs::rename`), replacing a file
+/// that is already there. A missing `from`, or a directory on either
+/// side of a taken target, refuses.
+pub fn rename(from: &str, to: &str, cap: &mut Cap[fs]) -> ResultIoErr
+    eff(fs) cost(time <= 64, work <= 64, mem <= 64)
+{
+    if cap.rename_path(from, to) == 0i32 { Ok(()) } else { Err(IoErr::Failed) }
+}
+
+/// Create `path` and every missing ancestor (SPEC §12.2
+/// `fs::create_dir_all`): a prefix walk over the one-step
+/// `mkdir_path` substrate — each `/`-bounded prefix, then the whole
+/// trimmed path. A prefix that refuses creation because the name is
+/// taken is read back through `metadata`: an existing directory is
+/// the walk's success, anything else (a file in the way, a missing
+/// ancestor the substrate cannot name) refuses `IoErr::Failed`.
+/// Trailing `/`s are ignored (`a/b/` creates `a`, then `a/b`); the
+/// empty path creates nothing and answers `Ok`, as the host walk
+/// does. `.` and `..` segments are spelled to the substrate as
+/// written — the sys handler resolves them through the OS, `Mem`
+/// rows are literal names (the documented `Mem` spelling).
+pub fn create_dir_all(path: &str, cap: &mut Cap[fs]) -> ResultIoErr
+    eff(fs) cost(time <= 131072 * (path.len() + 1) * (path.len() + 1), work <= 131072 * (path.len() + 1) * (path.len() + 1), mem <= 4096 * (path.len() + 1) * (path.len() + 1))
+{
+    if path.len() == 0u64 {
+        Ok(())
+    } else {
+        let pb = PathBuf::from_str(path);
+        let s = pb.as_str();
+        let n: u64 = s.len();
+        let c: u64 = pb.trimmed_end();
+        if c <= n {
+            // The walk's verdict travels out of the fold as a bare
+            // flag, not the `ResultIoErr` itself: an enum constructed
+            // in a `done` position here does not erase across this
+            // module's splice boundary (measured E5006 — the
+            // straight-line spelling below, `rename`'s shape, does).
+            // The mkdir step is spelled inline at its three sites,
+            // the prefix string freed before the branch that ends in
+            // `next`/`done` (a `free` inside those branches is not
+            // seen by the checker — measured E3003 on a minimal
+            // repro): an inherent helper taking the cap would pull
+            // the sys splice into every `PathBuf` example (the impl
+            // block links whole; measured E5003 in the audit's
+            // example leg), which is the same reason `close` is a
+            // module function and not a method.
+            let good: bool = fold (i = 1u64)
+              meas(n + 1u64 - i, LINEAR) inv(i <= n + 1u64) init by lia
+            {
+                if i < n {
+                    if i == c {
+                            let pre: own String = pb.copied(0u64, i);
+                            let r: i32 = cap.mkdir_path(pre.as_str());
+                            let ok: bool = if r == 0i32 {
+                                true
+                            } else {
+                                match metadata(pre.as_str(), cap) {
+                                    Ok(m) => m.is_dir,
+                                    Err(_) => false,
+                                }
+                            };
+                            pre.free();
+                            if ok {
+                                next i = i + 1u64;
+                            } else {
+                                done false;
+                            }
+                    } else if s[i] == 47u8 {
+                        if i < c {
+                            let pre: own String = pb.copied(0u64, i);
+                            let r: i32 = cap.mkdir_path(pre.as_str());
+                            let ok: bool = if r == 0i32 {
+                                true
+                            } else {
+                                match metadata(pre.as_str(), cap) {
+                                    Ok(m) => m.is_dir,
+                                    Err(_) => false,
+                                }
+                            };
+                            pre.free();
+                            if ok {
+                                next i = i + 1u64;
+                            } else {
+                                done false;
+                            }
+                        } else {
+                            next i = i + 1u64;
+                        }
+                    } else {
+                        next i = i + 1u64;
+                    }
+                } else if i == c {
+                        let pre: own String = pb.copied(0u64, i);
+                        let r: i32 = cap.mkdir_path(pre.as_str());
+                        let ok: bool = if r == 0i32 {
+                            true
+                        } else {
+                            match metadata(pre.as_str(), cap) {
+                                Ok(m) => m.is_dir,
+                                Err(_) => false,
+                            }
+                        };
+                        pre.free();
+                        if ok {
+                            next i = i + 1u64;
+                        } else {
+                            done false;
+                        }
+                } else {
+                    done true;
+                }
+            };
+            pb.free();
+            if good { Ok(()) } else { Err(IoErr::Failed) }
+        } else {
+            pb.free();
+            Err(IoErr::Failed)
+        }
+    }
+}
+
+
+/// List the entries directly inside the directory at `path` (SPEC
+/// §12.2 `fs::read_dir`): every direct entry's full path — the
+/// directory as spelled, one separator, the entry name — sorted
+/// ascending by path bytes, `.`/`..` never among them. Trailing
+/// `/`s on `path` are ignored (`a/b/` lists `a/b`); the empty path
+/// refuses, as does a missing path or a file. Names that are not
+/// valid UTF-8 refuse the whole listing (`IoErr::Failed`) rather
+/// than crossing lossily — a path this facade can spell is the
+/// contract. The walk itself is facade logic over the trait's
+/// `dir_count`/`dir_entry` verbs (index-based, so no directory
+/// handle crosses): count, copy each name into a 256-byte stage,
+/// join, sort.
+pub fn read_dir(path: &str, cap: &mut Cap[fs]) -> ResultOwnVecPathBufIoErr
+    eff(fs) cost(time <= 16000000, work <= 16000000, mem <= 4000000)
+{
+    if path.len() == 0u64 {
+        Err(IoErr::Failed)
+    } else {
+        let pb = PathBuf::from_str(path);
+        let c: u64 = pb.trimmed_end();
+        let dirpath: own String = if c > 0u64 { pb.copied(0u64, c) } else { String::from_str("/") };
+        let dstr = dirpath.as_str();
+        let count: i32 = cap.dir_count(dstr);
+        if count < 0i32 {
+            dirpath.free();
+            pb.free();
+            Err(IoErr::Failed)
+        } else {
+            let mut out: own Vec[own PathBuf] = Vec::new();
+            let mut chunk: own ByteBuf[256] = ByteBuf::new();
+            let mut i: u64 = 0u64;
+            while i < 256u64 {
+                match chunk.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+                i = i + 1u64;
+            }
+            let mut go: bool = true;
+            let mut idx: u64 = 0u64;
+            while go {
+                if idx < (count as u64) {
+                    let n: i64 = cap.dir_entry(dstr, idx, chunk.as_mut_bytes());
+                    if n < 0i64 {
+                        go = false;
+                    } else {
+                        match PathBuf::from_name_bytes(chunk.as_bytes(), n as u64) {
+                            Option::Some(nm) => {
+                                let full: own String = if dstr == "/" {
+                                    format!("/{}", nm.as_str())
+                                } else {
+                                    format!("{}/{}", dstr, nm.as_str())
+                                };
+                                nm.free();
+                                out.push(PathBuf::from_str(full.as_str()));
+                                full.free();
+                                idx = idx + 1u64;
+                            }
+                            Option::None => { go = false; }
+                        }
+                    }
+                } else {
+                    go = false;
+                }
+            }
+            chunk.free();
+            dirpath.free();
+            pb.free();
+            if (idx as i64) == (count as i64) {
+                Ok(PathBuf::sort_path_bufs(out))
+            } else {
+                out.free();
+                Err(IoErr::Failed)
+            }
+        }
+    }
+}

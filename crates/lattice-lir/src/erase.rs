@@ -12,7 +12,7 @@ use lattice_ast::core::{
     ArithKind, CallTarget, CoreFn, CoreInstr, CoreProgram, FloatTy, LitVal, Op, PrimTy, RegionId,
     Terminator,
 };
-use lattice_ast::surface::{Type, TypeKind};
+use lattice_ast::surface::{Type, TypeArg, TypeKind};
 use lattice_ast::{Diagnostic, ErrorCode, Hash, Span, ValueId};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -591,6 +591,30 @@ fn core_value_types(core: &CoreFn) -> BTreeMap<ValueId, Type> {
         }
     }
     out
+}
+
+/// The closed element count of a fixed `Arr`/`Bytes` type (§11.1 L5).
+///
+/// Lowering folds `len()` only when the bound is already a literal; a
+/// const-generic bound reaches erasure closed (L6 monomorphisation) but
+/// still as `Op::Len`, which every executor answers with the allocation's
+/// *byte* length — `len()` on a generic `Arr[f64, 4]` read back 32
+/// (D-136). Erasure is where L1–L6 are invariants, so the fold completes
+/// here: a closed `Arr`/`Bytes` operand becomes its constant element
+/// count, and slices/`Vec` keep the runtime `Len`.
+fn fixed_element_count(ty: &Type) -> Option<u64> {
+    let ty = strip_value_mode(ty);
+    let TypeKind::Path { path, args } = &ty.kind else {
+        return None;
+    };
+    let name = path.segments.last()?.name.as_str();
+    if !matches!(name, "Arr" | "Bytes") {
+        return None;
+    }
+    match args.get(1)? {
+        TypeArg::Const(e) => crate::layout::const_u32(e).map(u64::from),
+        _ => None,
+    }
 }
 
 fn strip_value_mode(ty: &Type) -> &Type {
@@ -1212,10 +1236,14 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
         }
     }
     for r in &core.regions {
-        // Block parameters.
+        // Block parameters. A threaded block parameter is a runtime
+        // occurrence by construction (the threading pass only captures
+        // values), so its type goes through `stored_lir_ty`: a `Fin`/`Nat`
+        // parameter erased to nothing here used to take every instruction
+        // that read it (and the join argument) with it (D-134).
         let mut lparams = Vec::new();
         for (v, ty) in &r.params {
-            match lir_ty(ty, &opts.layout) {
+            match stored_lir_ty(ty, &opts.layout) {
                 Some(t) => {
                     let nv = ctx.fresh();
                     ctx.map.insert(*v, Some(nv));
@@ -1810,7 +1838,23 @@ fn translate(
             )
         }
         Free => (LirInstr::Free(a(ctx, 0)?), false),
-        Len => (LirInstr::Len(a(ctx, 0)?), true),
+        Len => {
+            // §11.1 L5, completed in erasure (D-136): a closed `Arr`/`Bytes`
+            // operand folds to its constant element count; anything else
+            // (slice, `Vec`, view) keeps the runtime byte-length `Len`.
+            let folded = ins
+                .operands
+                .first()
+                .and_then(|v| value_types.get(v))
+                .and_then(fixed_element_count);
+            match folded {
+                Some(n) => (
+                    LirInstr::Const(LitVal::Int(n as i128), LirTy::int(64, false)),
+                    true,
+                ),
+                None => (LirInstr::Len(a(ctx, 0)?), true),
+            }
+        }
         Read { ty } | PtrLoad { ty } | VolatileLoad { ty } => {
             let declared = ins
                 .result_ty
@@ -2281,8 +2325,14 @@ fn translate(
                     let lir_ty = formal_ty
                         .and_then(|t| stored_lir_ty(t, &opts.layout))
                         .or_else(|| actual_ty.and_then(|t| stored_lir_ty(t, &opts.layout)));
+                    // A `?` formal (an uninstantiated self parameter) must not
+                    // hide an erased actual: the token argument leaves LIR
+                    // because of what it is, not because of what the call
+                    // site managed to name.
+                    let erased = formal_ty.map(definitely_erased_type).unwrap_or(false)
+                        || actual_ty.map(definitely_erased_type).unwrap_or(false);
                     let Some(lir_ty) = lir_ty else {
-                        if formal_ty.map(definitely_erased_type).unwrap_or(false) {
+                        if erased {
                             continue;
                         }
                         return None;
@@ -2290,7 +2340,7 @@ fn translate(
                     if let Some(value) = ctx.value(*operand) {
                         args.push((value, lir_ty.clone()));
                         sig_params.push(lir_ty);
-                    } else if !formal_ty.map(definitely_erased_type).unwrap_or(false) {
+                    } else if !erased {
                         return None;
                     }
                 }
@@ -2346,10 +2396,16 @@ fn translate(
                 let lir_ty = formal_ty
                     .and_then(|t| stored_lir_ty(t, &opts.layout))
                     .or_else(|| actual_ty.and_then(|t| stored_lir_ty(t, &opts.layout)));
+                // A `?` formal (an uninstantiated self parameter — `Param::ty`
+                // is `None` for `self`, so method calls annotate it as `?`)
+                // must not hide an erased actual: the token argument leaves
+                // LIR because of what it is, not because of what the call
+                // site managed to name.
+                let erased = formal_ty.map(definitely_erased_type).unwrap_or(false)
+                    || actual_ty.map(definitely_erased_type).unwrap_or(false);
                 let Some(lir_ty) = lir_ty else {
-                    // A genuinely erased formal has no operand in LIR. Anything
+                    // A genuinely erased argument has no operand in LIR. Anything
                     // else is a missing Φ entry, not permission to invent a value.
-                    let erased = formal_ty.map(definitely_erased_type).unwrap_or(false);
                     if erased {
                         continue;
                     }
@@ -2357,11 +2413,8 @@ fn translate(
                 };
                 if let Some(value) = ctx.value(*operand) {
                     args.push((value, lir_ty));
-                } else {
-                    let erased = formal_ty.map(definitely_erased_type).unwrap_or(false);
-                    if !erased {
-                        return None;
-                    }
+                } else if !erased {
+                    return None;
                 }
             }
             let aggregate = returns.len() > 1;
@@ -2615,7 +2668,10 @@ fn translate_term(
             .filter(|(k, _)| match params.get(*k) {
                 // `()` and token parameters have no runtime representation, so
                 // the argument that would fill them is dropped as well.
-                Some((_, ty)) => lir_ty(ty, &opts.layout).is_some(),
+                // `stored_lir_ty`, not `lir_ty`: a Fin/Nat argument IS
+                // runtime (u64), and dropping it left the target parameter
+                // default-initialized (D-134).
+                Some((_, ty)) => stored_lir_ty(ty, &opts.layout).is_some(),
                 None => true,
             })
             .filter_map(|(_, a)| ctx.value(*a))
