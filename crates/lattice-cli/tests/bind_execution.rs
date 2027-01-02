@@ -62,21 +62,20 @@ struct Out {
 }
 
 fn lat(_dir: &Path, args: &[&str], clang: &str) -> Out {
-    let mut cmd = Command::new(BIN);
-    for a in args {
-        cmd.arg(a);
-    }
-    cmd.env("LAT_CLANG", clang);
-    // A program under test may read its stdin (`std::io::Stdin`): null it
-    // so the read answers EOF instead of inheriting the test runner's
-    // terminal (or pipe) and blocking.
-    cmd.stdin(Stdio::null());
-    let out = cmd.output().expect("run lat");
-    Out {
-        code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-    }
+    // One `lat --serve` daemon per test thread (see lattice_tool::driver)
+    // instead of a subprocess per case: process startup and the stdlib
+    // parse are paid once per suite, and the daemon's analysis cache
+    // shares one expansion across a program's run/build/replay legs.
+    // Stdin reads answer EOF under the daemon exactly as the old
+    // `Stdio::null()` did.
+    lattice_tool::driver::with_driver(BIN, |d| {
+        let out = d.run(args, &[("LAT_CLANG", clang)], None);
+        Out {
+            code: out.code,
+            stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+        }
+    })
 }
 
 const LABS: &str = "\

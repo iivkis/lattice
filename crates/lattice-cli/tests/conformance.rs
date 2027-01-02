@@ -16,10 +16,9 @@ const CELLS_STRICT: usize = 14161;
 const CELLS_FAST: usize = 14623;
 
 fn lat(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_lat"))
-        .args(args)
-        .output()
-        .expect("lat runs")
+    lattice_tool::driver::with_driver(env!("CARGO_BIN_EXE_lat"), |d| {
+        d.run(args, &[], None).into_output()
+    })
 }
 
 #[test]

@@ -37,7 +37,7 @@ use lattice_tool::{doc, format, mask, rewrite, stats::Stats, view::ssmf_view};
 use lattice_vm::container::Claim;
 use pipeline::{analyze_file, tool_diagnostic, Options};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Output capture for the `--serve` test daemon (see `serve` below): when a
@@ -3556,6 +3556,83 @@ fn cmd_lsp() -> Result<i32, CliError> {
     Ok(OK)
 }
 
+
+thread_local! {
+    /// Whole-audit memos for the `--serve` daemon: `lat audit-repo` over
+    /// this workspace costs seconds (it analyzes every `#[example]` and
+    /// stdlib file), and a test suite issues several calls against the
+    /// same immutable tree. Keyed by a content hash of the tree (below),
+    /// so a mutated tree re-audits; only consulted while a capture is
+    /// installed. Stores both renderings plus the verdict.
+    static AUDIT_MEMO: std::cell::RefCell<Vec<(String, (String, String, bool))>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Hash every file under `dir` (relative paths sorted; `target/` and
+/// `.git/` skipped at any depth), capped. `None` on any doubt.
+fn audit_tree_hash(dir: &Path, parts: &mut Vec<Vec<u8>>) -> Option<()> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    let mut total: u64 = 0;
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).ok()? {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            if path.is_dir() {
+                let name = path.file_name().unwrap_or_default();
+                if name == ".git" || name == "target" {
+                    continue;
+                }
+                stack.push(path);
+            } else if path.is_file() {
+                total += std::fs::metadata(&path).ok()?.len();
+                if files.len() >= 4096 || total > 256 * 1024 * 1024 {
+                    return None;
+                }
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    for f in files {
+        let rel = f
+            .strip_prefix(dir)
+            .unwrap_or(&f)
+            .to_string_lossy()
+            .into_owned();
+        parts.push(rel.into_bytes());
+        parts.push(std::fs::read(&f).ok()?);
+    }
+    Some(())
+}
+
+fn audit_memo_key(root: &Path, args: &Args) -> Option<String> {
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    audit_tree_hash(root, &mut parts)?;
+    for flag in ["std-dir", "runtime-dir"] {
+        if let Some(v) = args.value(flag) {
+            parts.push(flag.as_bytes().to_vec());
+            parts.push(v.as_bytes().to_vec());
+            let supplied = PathBuf::from(v);
+            let resolved = if supplied.is_absolute() {
+                supplied
+            } else {
+                root.join(supplied)
+            };
+            if resolved.is_dir() {
+                audit_tree_hash(&resolved, &mut parts)?;
+            }
+        }
+    }
+    let mut buf = Vec::new();
+    for part in &parts {
+        buf.extend_from_slice(&(part.len() as u64).to_le_bytes());
+        buf.extend_from_slice(part);
+    }
+    let digest = lattice_ast::hash::sha256(&buf);
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn cmd_audit(args: &Args) -> Result<i32, CliError> {
     let root = match args.value("root") {
         Some(r) => std::path::PathBuf::from(r),
@@ -3566,6 +3643,30 @@ fn cmd_audit(args: &Args) -> Result<i32, CliError> {
             "`audit-repo` needs the workspace root (no `crates/` in {})",
             root.display()
         )));
+    }
+    // Daemon memo (see AUDIT_MEMO): identical tree, identical report —
+    // a suite's plain/json legs and sibling audit tests share one audit.
+    let memo_key = if CAPTURE.with(|c| c.borrow().is_some()) {
+        audit_memo_key(&root, args)
+    } else {
+        None
+    };
+    if let Some(key) = &memo_key {
+        let hit = AUDIT_MEMO.with(|memo| {
+            memo.borrow()
+                .iter()
+                .rev()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        });
+        if let Some((text, json, passed)) = hit {
+            if args.flag("json") {
+                outln!("{json}");
+            } else {
+                out!("{text}");
+            }
+            return Ok(if passed { OK } else { REJECTED });
+        }
     }
     let mut report = lattice_tool::audit::audit_repo(&root);
     // §12.4 conformance of `core`/`std` (§16 suite 26): examples and the parts
@@ -3612,12 +3713,26 @@ fn cmd_audit(args: &Args) -> Result<i32, CliError> {
             });
         }
     }
-    if args.flag("json") {
-        outln!("{}", report.to_json().compact());
-    } else {
-        out!("{}", report.report());
+    let rendered = (
+        report.report(),
+        report.to_json().compact(),
+        report.passed(),
+    );
+    if let Some(key) = &memo_key {
+        AUDIT_MEMO.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            memo.push((key.clone(), rendered.clone()));
+            if memo.len() > 4 {
+                memo.remove(0);
+            }
+        });
     }
-    Ok(if report.passed() { OK } else { REJECTED })
+    if args.flag("json") {
+        outln!("{}", rendered.1);
+    } else {
+        out!("{}", rendered.0);
+    }
+    Ok(if rendered.2 { OK } else { REJECTED })
 }
 
 #[cfg(test)]

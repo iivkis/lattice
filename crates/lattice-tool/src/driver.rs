@@ -26,6 +26,38 @@ pub struct DriverOut {
     pub stderr: Vec<u8>,
 }
 
+impl DriverOut {
+    /// Convert to the `std::process::Output` every test helper already
+    /// returns, so switching a helper to the daemon changes no call site.
+    pub fn into_output(self) -> std::process::Output {
+        let raw = if self.code >= 0 {
+            self.code << 8
+        } else {
+            255 << 8
+        };
+        #[cfg(unix)]
+        let status = {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(raw)
+        };
+        #[cfg(not(unix))]
+        let status = dummy_status(self.code);
+        std::process::Output {
+            status,
+            stdout: self.stdout,
+            stderr: self.stderr,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn dummy_status(code: i32) -> std::process::ExitStatus {
+    std::process::Command::new("cmd")
+        .args(["/c", "exit", &code.max(0).to_string()])
+        .status()
+        .expect("status probe")
+}
+
 /// A `lat --serve` daemon and the framed request/response protocol on
 /// its stdin/stdout (see `lattice_bindhost::serve`).
 pub struct Driver {
@@ -174,28 +206,40 @@ fn framable(args: &[&str], env: &[(&str, &str)], cwd: Option<&Path>) -> bool {
 /// means "do not cache this one" — every doubt resolves that way.
 fn cache_key(args: &[&str], env: &[(&str, &str)], cwd: Option<&Path>) -> Option<String> {
     let (cmd, rest) = args.split_first()?;
-    // The class load() branches on: the header preflight runs for
-    // check/build/run/test/replay, lock+import checks for the first
-    // four. Every other command analyzes under `preflight = false`.
+    // The class load() branches on: `opts.preflight` is set for exactly
+    // check/build/run/test/replay; every other command analyzes with it
+    // false, and the header-preflight diagnostics can differ.
     let class = match *cmd {
-        "check" | "build" | "run" | "test" => "checked",
-        "replay" => "preflight",
+        "check" | "build" | "run" | "test" | "replay" => "checked",
         _ => "plain",
     };
-    // Normalized argv: drop flags (and their values) that cannot affect
-    // analysis — outputs, entry selection, runtime arguments/grants.
-    let drop_flags = ["-o", "--trace", "--entry", "--arg", "--caps", "--out"];
-    let drop_prefixes = ["-o=", "--trace=", "--entry=", "--arg=", "--caps=", "--out="];
+    // Whitelist normalization: of all flags, only `--mod` (vendored vs
+    // cached sources), `--triple` (target facts) and `--caps` (the
+    // `.latb` trust step inside `load` checks the requested grant
+    // against the bundle's own mask) reach an analysis; everything
+    // else — outputs, targets, backends, entry, runtime args — shapes
+    // only what a command does with the analysis, so run/build/replay
+    // legs of one program share a key.
+    // Value-taking flags outside the list merely cost a miss (their
+    // value reads as a positional), never a false hit.
+    let value_flags = [
+        "-o", "--output", "--target", "--backend", "--trace", "--entry", "--arg",
+        "--out", "--format", "--edition", "--policy", "--shade",
+    ];
     let mut norm: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < rest.len() {
         let a = rest[i];
-        if drop_flags.contains(&a) {
+        if a == "--mod" || a == "--triple" || a == "--caps" {
+            norm.push(a);
+            if let Some(v) = rest.get(i + 1) {
+                norm.push(v);
+            }
             i += 2;
             continue;
         }
-        if drop_prefixes.iter().any(|p| a.starts_with(p)) {
-            i += 1;
+        if a.starts_with('-') {
+            i += if value_flags.contains(&a) { 2 } else { 1 };
             continue;
         }
         norm.push(a);
@@ -254,6 +298,15 @@ fn cache_key(args: &[&str], env: &[(&str, &str)], cwd: Option<&Path>) -> Option<
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Files a package analysis can read: Lattice sources, the manifest and
+/// other settings, bind headers a test wrote into the tree, lock files.
+fn is_input_file(path: &Path) -> bool {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("lat" | "toml" | "h" | "lock" | "latb") => true,
+        _ => path.file_name().is_some_and(|n| n == "lat.lock"),
+    }
+}
+
 fn hash_file(path: &Path, parts: &mut Vec<Vec<u8>>) -> Option<()> {
     let bytes = std::fs::read(path).ok()?;
     if bytes.len() > 16 * 1024 * 1024 {
@@ -264,8 +317,11 @@ fn hash_file(path: &Path, parts: &mut Vec<Vec<u8>>) -> Option<()> {
     Some(())
 }
 
-/// Hash every file under `dir` (relative paths, sorted), capped so a
-/// stray workspace tree cannot make key computation itself expensive.
+/// Hash the *input* files under `dir` (relative paths, sorted): the
+/// sources and settings a package analysis reads — never its products.
+/// A run leg writes its `.latr` trace (and a build its binary/.latmap)
+/// into the tree; hashing those would poison the key for the next leg
+/// and defeat the sharing the cache exists for.
 fn hash_tree(dir: &Path, parts: &mut Vec<Vec<u8>>) -> Option<()> {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -280,7 +336,7 @@ fn hash_tree(dir: &Path, parts: &mut Vec<Vec<u8>>) -> Option<()> {
                     continue;
                 }
                 stack.push(path);
-            } else if path.is_file() {
+            } else if path.is_file() && is_input_file(&path) {
                 total += std::fs::metadata(&path).ok()?.len();
                 if files.len() >= 128 || total > 16 * 1024 * 1024 {
                     return None;
