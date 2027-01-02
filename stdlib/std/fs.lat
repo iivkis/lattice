@@ -41,11 +41,10 @@
 //!   view is spelled `&str` — the same spelling the sys binds take — and
 //!   `PathBuf::as_str` returns exactly that view. `Path` as a type waits
 //!   for unsized structs; no other signature changes when it lands.
-//! * `read_dir` answers `Vec[own String]`, not the SPEC's
-//!   `Vec[PathBuf]`: elements cross the per-item splice as values a
-//!   holder can free, and a spliced `Vec[PathBuf]` cannot be freed by
-//!   its holder today (the `ResultOwnVecStringIoErr` alias records
-//!   this). The order is the SPEC's (ascending by path bytes,
+//! * `read_dir` answers `Vec[own PathBuf]`, as SPEC spells it: the
+//!   derived `Free` on `PathBuf` crosses the per-item splice
+//!   (D-127), so a downstream holder frees the vector and its
+//!   elements. The order is the SPEC's (ascending by path bytes,
 //!   min-extraction over the collected full paths). The substrate is
 //!   index-based (`dir_count` / `dir_entry` on the trait, the sys
 //!   handler and `Mem`): a name crosses as bytes into a caller
@@ -134,12 +133,10 @@ pub type ResultOwnStringIoErr = Result[own String, IoErr];
 /// The result of listing a directory: the full paths of its direct
 /// entries, sorted ascending by path bytes — spelled once, as the
 /// module's repeated composite type (§12.4 `TYPE_REPEAT`). The
-/// elements are owned strings, not `PathBuf`s (SPEC spells
-/// `Vec[PathBuf]`): a `Vec` of a type whose `Free` does not cross
-/// this module's splice cannot be released by its holder, so the
-/// paths cross as the strings they are made of — `PathBuf::from_str`
-/// turns any of them back into a path. See the header.
-pub type ResultOwnVecStringIoErr = Result[own Vec[own String], IoErr];
+/// elements are owned `PathBuf`s, as SPEC spells them: the derived
+/// `Free` crosses this module's splice (D-127), so a downstream
+/// holder releases the vector and its elements. See the header.
+pub type ResultOwnVecPathBufIoErr = Result[own Vec[own PathBuf], IoErr];
 
 /// An owned string or nothing — the component queries' answer shape,
 /// spelled once (§12.4 `TYPE_REPEAT`).
@@ -511,11 +508,11 @@ impl PathBuf {
 /// length (the clamped-index shape the checker accepts — a
 /// min-length bound local does not export into the fold); the
 /// length comparison decides when no byte differs.
-    fn cmp_bytes_of(a: &String, b: &String) -> i32
+    fn cmp_bytes_of(a: &str, b: &str) -> i32
     eff() cost(time <= 1024 * (a.len() + b.len() + 1), work <= 1024 * (a.len() + b.len() + 1), mem = 0)
 {
-    let sa = a.as_str();
-    let sb = b.as_str();
+    let sa = a;
+    let sb = b;
     let la: u64 = sa.len();
     let lb: u64 = sb.len();
     let (found, diff): (bool, i32) = fold (i = 0u64, d = 0i32, f2 = false)
@@ -552,20 +549,20 @@ impl PathBuf {
     }
 }
 
-/// Sort owned strings ascending by bytes, by repeated extraction of
+/// Sort owned paths ascending by bytes, by repeated extraction of
 /// the minimum (`Vec` has `remove` but no `insert`/`swap`, so the
 /// sorted half is built in a second vector): each round folds the
 /// remaining vector for its smallest index — branch-guarded so the
 /// scan's entry invariant holds, the current best re-borrowed under
 /// its own bound — removes that element into the output. Equal
-/// strings keep their relative order only by accident of the scan
+/// paths keep their relative order only by accident of the scan
 /// (first minimum wins); directories have no equal names, so the
 /// result is fully determined where it matters.
-    fn sort_strings(v: own Vec[own String]) -> own Vec[own String]
+    fn sort_path_bufs(v: own Vec[own PathBuf]) -> own Vec[own PathBuf]
     eff() cost(time <= 10000000, work <= 10000000, mem <= 1000000)
 {
-    let mut rest: own Vec[own String] = v;
-    let mut out: own Vec[own String] = Vec::new();
+    let mut rest: own Vec[own PathBuf] = v;
+    let mut out: own Vec[own PathBuf] = Vec::new();
     while !rest.is_empty() {
         let n: u64 = rest.len();
         let best: u64 = if n > 0u64 {
@@ -573,9 +570,9 @@ impl PathBuf {
               meas(n - j, LINEAR) inv(j <= n) init by lia
             {
                 if j < n {
-                    let cur: &String = if bi < n { &rest[bi] } else { &rest[j] };
-                    let cand: &String = &rest[j];
-                    let nb: u64 = if PathBuf::cmp_bytes_of(cand, cur) < 0i32 { j } else { bi };
+                    let cur: &PathBuf = if bi < n { &rest[bi] } else { &rest[j] };
+                    let cand: &PathBuf = &rest[j];
+                    let nb: u64 = if PathBuf::cmp_bytes_of(cand.as_str(), cur.as_str()) < 0i32 { j } else { bi };
                     next j = j + 1u64, bi = nb;
                 } else {
                     done bi;
@@ -1146,13 +1143,12 @@ pub fn create_dir_all(path: &str, cap: &mut Cap[fs]) -> ResultIoErr
 /// `/`s on `path` are ignored (`a/b/` lists `a/b`); the empty path
 /// refuses, as does a missing path or a file. Names that are not
 /// valid UTF-8 refuse the whole listing (`IoErr::Failed`) rather
-/// than crossing lossily — a path this facade can spell back is
-/// the contract; see the return type's note for why the elements
-/// are strings, not `PathBuf`s. The walk itself is facade logic
-/// over the trait's `dir_count`/`dir_entry` verbs (index-based, so
-/// no directory handle crosses): count, copy each name into a
-/// 256-byte stage, join, sort.
-pub fn read_dir(path: &str, cap: &mut Cap[fs]) -> ResultOwnVecStringIoErr
+/// than crossing lossily — a path this facade can spell is the
+/// contract. The walk itself is facade logic over the trait's
+/// `dir_count`/`dir_entry` verbs (index-based, so no directory
+/// handle crosses): count, copy each name into a 256-byte stage,
+/// join, sort.
+pub fn read_dir(path: &str, cap: &mut Cap[fs]) -> ResultOwnVecPathBufIoErr
     eff(fs) cost(time <= 16000000, work <= 16000000, mem <= 4000000)
 {
     if path.len() == 0u64 {
@@ -1168,7 +1164,7 @@ pub fn read_dir(path: &str, cap: &mut Cap[fs]) -> ResultOwnVecStringIoErr
             drop_path_buf(pb);
             Err(IoErr::Failed)
         } else {
-            let mut out: own Vec[own String] = Vec::new();
+            let mut out: own Vec[own PathBuf] = Vec::new();
             let mut chunk: own ByteBuf[256] = ByteBuf::new();
             let mut i: u64 = 0u64;
             while i < 256u64 {
@@ -1191,7 +1187,8 @@ pub fn read_dir(path: &str, cap: &mut Cap[fs]) -> ResultOwnVecStringIoErr
                                     format!("{}/{}", dstr, nm.as_str())
                                 };
                                 nm.free();
-                                out.push(full);
+                                out.push(PathBuf::from_str(full.as_str()));
+                                full.free();
                                 idx = idx + 1u64;
                             }
                             Option::None => { go = false; }
@@ -1205,7 +1202,7 @@ pub fn read_dir(path: &str, cap: &mut Cap[fs]) -> ResultOwnVecStringIoErr
             dirpath.free();
             drop_path_buf(pb);
             if (idx as i64) == (count as i64) {
-                Ok(PathBuf::sort_strings(out))
+                Ok(PathBuf::sort_path_bufs(out))
             } else {
                 out.free();
                 Err(IoErr::Failed)

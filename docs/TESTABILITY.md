@@ -504,10 +504,10 @@ extern "C" { fn probe_read() -> c_int eff(fs) cost(time <= 10, work <= 10, mem =
    не-UTF-8 имя отказывает весь листинг с `Failed`), склейка
    `format!("{}/{}", …)` и min-extraction сортировка по байтам пути
    (форма r2: branch-guard + conditional borrow; conjunctive
-   invariants fold не берёт — E2002). Элементы — `own String`, не
-   SPEC-объявленные `PathBuf`: spliced `Vec[PathBuf]` держатель
-   освободить не может (алиас `ResultOwnVecStringIoErr` записывает
-   отступление). Попутно измерено два бага компилятора:
+   invariants fold не берёт — E2002). Элементы — SPEC-объявленные
+   `own PathBuf` (алиас `ResultOwnVecPathBufIoErr`): derived `Free`
+   на `PathBuf` пересекает splice с D-127, и downstream-холдер
+   освобождает вектор и его элементы. Попутно измерено два бага компилятора:
    `while` с `&&` в условии сломан на обеих ногах (D-125, закрыт:
    `lower_while` ветвится из региона конца условия, как `lower_if`;
    обход — одно условие + гард в теле — остался в `Mem::dir_entry`

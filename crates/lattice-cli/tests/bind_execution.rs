@@ -3248,6 +3248,7 @@ fn fs_read_dir_executes_over_sim_provider() {
         r#"use std::fs::IoErr;
 use std::fs::create_dir_all;
 use std::fs::read_dir;
+use std::fs::PathBuf;
 use std::fs::write;
 use std::sim::fs::drop_mem;
 
@@ -3294,7 +3295,7 @@ pub fn main() -> i64
   match read_dir("s", &mut cap) {
     Ok(v) => {
       if v.len() != 4u64 { verdict = -8i64; }
-      let mut w: own Vec[own String] = v;
+      let mut w: own Vec[own PathBuf] = v;
       match w.remove(0u64) {
         Option::Some(p) => {
           let sv = p.as_str();
@@ -3369,7 +3370,7 @@ pub fn main() -> i64
   match read_dir(".", &mut cap) {
     Ok(v) => {
       if v.len() != 3u64 { verdict = -19i64; }
-      let mut w: own Vec[own String] = v;
+      let mut w: own Vec[own PathBuf] = v;
       match w.remove(0u64) {
         Option::Some(p) => {
           let sv = p.as_str();
@@ -3469,6 +3470,7 @@ fn fs_read_dir_executes_over_sys() {
     let source = r#"use std::fs::IoErr;
 use std::fs::create_dir_all;
 use std::fs::read_dir;
+use std::fs::PathBuf;
 use std::fs::write;
 
 pub fn main(cap: &mut Cap[fs]) -> i64
@@ -3501,7 +3503,7 @@ pub fn main(cap: &mut Cap[fs]) -> i64
   match read_dir("__DIR__/tree", cap) {
     Ok(v) => {
       if v.len() != 4u64 { verdict = -6i64; }
-      let mut w: own Vec[own String] = v;
+      let mut w: own Vec[own PathBuf] = v;
       match w.remove(0u64) {
         Option::Some(p) => {
           let sv = p.as_str();
