@@ -38,11 +38,14 @@ fn output_text(output: &Output) -> String {
 fn vm(name: &str, src: &str) -> (i32, String) {
     let path = scratch(&format!("{name}.lat"));
     std::fs::write(&path, src).unwrap();
-    let o = Command::new(BIN)
-        .args(["run", "--entry", "main"])
-        .arg(&path)
-        .output()
-        .expect("lat run");
+    let o = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(
+            &["run", "--entry", "main", path.to_str().unwrap()],
+            &[],
+            None,
+        )
+        .into_output()
+    });
     (
         o.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&o.stdout).trim().to_string(),
@@ -58,13 +61,21 @@ fn native(name: &str, src: &str) -> i32 {
     let path = scratch(&format!("{name}.lat"));
     let bin = scratch(&format!("{name}.native"));
     std::fs::write(&path, src).unwrap();
-    let build = Command::new(BIN)
-        .arg("build")
-        .arg(&path)
-        .args(["--target", "llvm", "-o"])
-        .arg(&bin)
-        .output()
-        .expect("lat build");
+    let build = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(
+            &[
+                "build",
+                path.to_str().unwrap(),
+                "--target",
+                "llvm",
+                "-o",
+                bin.to_str().unwrap(),
+            ],
+            &[],
+            None,
+        )
+        .into_output()
+    });
     assert!(
         build.status.success(),
         "native build failed: {}",
@@ -250,11 +261,10 @@ pub fn main(cap: &Cap[stdio]) -> i64
     let view = |name: &str, src: &str| {
         let path = scratch(&format!("{name}.lat"));
         std::fs::write(&path, src).unwrap();
-        let o = Command::new(BIN)
-            .args(["view", "--core"])
-            .arg(&path)
-            .output()
-            .expect("lat view");
+        let o = lattice_tool::driver::with_driver(BIN, |d| {
+            d.run(&["view", "--core", path.to_str().unwrap()], &[], None)
+                .into_output()
+        });
         assert_eq!(o.status.code(), Some(0), "{}", output_text(&o));
         String::from_utf8_lossy(&o.stdout).to_string()
     };
@@ -372,11 +382,10 @@ pub fn drop_mem_par(m: own Mem) -> i64
 "#;
     let path = scratch("signature_only_names.lat");
     std::fs::write(&path, src).unwrap();
-    let o = Command::new(BIN)
-        .args(["check"])
-        .arg(&path)
-        .output()
-        .expect("lat check");
+    let o = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(&["check", path.to_str().unwrap()], &[], None)
+            .into_output()
+    });
     assert_eq!(o.status.code(), Some(0), "check: {}", output_text(&o));
 }
 

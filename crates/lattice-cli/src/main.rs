@@ -3560,12 +3560,16 @@ fn cmd_lsp() -> Result<i32, CliError> {
 thread_local! {
     /// Whole-audit memos for the `--serve` daemon: `lat audit-repo` over
     /// this workspace costs seconds (it analyzes every `#[example]` and
-    /// stdlib file), and a test suite issues several calls against the
-    /// same immutable tree. Keyed by a content hash of the tree (below),
-    /// so a mutated tree re-audits; only consulted while a capture is
-    /// installed. Stores both renderings plus the verdict.
-    static AUDIT_MEMO: std::cell::RefCell<Vec<(String, (String, String, bool))>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    /// stdlib file), and several suites issue calls against the same
+    /// immutable tree. The memo holds the *base* report — the repo scan
+    /// plus the stdlib checks, before the per-call `--std-dir` /
+    /// `--runtime-dir` existence checks — keyed by a content hash of
+    /// the tree, so a mutated tree re-audits and calls differing only
+    /// in those flags (or in `--json`) still share. Only consulted
+    /// while a capture is installed.
+    static AUDIT_MEMO: std::cell::RefCell<
+        Vec<(String, lattice_tool::audit::AuditReport)>,
+    > = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Hash every file under `dir` (relative paths sorted; `target/` and
@@ -3606,23 +3610,12 @@ fn audit_tree_hash(dir: &Path, parts: &mut Vec<Vec<u8>>) -> Option<()> {
     Some(())
 }
 
-fn audit_memo_key(root: &Path, args: &Args) -> Option<String> {
+fn audit_memo_key(root: &Path, stdlib: &Path) -> Option<String> {
     let mut parts: Vec<Vec<u8>> = Vec::new();
     audit_tree_hash(root, &mut parts)?;
-    for flag in ["std-dir", "runtime-dir"] {
-        if let Some(v) = args.value(flag) {
-            parts.push(flag.as_bytes().to_vec());
-            parts.push(v.as_bytes().to_vec());
-            let supplied = PathBuf::from(v);
-            let resolved = if supplied.is_absolute() {
-                supplied
-            } else {
-                root.join(supplied)
-            };
-            if resolved.is_dir() {
-                audit_tree_hash(&resolved, &mut parts)?;
-            }
-        }
+    // A stdlib tree outside the root is not covered by the root hash.
+    if stdlib.is_dir() && stdlib.strip_prefix(root).is_err() {
+        audit_tree_hash(stdlib, &mut parts)?;
     }
     let mut buf = Vec::new();
     for part in &parts {
@@ -3631,6 +3624,173 @@ fn audit_memo_key(root: &Path, args: &Args) -> Option<String> {
     }
     let digest = lattice_ast::hash::sha256(&buf);
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Cross-process arm of the audit memo: suites run one daemon per test
+/// thread, and two suites audit the same tree, so an in-process memo
+/// alone still pays one full audit per thread. The on-disk entry lives
+/// in the OS temp dir under the tree-hash key (content-addressed, so a
+/// changed tree can never read a stale report) and is consulted only
+/// while a capture is installed — a plain `lat audit-repo` always
+/// audits for real.
+fn audit_memo_disk_path(key: &str) -> Option<PathBuf> {
+    Some(
+        std::env::temp_dir()
+            .join("lattice-audit-memo")
+            .join(format!("{key}.memo2")),
+    )
+}
+
+fn memo_put_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(s.len().to_string().as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn memo_put_usize(out: &mut Vec<u8>, n: usize) {
+    out.extend_from_slice(n.to_string().as_bytes());
+    out.push(b'\n');
+}
+
+struct MemoReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> MemoReader<'a> {
+    fn line(&mut self) -> Option<&'a [u8]> {
+        let start = self.pos;
+        let mut i = start;
+        while i < self.bytes.len() && self.bytes[i] != b'\n' {
+            i += 1;
+        }
+        if i >= self.bytes.len() {
+            return None;
+        }
+        self.pos = i + 1;
+        Some(&self.bytes[start..i])
+    }
+    fn text(&mut self) -> Option<String> {
+        let n: usize = std::str::from_utf8(self.line()?).ok()?.parse().ok()?;
+        let end = self.pos.checked_add(n)?;
+        let s = std::str::from_utf8(self.bytes.get(self.pos..end)?)
+            .ok()?
+            .to_string();
+        self.pos = end;
+        Some(s)
+    }
+    fn num(&mut self) -> Option<usize> {
+        std::str::from_utf8(self.line()?).ok()?.parse().ok()
+    }
+    fn list(&mut self) -> Option<Vec<String>> {
+        let n = self.num()?;
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(self.text()?);
+        }
+        Some(v)
+    }
+}
+
+fn audit_report_to_memo(r: &lattice_tool::audit::AuditReport) -> Vec<u8> {
+    let mut out = Vec::new();
+    memo_put_usize(&mut out, r.checks.len());
+    for c in &r.checks {
+        memo_put_str(&mut out, c.id);
+        memo_put_usize(&mut out, c.ok as usize);
+        memo_put_str(&mut out, &c.claim);
+        memo_put_str(&mut out, &c.detail);
+    }
+    memo_put_usize(&mut out, r.loc.len());
+    for (name, count) in &r.loc {
+        memo_put_str(&mut out, name);
+        memo_put_usize(&mut out, *count);
+    }
+    for list in [
+        &r.unsafe_sites,
+        &r.crates_without_forbid,
+        &r.external_deps,
+        &r.relaxation_hits,
+        &r.names_only,
+        &r.impure_sites,
+    ] {
+        memo_put_usize(&mut out, list.len());
+        for s in list.iter() {
+            memo_put_str(&mut out, s);
+        }
+    }
+    memo_put_usize(&mut out, r.unsafe_by_design_sites);
+    out
+}
+
+fn audit_report_from_memo(bytes: &[u8]) -> Option<lattice_tool::audit::AuditReport> {
+    let mut rd = MemoReader { bytes, pos: 0 };
+    let mut checks = Vec::new();
+    for _ in 0..rd.num()? {
+        // `Check::id` is `&'static str`; the memo is daemon-only and
+        // holds a handful of reports, so leaking the id strings of a
+        // cached report is the pragmatic way to rebuild one.
+        let id: &'static str = Box::leak(rd.text()?.into_boxed_str());
+        let ok = rd.num()? != 0;
+        let claim = rd.text()?;
+        let detail = rd.text()?;
+        checks.push(lattice_tool::audit::Check {
+            id,
+            claim,
+            ok,
+            detail,
+        });
+    }
+    let mut loc = std::collections::BTreeMap::new();
+    for _ in 0..rd.num()? {
+        let name = rd.text()?;
+        let count = rd.num()?;
+        loc.insert(name, count);
+    }
+    let unsafe_sites = rd.list()?;
+    let crates_without_forbid = rd.list()?;
+    let external_deps = rd.list()?;
+    let relaxation_hits = rd.list()?;
+    let names_only = rd.list()?;
+    let impure_sites = rd.list()?;
+    let unsafe_by_design_sites = rd.num()?;
+    if rd.pos != rd.bytes.len() {
+        return None;
+    }
+    Some(lattice_tool::audit::AuditReport {
+        checks,
+        loc,
+        unsafe_sites,
+        unsafe_by_design_sites,
+        crates_without_forbid,
+        external_deps,
+        relaxation_hits,
+        names_only,
+        impure_sites,
+    })
+}
+
+fn audit_memo_disk_get(key: &str) -> Option<lattice_tool::audit::AuditReport> {
+    let path = audit_memo_disk_path(key)?;
+    let bytes = std::fs::read(path).ok()?;
+    audit_report_from_memo(&bytes)
+}
+
+fn audit_memo_disk_put(
+    key: &str,
+    report: &lattice_tool::audit::AuditReport,
+) {
+    let Some(path) = audit_memo_disk_path(key) else {
+        return;
+    };
+    let Some(dir) = path.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, audit_report_to_memo(report)).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
 }
 
 fn cmd_audit(args: &Args) -> Result<i32, CliError> {
@@ -3644,31 +3804,6 @@ fn cmd_audit(args: &Args) -> Result<i32, CliError> {
             root.display()
         )));
     }
-    // Daemon memo (see AUDIT_MEMO): identical tree, identical report —
-    // a suite's plain/json legs and sibling audit tests share one audit.
-    let memo_key = if CAPTURE.with(|c| c.borrow().is_some()) {
-        audit_memo_key(&root, args)
-    } else {
-        None
-    };
-    if let Some(key) = &memo_key {
-        let hit = AUDIT_MEMO.with(|memo| {
-            memo.borrow()
-                .iter()
-                .rev()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.clone())
-        });
-        if let Some((text, json, passed)) = hit {
-            if args.flag("json") {
-                outln!("{json}");
-            } else {
-                out!("{text}");
-            }
-            return Ok(if passed { OK } else { REJECTED });
-        }
-    }
-    let mut report = lattice_tool::audit::audit_repo(&root);
     // §12.4 conformance of `core`/`std` (§16 suite 26): examples and the parts
     // of a `cost`/`eff` claim that are derivable from the sources. The library is
     // part of this repository, so its conformance is part of this audit — a
@@ -3679,9 +3814,51 @@ fn cmd_audit(args: &Args) -> Result<i32, CliError> {
         .map(std::path::PathBuf::from)
         .map(|p| if p.is_absolute() { p } else { root.join(p) })
         .unwrap_or_else(|| root.join("stdlib"));
-    if stdlib.is_dir() {
-        report.checks.extend(stdlib_audit::checks(&stdlib));
-    }
+    // Daemon memo (see AUDIT_MEMO): identical tree, identical base
+    // report — a suite's plain/json legs and sibling audit tests share
+    // one audit. The `--std-dir`/`--runtime-dir` existence checks below
+    // are per-call and stay outside the memo.
+    let memo_key = if CAPTURE.with(|c| c.borrow().is_some()) {
+        audit_memo_key(&root, &stdlib)
+    } else {
+        None
+    };
+    let mut report = match &memo_key {
+        Some(key) => {
+            let hit = AUDIT_MEMO.with(|memo| {
+                memo.borrow()
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.clone())
+            });
+            match hit.or_else(|| audit_memo_disk_get(key)) {
+                Some(cached) => cached,
+                None => {
+                    let mut fresh = lattice_tool::audit::audit_repo(&root);
+                    if stdlib.is_dir() {
+                        fresh.checks.extend(stdlib_audit::checks(&stdlib));
+                    }
+                    AUDIT_MEMO.with(|memo| {
+                        let mut memo = memo.borrow_mut();
+                        memo.push((key.clone(), fresh.clone()));
+                        if memo.len() > 4 {
+                            memo.remove(0);
+                        }
+                    });
+                    audit_memo_disk_put(key, &fresh);
+                    fresh
+                }
+            }
+        }
+        None => {
+            let mut fresh = lattice_tool::audit::audit_repo(&root);
+            if stdlib.is_dir() {
+                fresh.checks.extend(stdlib_audit::checks(&stdlib));
+            }
+            fresh
+        }
+    };
     for (flag, id, label) in [
         ("std-dir", "stdlib-dir", "standard library directory"),
         ("runtime-dir", "runtime-dir", "runtime source directory"),
@@ -3713,26 +3890,12 @@ fn cmd_audit(args: &Args) -> Result<i32, CliError> {
             });
         }
     }
-    let rendered = (
-        report.report(),
-        report.to_json().compact(),
-        report.passed(),
-    );
-    if let Some(key) = &memo_key {
-        AUDIT_MEMO.with(|memo| {
-            let mut memo = memo.borrow_mut();
-            memo.push((key.clone(), rendered.clone()));
-            if memo.len() > 4 {
-                memo.remove(0);
-            }
-        });
-    }
     if args.flag("json") {
-        outln!("{}", rendered.1);
+        outln!("{}", report.to_json().compact());
     } else {
-        out!("{}", rendered.0);
+        out!("{}", report.report());
     }
-    Ok(if rendered.2 { OK } else { REJECTED })
+    Ok(if report.passed() { OK } else { REJECTED })
 }
 
 #[cfg(test)]

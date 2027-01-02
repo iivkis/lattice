@@ -67,16 +67,19 @@ fn run_entry(name: &str, src: &str, entry: &str, args: &[&str]) -> (i32, String)
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{name}.lat"));
     std::fs::write(&path, src).unwrap();
-    let mut command = Command::new(BIN);
-    command
-        .arg("run")
-        .arg("--entry")
-        .arg(entry)
-        .arg(path.to_str().unwrap());
+    let mut argv: Vec<String> = vec![
+        "run".to_string(),
+        "--entry".to_string(),
+        entry.to_string(),
+        path.to_str().unwrap().to_string(),
+    ];
     for arg in args {
-        command.arg(format!("--arg={arg}"));
+        argv.push(format!("--arg={arg}"));
     }
-    let out = command.output().expect("run lat");
+    let argv: Vec<&str> = argv.iter().map(|a| a.as_str()).collect();
+    let out = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(&argv, &[], None).into_output()
+    });
     (
         out.status.code().unwrap_or(-1),
         format!(

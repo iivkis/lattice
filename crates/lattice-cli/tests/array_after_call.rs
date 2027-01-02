@@ -61,13 +61,14 @@ fn both_legs(name: &str, src: &str) -> (String, String) {
 /// interpreted chain, so "machine code ran" needs both numbers, not one.
 fn run_leg(name: &str, src: &str, jit: &str) -> (String, u64, u64) {
     let p = scratch(name, src);
-    let o = Command::new(BIN)
-        .arg("run")
-        .arg(p.to_str().unwrap())
-        .env("LAT_JIT", jit)
-        .env("LAT_JIT_STATS", "1")
-        .output()
-        .expect("run lat");
+    let o = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(
+            &["run", p.to_str().unwrap()],
+            &[("LAT_JIT", jit), ("LAT_JIT_STATS", "1")],
+            None,
+        )
+        .into_output()
+    });
     assert_eq!(o.status.code(), Some(0), "LAT_JIT={jit}: {}", text(&o));
     let err = String::from_utf8_lossy(&o.stderr).to_string();
     let count = |word: &str| {
@@ -273,10 +274,7 @@ fn the_native_executor_reads_the_array_after_a_call_too() {
             "ok      a_local_array_survives_a_call (vm+jit+native",
         ),
     ] {
-        let o = Command::new(BIN)
-            .args(["test", p.to_str().unwrap(), "--backend", backend])
-            .output()
-            .expect("run lat");
+        let o = lattice_tool::driver::with_driver(BIN, |d| d.run(&["test", p.to_str().unwrap(), "--backend", backend], &[], None).into_output());
         let out = text(&o);
         assert_eq!(o.status.code(), Some(0), "--backend {backend}: {out}");
         assert!(out.contains(marker), "--backend {backend}: {out}");

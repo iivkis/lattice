@@ -29,10 +29,7 @@ fn run(sub: &str, name: &str, src: &str) -> Output {
     std::fs::create_dir_all(&dir).unwrap();
     let p: PathBuf = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();
-    Command::new(BIN)
-        .args([sub, p.to_str().unwrap()])
-        .output()
-        .expect("run lat")
+    lattice_tool::driver::with_driver(BIN, |d| d.run(&[sub, p.to_str().unwrap()], &[], None).into_output())
 }
 
 fn text(o: &Output) -> String {

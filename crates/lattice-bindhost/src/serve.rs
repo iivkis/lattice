@@ -70,7 +70,9 @@ where
         if broken {
             break;
         }
-        let mut env: Vec<(String, String)> = Vec::with_capacity(envc);
+        // Env lines may also be removals: `!KEY` unsets KEY for this
+        // request (the test Sandboxes use it for LAT_OFFLINE).
+        let mut env: Vec<(String, Option<String>)> = Vec::with_capacity(envc);
         for _ in 0..envc {
             let mut line = String::new();
             if lines.read_line(&mut line).unwrap_or(0) == 0 {
@@ -78,8 +80,10 @@ where
                 break;
             }
             let line = line.trim_end_matches('\n');
-            if let Some((k, v)) = line.split_once('=') {
-                env.push((k.to_string(), v.to_string()));
+            if let Some(k) = line.strip_prefix('!') {
+                env.push((k.to_string(), None));
+            } else if let Some((k, v)) = line.split_once('=') {
+                env.push((k.to_string(), Some(v.to_string())));
             }
         }
         if broken {
@@ -104,7 +108,10 @@ where
         let mut saved_env: Vec<(String, Option<std::ffi::OsString>)> = Vec::new();
         for (k, v) in &env {
             saved_env.push((k.clone(), std::env::var_os(k)));
-            std::env::set_var(k, v);
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
         }
         let saved_cwd = std::env::current_dir().ok();
         if let Some(dir) = &cwd {

@@ -114,15 +114,15 @@ fn a_bool_survives_the_region_exit_in_every_executor() {
         ),
     ];
     for (who, env) in answers {
-        let mut command = Command::new(BIN);
-        command
-            .arg("run")
-            .arg(p.to_str().unwrap())
-            .args(["--arg", "5"]);
-        for (k, v) in env {
-            command.env(k, v);
-        }
-        let out = command.output().expect("run lat");
+        let pairs: Vec<(&str, &str)> = env.iter().copied().collect();
+        let out = lattice_tool::driver::with_driver(BIN, |d| {
+            d.run(
+                &["run", p.to_str().unwrap(), "--arg", "5"],
+                &pairs,
+                None,
+            )
+            .into_output()
+        });
         let text = stdout(&out);
         assert_eq!(out.status.code(), Some(0), "{who}: {text}");
         assert!(

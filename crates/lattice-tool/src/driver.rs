@@ -93,15 +93,27 @@ impl Driver {
         env: &[(&str, &str)],
         cwd: Option<&Path>,
     ) -> DriverOut {
-        if !framable(args, env, cwd) {
-            return self.subprocess(args, env, cwd);
+        self.run_full(args, env, &[], cwd)
+    }
+
+    /// Like `run`, but `remove` names are unset for this request only
+    /// (matching `Command::env_remove`).
+    pub fn run_full(
+        &mut self,
+        args: &[&str],
+        env: &[(&str, &str)],
+        remove: &[&str],
+        cwd: Option<&Path>,
+    ) -> DriverOut {
+        if !framable(args, env, cwd) || remove.iter().any(|k| k.contains('\n')) {
+            return self.subprocess_full(args, env, remove, cwd);
         }
         let key = cache_key(args, env, cwd);
         let mut req = String::new();
         req.push_str(&format!(
             "REQ {} {} {} {}\n",
             args.len(),
-            env.len(),
+            env.len() + remove.len(),
             cwd.is_some() as u8,
             key.is_some() as u8
         ));
@@ -112,6 +124,9 @@ impl Driver {
         for (k, v) in env {
             req.push_str(&format!("{k}={v}\n"));
         }
+        for k in remove {
+            req.push_str(&format!("!{k}\n"));
+        }
         if let Some(cwd) = cwd {
             req.push_str(&format!("{}\n", cwd.display()));
         }
@@ -120,11 +135,11 @@ impl Driver {
             req.push('\n');
         }
         if self.stdin.write_all(req.as_bytes()).is_err() || self.stdin.flush().is_err() {
-            return self.subprocess(args, env, cwd);
+            return self.subprocess_full(args, env, remove, cwd);
         }
         let mut header = String::new();
         if self.stdout.read_line(&mut header).unwrap_or(0) == 0 {
-            return self.subprocess(args, env, cwd);
+            return self.subprocess_full(args, env, remove, cwd);
         }
         let nums: Vec<i64> = header
             .split_whitespace()
@@ -132,7 +147,7 @@ impl Driver {
             .filter_map(|w| w.parse().ok())
             .collect();
         if nums.len() < 3 || !header.starts_with("RESP") {
-            return self.subprocess(args, env, cwd);
+            return self.subprocess_full(args, env, remove, cwd);
         }
         let (code, olen, elen) = (nums[0] as i32, nums[1] as usize, nums[2] as usize);
         let mut out = vec![0u8; olen];
@@ -152,10 +167,21 @@ impl Driver {
         env: &[(&str, &str)],
         cwd: Option<&Path>,
     ) -> DriverOut {
+        self.subprocess_full(args, env, &[], cwd)
+    }
+
+    fn subprocess_full(
+        &mut self,
+        args: &[&str],
+        env: &[(&str, &str)],
+        remove: &[&str],
+        cwd: Option<&Path>,
+    ) -> DriverOut {
         let mut cmd = Command::new(&self.lat);
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .envs(env.iter().copied());
+        cmd.args(args).stdin(Stdio::null()).envs(env.iter().copied());
+        for k in remove {
+            cmd.env_remove(k);
+        }
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
@@ -230,7 +256,13 @@ fn cache_key(args: &[&str], env: &[(&str, &str)], cwd: Option<&Path>) -> Option<
     let mut i = 0;
     while i < rest.len() {
         let a = rest[i];
-        if a == "--mod" || a == "--triple" || a == "--caps" {
+        if a == "--mod"
+            || a == "--triple"
+            || a == "--caps"
+            || a.starts_with("--mod=")
+            || a.starts_with("--triple=")
+            || a.starts_with("--caps=")
+        {
             norm.push(a);
             if let Some(v) = rest.get(i + 1) {
                 norm.push(v);
@@ -259,6 +291,17 @@ fn cache_key(args: &[&str], env: &[(&str, &str)], cwd: Option<&Path>) -> Option<
     };
     parts.push(env_value("LAT_CLANG").into_bytes());
     parts.push(env_value("PATH").into_bytes());
+    // The package cache `load` resolves vendored/cached sources
+    // through — its *contents*, not just its path: package tests delete
+    // and restore cache entries between legs of one program.
+    let cache_dir = env_value("LATTICE_CACHE");
+    parts.push(cache_dir.clone().into_bytes());
+    if !cache_dir.is_empty() {
+        let cache_path = Path::new(&cache_dir);
+        if cache_path.is_dir() {
+            hash_tree(cache_path, &mut parts)?;
+        }
+    }
     let mut files_hashed = 0usize;
     for a in &norm {
         if a.starts_with('-') {
@@ -298,12 +341,21 @@ fn cache_key(args: &[&str], env: &[(&str, &str)], cwd: Option<&Path>) -> Option<
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Files a package analysis can read: Lattice sources, the manifest and
-/// other settings, bind headers a test wrote into the tree, lock files.
+/// Whether a tree file can be an *input* to an analysis (as opposed to
+/// a product an earlier leg wrote there). Denylist, not whitelist: the
+/// vendoring tests tamper with `vendor/modules.txt`, so an extension
+/// list would silently miss inputs. Products are the known artifacts —
+/// traces, maps, IR, native binaries, bundles (a bundle named directly
+/// as an argument is hashed by `hash_file`, never as a tree member) —
+/// plus extensionless files too large to be text somebody wrote.
 fn is_input_file(path: &Path) -> bool {
     match path.extension().and_then(|e| e.to_str()) {
-        Some("lat" | "toml" | "h" | "lock" | "latb") => true,
-        _ => path.file_name().is_some_and(|n| n == "lat.lock"),
+        Some(
+            "latr" | "latmap" | "ll" | "o" | "obj" | "a" | "so" | "dll" | "dylib"
+            | "native" | "bin" | "exe" | "latb" | "profraw" | "gcda" | "gcno",
+        ) => false,
+        Some(_) => true,
+        None => std::fs::metadata(path).map(|m| m.len() <= 64 * 1024).unwrap_or(false),
     }
 }
 

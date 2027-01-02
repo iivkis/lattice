@@ -56,14 +56,12 @@ fn run_jit(name: &str, src: &str) -> (String, u64, u64) {
 /// error), and that is the form a native binary needs too.
 fn run_jit_args(name: &str, src: &str, extra: &[&str]) -> (String, u64, u64) {
     let p = scratch(name, src);
-    let o = Command::new(BIN)
-        .arg("run")
-        .arg(p.to_str().unwrap())
-        .args(extra)
-        .env("LAT_JIT", "1")
-        .env("LAT_JIT_STATS", "1")
-        .output()
-        .expect("run lat");
+    let mut argv: Vec<&str> = vec!["run", p.to_str().unwrap()];
+    argv.extend_from_slice(extra);
+    let o = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(&argv, &[("LAT_JIT", "1"), ("LAT_JIT_STATS", "1")], None)
+            .into_output()
+    });
     assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
     let err = String::from_utf8_lossy(&o.stderr).to_string();
     // `entries` counts body entries in the chain; `compiled` counts the regions
@@ -1140,12 +1138,14 @@ pub fn main() -> i64 {
     let vm: i64 = run("moved", src).parse().unwrap();
     assert_eq!(vm, 42, "0+1+…+199 999 in push order");
     let p = scratch("moved_jit", src);
-    let o = Command::new(BIN)
-        .args(["run", p.to_str().unwrap()])
-        .env("LAT_JIT", "1")
-        .env("LAT_JIT_STATS", "1")
-        .output()
-        .expect("run lat");
+    let o = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(
+            &["run", p.to_str().unwrap()],
+            &[("LAT_JIT", "1"), ("LAT_JIT_STATS", "1")],
+            None,
+        )
+        .into_output()
+    });
     assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
     let err = String::from_utf8_lossy(&o.stderr).to_string();
     assert_eq!(

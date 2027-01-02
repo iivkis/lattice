@@ -64,16 +64,19 @@ fn field(json: &str, key: &str) -> String {
 }
 
 fn first_code(path: &Path) -> String {
-    let out = Command::new(BIN)
-        .args(["check", path.to_str().unwrap(), "--json"])
-        // This test measures the *frontend* verdict, so the §7.2 header
-        // preflight is deliberately left without a C frontend: `unchecked` is
-        // the deterministic answer for a bind block, and whether §14.10's
-        // prototypes match the *real* `sqlite3.h` is §16 evidence (D-02), not a
-        // parser measurement (D-08).
-        .env("LAT_CLANG", "/nonexistent/lat-frontend-only")
-        .output()
-        .expect("run lat check");
+    // This test measures the *frontend* verdict, so the §7.2 header
+    // preflight is deliberately left without a C frontend: `unchecked` is
+    // the deterministic answer for a bind block, and whether §14.10's
+    // prototypes match the *real* `sqlite3.h` is §16 evidence (D-02), not a
+    // parser measurement (D-08).
+    let out = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(
+            &["check", path.to_str().unwrap(), "--json"],
+            &[("LAT_CLANG", "/nonexistent/lat-frontend-only")],
+            None,
+        )
+        .into_output()
+    });
     if out.status.code() == Some(3) {
         return "unchecked".to_string();
     }

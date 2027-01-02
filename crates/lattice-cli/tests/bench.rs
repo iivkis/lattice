@@ -34,11 +34,15 @@ fn stderr(o: &Output) -> String {
 /// The VM's answer: the program prints it and returns `()`, so the exit status
 /// is a success signal instead of the answer's low byte.
 fn vm(name: &str, arg: u64) -> String {
-    let o = Command::new(BIN)
-        .args(["run", fixture(name).to_str().unwrap(), "--arg"])
-        .arg(arg.to_string())
-        .output()
-        .expect("run lat");
+    let arg = arg.to_string();
+    let o = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(
+            &["run", fixture(name).to_str().unwrap(), "--arg", &arg],
+            &[],
+            None,
+        )
+        .into_output()
+    });
     assert_eq!(o.status.code(), Some(0), "{}{}", stdout(&o), stderr(&o));
     stdout(&o).trim().to_string()
 }
@@ -50,17 +54,21 @@ fn native(name: &str, arg: u64) -> Option<String> {
         .join(format!("lat-bench-{}", std::process::id()))
         .join(name);
     std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-    let o = Command::new(BIN)
-        .args([
-            "build",
-            fixture(name).to_str().unwrap(),
-            "--target",
-            "llvm",
-            "-o",
-            exe.to_str().unwrap(),
-        ])
-        .output()
-        .expect("build lat");
+    let o = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(
+            &[
+                "build",
+                fixture(name).to_str().unwrap(),
+                "--target",
+                "llvm",
+                "-o",
+                exe.to_str().unwrap(),
+            ],
+            &[],
+            None,
+        )
+        .into_output()
+    });
     if o.status.code() != Some(0) {
         let text = format!("{}{}", stdout(&o), stderr(&o));
         assert!(

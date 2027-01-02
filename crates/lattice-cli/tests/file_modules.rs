@@ -22,10 +22,7 @@ fn write(p: &Path, src: &str) {
 }
 
 fn run(root: &Path) -> (i32, String) {
-    let o: Output = Command::new(BIN)
-        .args(["run", "--entry", "main", root.to_str().unwrap()])
-        .output()
-        .expect("run lat");
+    let o: Output = lattice_tool::driver::with_driver(BIN, |d| d.run(&["run", "--entry", "main", root.to_str().unwrap()], &[], None).into_output());
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&o.stdout),

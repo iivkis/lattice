@@ -17,11 +17,9 @@ fn lat(args: &[&str]) -> Output {
 }
 
 fn lat_with_path(args: &[&str], path: &str) -> Output {
-    Command::new(BIN)
-        .args(args)
-        .env("PATH", path)
-        .output()
-        .expect("run lat")
+    lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(args, &[("PATH", path)], None).into_output()
+    })
 }
 
 fn file(name: &str, src: &str) -> PathBuf {

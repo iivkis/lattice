@@ -11,10 +11,7 @@ fn run(command: &str, name: &str, src: &str) -> (i32, String) {
     std::fs::create_dir_all(&dir).unwrap();
     let p: PathBuf = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();
-    let o: Output = Command::new(BIN)
-        .args([command, p.to_str().unwrap()])
-        .output()
-        .expect("run lat");
+    let o: Output = lattice_tool::driver::with_driver(BIN, |d| d.run(&[command, p.to_str().unwrap()], &[], None).into_output());
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&o.stdout),

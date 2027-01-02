@@ -38,10 +38,7 @@ fn write_source(name: &str, src: &str) -> PathBuf {
 
 fn run(sub: &str, name: &str, src: &str) -> Output {
     let p = write_source(name, src);
-    Command::new(BIN)
-        .args([sub, p.to_str().unwrap()])
-        .output()
-        .expect("run lat")
+    lattice_tool::driver::with_driver(BIN, |d| d.run(&[sub, p.to_str().unwrap()], &[], None).into_output())
 }
 
 fn text(o: &Output) -> String {
@@ -55,10 +52,7 @@ fn text(o: &Output) -> String {
 /// Run on the VM and return its stdout answer.
 fn vm_answer(name: &str, src: &str) -> String {
     let p = write_source(name, src);
-    let out = Command::new(BIN)
-        .args(["run", p.to_str().unwrap()])
-        .output()
-        .expect("run lat");
+    let out = lattice_tool::driver::with_driver(BIN, |d| d.run(&["run", p.to_str().unwrap()], &[], None).into_output());
     assert!(
         out.status.success(),
         "`{name}` did not run on the VM: {}",
@@ -72,17 +66,21 @@ fn vm_answer(name: &str, src: &str) -> String {
 fn native_answer(name: &str, src: &str) -> Option<i32> {
     let p = write_source(name, src);
     let exe = p.with_extension("native");
-    let out = Command::new(BIN)
-        .args([
-            "build",
-            p.to_str().unwrap(),
-            "--target",
-            "llvm",
-            "-o",
-            exe.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run lat");
+    let out = lattice_tool::driver::with_driver(BIN, |d| {
+        d.run(
+            &[
+                "build",
+                p.to_str().unwrap(),
+                "--target",
+                "llvm",
+                "-o",
+                exe.to_str().unwrap(),
+            ],
+            &[],
+            None,
+        )
+        .into_output()
+    });
     if !out.status.success() {
         let t = text(&out);
         assert!(
