@@ -4348,6 +4348,13 @@ pub struct Lowerer<'a> {
     /// last): the neighbour-read rewriting and the destination-write
     /// contract consult this stack (`docs/SIMULATION.md` §4.3).
     step_ctxs: Vec<StepCtx>,
+    /// The crate's macro table, for expanding expression-level macro
+    /// invocations where they are lowered (D-25, §3.4). Shared across
+    /// the per-function lowerers of one expansion.
+    macros: std::rc::Rc<crate::macros::MacroTable>,
+    /// Nesting depth of macro expansions currently being lowered;
+    /// bounded by `macros::MAX_DEPTH` like item expansion.
+    macro_depth: usize,
     policy_notes: Vec<(String, String)>,
     par_discards: Vec<(Span, String)>,
     /// Closure bodies lowered as their own Core functions (D-93): a closure is
@@ -4485,6 +4492,8 @@ impl<'a> Lowerer<'a> {
             loop_exit: None,
             loop_state_args: Vec::new(),
             step_ctxs: Vec::new(),
+            macros: std::rc::Rc::new(crate::macros::MacroTable::default()),
+            macro_depth: 0,
             policy_notes: Vec::new(),
             par_discards: Vec::new(),
             closure_fns: Vec::new(),
@@ -8372,6 +8381,12 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The macro table of this expansion (D-25): expression-level
+    /// invocations expand against it where they are lowered.
+    pub fn set_macros(&mut self, macros: std::rc::Rc<crate::macros::MacroTable>) {
+        self.macros = macros;
+    }
+
     /// Declare the enclosing impl's self type (D-46).
     pub fn set_self_ty(&mut self, ty: Type) {
         self.self_ty = Some(ty);
@@ -11605,15 +11620,50 @@ impl<'a> Lowerer<'a> {
                 if lattice_parser::builtin_fmt::is_builtin(&name.name) {
                     return self.lower_builtin_fmt(name, tokens, e.span);
                 }
-                self.diags.push(
+                // A user macro (§3.4, D-25): expand the invocation to
+                // tokens, re-parse them with the expression grammar and
+                // lower the result in place. Hygiene rides the existing
+                // textual renaming (`__m{depth}` binders) exactly as in
+                // item expansion; depth is bounded like there.
+                if self.macro_depth >= crate::macros::MAX_DEPTH {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Macro,
+                        e.span,
+                        format!(
+                            "macro expansion exceeded depth {}",
+                            crate::macros::MAX_DEPTH
+                        ),
+                    )
+                    .with_subcode("MACRO_DEPTH"));
+                }
+                let expanded =
+                    self.macros
+                        .expand_tokens(&name.name, tokens, self.macro_depth, e.span)?;
+                // `expand_tokens` unwraps nested groups, so a body like
+                // `{ { let x = 40u64; x + 2u64 } }` arrives as a statement
+                // sequence rather than one expression; re-wrap it as a
+                // block when the bare trees do not parse as an expression.
+                let parsed = lattice_parser::parser::parse_expr_tokens(&expanded, false, false)
+                    .or_else(|_| {
+                        let wrapped = vec![lattice_ast::surface::TokenTree::Delimited {
+                            delim: lattice_ast::Punct::LBrace,
+                            inner: expanded.clone(),
+                            span: e.span,
+                        }];
+                        lattice_parser::parser::parse_expr_tokens(&wrapped, false, false)
+                    });
+                let expr = parsed.map_err(|sp| {
                     Diagnostic::new(
                         ErrorCode::Macro,
-                        name.span,
-                        format!("macro `{}` was not expanded before lowering", name.name),
+                        sp,
+                        format!("expansion of `{}!` is not one expression", name.name),
                     )
-                    .with_subcode("UNEXPANDED"),
-                );
-                Ok(Typed::unit(e.span))
+                    .with_subcode("MACRO_NOT_EXPR")
+                })?;
+                self.macro_depth += 1;
+                let lowered = self.lower_expr(&expr);
+                self.macro_depth -= 1;
+                lowered
             }
             ExprKind::Builtin(b) => self.lower_builtin(b, e.span),
             ExprKind::Quantified { .. } | ExprKind::Implies { .. } => {
@@ -23738,6 +23788,8 @@ impl<'a> Lowerer<'a> {
         probe.env = self.env.clone();
         probe.generic_names = self.generic_names.clone();
         probe.generic_bounds = self.generic_bounds.clone();
+        probe.macros = self.macros.clone();
+        probe.macro_depth = self.macro_depth;
         probe.self_ty = self.self_ty.clone();
         probe.push_scope();
         for p in params {
@@ -23841,6 +23893,8 @@ impl<'a> Lowerer<'a> {
         let mut body_lowerer = Lowerer::new(self.table, self.module.clone(), target.clone());
         body_lowerer.generic_names = self.generic_names.clone();
         body_lowerer.generic_bounds = self.generic_bounds.clone();
+        body_lowerer.macros = self.macros.clone();
+        body_lowerer.macro_depth = self.macro_depth;
         body_lowerer.self_ty = self.self_ty.clone();
         let closure_fn = body_lowerer.lower_fn(&decl, FnKind::Sync);
         self.diags.extend(body_lowerer.take_diags());

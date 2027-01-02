@@ -97,6 +97,7 @@ pub const ALL: &[&str] = &[
     "LOCK_STALE",
     "MACRO_BUDGET",
     "MACRO_DEPTH",
+    "MACRO_NOT_EXPR",
     "MACRO_NO_RULE",
     "MAGIC_BOUND",
     "MANIFEST_FIELD",

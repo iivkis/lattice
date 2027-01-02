@@ -1320,6 +1320,7 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
         let strict_diags = effects::strict_test_diagnostics(&flat, &ex.effects, &edges);
         ex.diagnostics.extend(strict_diags);
     }
+    let macros_rc = std::rc::Rc::new(macro_table.clone());
     for (module, item) in &flat {
         match &item.kind {
             ItemKind::Fn(decl) => {
@@ -1328,7 +1329,16 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
                 } else {
                     format!("{}::{}", module.join("::"), decl.name.name)
                 };
-                lower_one(decl, &name, None, None, module, &types, &mut lowered);
+                lower_one(
+                    decl,
+                    &name,
+                    None,
+                    None,
+                    module,
+                    &types,
+                    &macros_rc,
+                    &mut lowered,
+                );
             }
             ItemKind::Impl(imp) => {
                 // A method is called as `Type::name` (`lower_method`), so it is
@@ -1366,6 +1376,7 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
                             Some(&imp.generics),
                             module,
                             &types,
+                            &macros_rc,
                             &mut lowered,
                         );
                     }
@@ -1497,6 +1508,7 @@ fn lattice_expand_head(ty: &lattice_ast::surface::Type) -> String {
     crate::types::head_name(ty)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_one(
     decl: &FnDecl,
     name: &str,
@@ -1504,6 +1516,7 @@ fn lower_one(
     impl_generics: Option<&lattice_ast::surface::Generics>,
     module: &[String],
     types: &TypeTable,
+    macros: &std::rc::Rc<crate::macros::MacroTable>,
     out: &mut Lowered,
 ) {
     let kind = if decl.is_stream {
@@ -1514,6 +1527,7 @@ fn lower_one(
         lattice_ast::core::FnKind::Sync
     };
     let mut lowerer = lower::Lowerer::new(types, module.to_vec(), name.to_string());
+    lowerer.set_macros(macros.clone());
     if let Some(t) = self_ty {
         lowerer.set_self_ty(t.clone());
     }

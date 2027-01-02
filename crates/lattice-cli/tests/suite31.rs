@@ -92,9 +92,9 @@ fn the_suite_31_table_holds() {
         Row {
             file: "c_macro_expr.lat",
             args: &[],
-            exit: 1,
-            want: "E1003/UNEXPANDED",
-            why: "an expression-level invocation is recognised but not expanded (D-25)",
+            exit: 0,
+            want: "",
+            why: "an expression-level invocation expands (§3.4, D-25 closed)",
         },
         // §2.1 — soft keywords as ordinary names.
         Row {
