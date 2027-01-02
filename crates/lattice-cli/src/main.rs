@@ -128,9 +128,30 @@ const UNAVAILABLE: i32 = 3;
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    // Hidden test-harness daemon; checked before argument parsing so it
+    // never appears in usage errors or the machine inventory.
+    if argv.first().map(|a| a.as_str()) == Some("--serve") {
+        std::process::exit(lattice_bindhost::serve::run_daemon(
+            |req_argv, cache_key| {
+                CAPTURE.with(|c| {
+                    *c.borrow_mut() = Some(Capture {
+                        out: Vec::new(),
+                        err: Vec::new(),
+                        cache_key,
+                    })
+                });
+                let code = run(req_argv);
+                let cap = CAPTURE.with(|c| c.borrow_mut().take());
+                let (out, err) = match cap {
+                    Some(cap) => (cap.out, cap.err),
+                    None => (Vec::new(), Vec::new()),
+                };
+                (code, out, err)
+            },
+        ));
+    }
     std::process::exit(run(&argv));
 }
-
 fn run(argv: &[String]) -> i32 {
     // §15.2: `--version` is a meta-flag, not a subcommand and not a flag with
     // a value. `mod release-check --version <v>` is parsed separately below.
@@ -289,7 +310,50 @@ fn facts_of(args: &Args) -> Result<Option<lattice_expand::cfg::TargetFacts>, Cli
     }
 }
 
+thread_local! {
+    /// Analyses kept for the `--serve` daemon's request legs: a test that
+    /// runs, builds and replays one program would otherwise expand it
+    /// three times. Keyed by the harness-supplied fingerprint of argv +
+    /// input contents (see `lattice_tool::driver`); only consulted while
+    /// a capture is installed, so plain CLI runs never see it. Entries
+    /// are cloned both ways out, so a command mutating its `Analyzed`
+    /// cannot poison a later leg.
+    static ANALYSIS_CACHE: std::cell::RefCell<Vec<(String, pipeline::Analyzed)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn load(args: &Args) -> Result<pipeline::Analyzed, CliError> {
+    let key = CAPTURE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|cap| cap.cache_key.clone())
+    });
+    let Some(key) = key else {
+        return load_inner(args);
+    };
+    let hit = ANALYSIS_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.clone())
+    });
+    if let Some(hit) = hit {
+        return Ok(hit);
+    }
+    let analyzed = load_inner(args)?;
+    ANALYSIS_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.push((key, analyzed.clone()));
+        if cache.len() > 8 {
+            cache.remove(0);
+        }
+    });
+    Ok(analyzed)
+}
+
+fn load_inner(args: &Args) -> Result<pipeline::Analyzed, CliError> {
     let st = match settings_for(args) {
         Ok(st) => st,
         // A broken manifest is a diagnostic about the manifest, not about the

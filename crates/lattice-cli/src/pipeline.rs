@@ -18,6 +18,7 @@ use lattice_solver::counterexample::Reject;
 use lattice_solver::tactics::{solve, Obligation, SolveOutcome, Tactic};
 
 /// What one source file became.
+#[derive(Clone)]
 pub struct Analyzed {
     pub path: String,
     pub src: String,
