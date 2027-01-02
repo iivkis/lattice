@@ -3,8 +3,8 @@
 The spec defines three layers with a strict dependency rule
 `core ← std ← stdx`.
 
-Measured 2026-12-29 (this tree): all 13 `.lat` files in `core/` (7) and `std/`
-(6) pass `lat check`; `cargo test -p lattice-cli --test stdlib` and the full
+Measured 2027-01-02 (this tree): all 20 `.lat` files in `core/` (7) and `std/`
+(13) pass `lat check`; `cargo test -p lattice-cli --test stdlib` and the full
 workspace run pass. (The first measurement of this table was 2026-12-27 on
 `main` at `47bca2e`; the numbers below have been re-checked against the current
 tree, not copied.) The 20 `pow10` and 13 `factorial` valid table entries are
@@ -29,19 +29,26 @@ that stops checking cannot be merged.
 | `core/traits.lat` | `Copy`, `Send`, `Sync`, `Public`, `CAbi`, `Diff`, `Zeroize` (derived markers, §4.1) and `Clone`, `Free`, `Default`, `Eq`, `Ord`, `From`, `Into` |
 | `core/numeric.lat` | `is_even`, `is_odd`, `half`, `last_digit`, `abs_diff`, `mid`, `min_u64`, `max_u64`; and the §12.2 arithmetic modes as primitives, one body per width: `wrapping_{add,sub,mul}_u64`/`_u32`, `checked_*` (returning `Option`), `saturating_*` (D-01.6) |
 | `core/fmt.lat` | `Formatter` and the `Display`/`Debug` contracts (§12.1); the sinks the formatting forms render into |
-| `core/hash.lat` | `Hasher`/`Hash` — deterministic structural hashing contracts (§12.1) — and `fnv1a32(&[u8]) -> u32`, the first pure §12.1 algorithm: a `u32` accumulator and `wrapping_mul_u32`, so the reduction modulo `2^32` is the width of the type and neither a mask nor a guard is needed (D-01.6, D-111) |
+| `core/hash.lat` | `Hasher`/`Hash` — deterministic structural hashing contracts (§12.1) — and the pure §12.1 algorithms: `fnv1a32(&[u8]) -> u32` (a `u32` accumulator and `wrapping_mul_u32`, so the reduction modulo `2^32` is the width of the type and neither a mask nor a guard is needed, D-01.6/D-111) and `sha256` with its `sha256_k`/`sha256_word` parts |
 | `core/ser.lat` | `Serialize`/`Deserialize` and the `Serializer`/`Deserializer` sinks, plus `SerErrorKind`/`DeErrorKind` for the §12.2 data model |
 
 ## What `std` contains today
 
 | File | Contents |
 |---|---|
-| `std/sim.lat` | `sim::clock` (`Clock`, `Fixed`, `fixed`) and `sim::rand` (`Draw`, `Tape` over xorshift64, `seeded`) — providers a test can name instead of the OS table, chosen statically so no `dyn` is involved (D-119, `docs/TESTABILITY.md`) |
+| `std/sim.lat` | the deterministic providers a test can name instead of the OS table, chosen statically so no `dyn` is involved (D-119, `docs/TESTABILITY.md`): `sim::clock` (`Clock`, `Fixed`, `Virtual`), `sim::rand` (`Draw`, `Tape` over xorshift64, `seeded`), `sim::fs` (`Fs`, `Mem`, `TmpDir`), `sim::stdio` (`Stdio`, `Sink`, `Capture`) and `sim::net` (`Net`, `Loopback`) |
+| `std/sys.lat` | the sealed sys handlers: one `impl` of each kind's provider trait on its `Cap[k]` token, over `#[bind]` primitives validated against their C headers — the only module in `std` allowed to declare a bind |
+| `std/fs.lat` | the filesystem facade: `File` over the `fs` trait's descriptor surface, `PathBuf`, `Metadata`, `read`/`write`/`seek`/`stat`/`remove`/`rename`/`create_dir`/`read_dir` — written once over `&mut Cap[fs]` for both instantiations |
+| `std/io.lat` | the standard-stream facade and the generic layer: `Read`/`Write` over `Stdin`/`Stdout`/`Stderr` and any `R`/`W`, `read_to_end`/`write_all`/`copy`, `BufReader`/`BufWriter`/`Lines` |
+| `std/net.lat` | the datagram facade: `UdpSocket`/`SockAddr` over the `net` trait (UDP/IPv4; TCP waits on the generic layer, D-01.5) |
+| `std/time.lat` | `Duration` (with the SPEC `Duration::ZERO` associated constant), `Instant`, `SystemTime` over the `clock` trait |
+| `std/rand.lat` | `fill(&mut [u8], &mut Cap[rand])` over `getrandom`, refusing visibly (`RandErr`) instead of answering a short buffer |
+| `std/text.lat` | UTF-8 validation (`validate`, `String::from_utf8`) over the shared DFA walk |
 | `std/search.lat` | `linear_search`, `binary_search` — the halving loop is `meas(hi - lo, HALF)` over `inv(lo <= hi && hi <= n)` |
 | `std/sort.lat` | `swap_at`, `argmin`, `selection_sort` — two nested counting `fold`s, the inner one carrying the `m < n` fact that keeps `a[k]` in bounds |
 | `std/numeric.lat` | `pow10` (table), `sum_to`, `gcd` (by subtraction, measure `a + b`), `factorial` (table), and the §12.4 `std::num` bit functions `popcount`/`clz`/`ctz`/`bitlen`/`pow2` — constant 64-step folds, `meas(64 - i)`. The §12.2 arithmetic modes live in `core/numeric.lat`: a `core` algorithm (`sha256`) needs them and `core` cannot import `std` |
-| `std/fmt.lat` | `to_string` — the derived `Debug` traversal wrapped as text (VM only today, D-65) |
-| `std/ser.lat` | `json` and `binary` — typed wrappers around the compiler's bounded `__lat_derive_*` traversal (leading comment says the empty schema is filled at the instantiated call) |
+| `std/fmt.lat` | `to_string` — the derived `Debug` traversal wrapped as text (VM only today, D-65); cost stated as the house ceiling, since the traversal's size is the value's |
+| `std/ser.lat` | `json` and `binary` — typed wrappers around the compiler's bounded `__lat_derive_*` traversal (the schema is built from the instantiated type at lowering); `to_*` costs are the house ceiling, `from_*` costs scale with the input length |
 
 Every loop that remains in this layer is verified: the invariant is proved at
 entry and proved inductive at each `next`, and the measure is proved non-negative
@@ -76,8 +83,6 @@ and `std/fmt.lat` wraps the derived `Debug` traversal in
 
 ## What is deliberately missing
 
-- `sha256` and the other bit-twiddling algorithms: they need word operations the
-  verifier has no model for yet, so their obligations could not be stated.
 - `egcd` and division-based `gcd`: `%` on a variable is not linear, and the
   measure `b` decreasing under `a % b` needs a remainder axiom that does not
   exist yet.
@@ -93,21 +98,23 @@ than an honest gap.
 
 Conformance (§12.4/§16) requires every public item to have a reachable
 signature, an `#[example]` program and validated `cost`/`eff`. All three are now
-measured by `lat audit-repo` (2026-12-27):
+measured by `lat audit-repo`:
 
 * **signatures** — every public item is reachable by `GET_SIGNATURE` (`lat doc`,
   and `lat check` on the files themselves);
-* **examples** — 42 of 47 public functions carry an `#[example]` program, and all
-  43 programs check **and run**: the library is linked into the program that names
-  it, so each example is executed in the VM and must return its documented answer
-  (`tests/stdlib_link.rs`). The five `std::search`/`std::sort` functions cannot
-  have an example yet because `Arr[u32, n]` is not instantiated at a call site,
-  so nothing can call them (D-30);
-* **`cost`/`eff`** — 42 claims are *derived* rather than trusted: `mem = 0` and
-  `eff()` by construction (no allocation, no effectful call reachable), `time`
-  and `work` by call substitution. Per-instruction derivation and the five
-  wrappers around the `__lat_derive_*` traversal builtin are reported as not
-  derivable, with the reason, not as passing (D-01.7).
+* **examples** — measured by `lat audit-repo` on this tree: 66 of 113 public
+  functions carry an `#[example]` program and 76 example programs are accepted
+  by `lat check`; the library is linked into the program that names it, so each
+  example is executed in the VM and must return its documented answer
+  (`tests/stdlib_link.rs`). The 47 without one are named by the audit with the
+  deviation that blocks them (bind-boundary examples under default options,
+  `Arr[u32, n]` call sites, D-30/D-105/D-119);
+* **`cost`/`eff`** — audited the same way: every public function declares
+  `eff` and a cost triple, and the claims a bound can be derived for are
+  *validated* rather than trusted (47 on this tree); the rest are reported as
+  not derivable, with the reason — a non-zero `mem` bound needs allocation
+  sizes, a call goes to a target with no declared cost — not as passing
+  (D-01.7).
 
 One contract was fixed on the way: `core::numeric::abs_diff` stated its result as
 `ret + (if a < b { a } else { b }) == (if a < b { b } else { a })`, which is

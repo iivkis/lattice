@@ -69,8 +69,7 @@
 //!   `Serialize`/`Deserialize`): the derived `free` crosses the
 //!   per-item splice since D-127 — a downstream `p.free()` resolves,
 //!   and a downstream `Vec[own PathBuf]` frees its elements through
-//!   the drop glue — so `drop_path_buf` remains only as the hand
-//!   spelling. Two gaps keep the rest of the SPEC list open: the
+//!   the drop glue. Two gaps keep the rest of the SPEC list open: the
 //!   clone derive spells a field clone through `String::clone`, which
 //!   this build does not provide yet; and the serialize traversal
 //!   refuses a `String` field at run time (`Deserialize` alone already
@@ -221,8 +220,7 @@ pub type ResultMetadataIoErr = Result[Metadata, IoErr];
 /// `#[derive(Free)]` is spelled on the type: the derived `free`
 /// crosses this module's per-item splice (D-127), so a downstream
 /// `p.free()` resolves and a downstream `Vec[own PathBuf]` releases
-/// its elements through it. `drop_path_buf` below remains the hand
-/// spelling (the `drop_mem` idiom). See the file header for what of
+/// its elements through it. See the file header for what of
 /// the SPEC derive list still waits (`Clone`, `Serialize`).
 #[example(r#"use std::fs::PathBuf;
 
@@ -662,26 +660,6 @@ impl PathBuf {
 
 }
 
-/// Give back a `PathBuf`: the name to call to release one (the
-/// `std::sim::fs::drop_mem` idiom; the derived `free` on the type is
-/// the other spelling since D-127). The destructure is the
-/// consumption, and the inner string's release is the whole body.
-#[example(r#"use std::fs::PathBuf;
-use std::fs::drop_path_buf;
-
-pub fn main() -> i64
-  eff() cost(time <= 256, work <= 256, mem <= 256)
-{
-  let p = PathBuf::from_str("logs/app.log");
-  drop_path_buf(p);
-  0
-}"#)]
-pub fn drop_path_buf(p: own PathBuf)
-    eff() cost(time <= 16, work <= 16, mem <= 32)
-{
-    let PathBuf { inner } = p;
-    inner.free();
-}
 
 /// An open file descriptor (SPEC §12.2): the `own` token a program reads
 /// through, writes through, seeks and finally closes. Linear by its
@@ -1126,10 +1104,10 @@ pub fn create_dir_all(path: &str, cap: &mut Cap[fs]) -> ResultIoErr
                     done true;
                 }
             };
-            drop_path_buf(pb);
+            pb.free();
             if good { Ok(()) } else { Err(IoErr::Failed) }
         } else {
-            drop_path_buf(pb);
+            pb.free();
             Err(IoErr::Failed)
         }
     }
@@ -1161,7 +1139,7 @@ pub fn read_dir(path: &str, cap: &mut Cap[fs]) -> ResultOwnVecPathBufIoErr
         let count: i32 = cap.dir_count(dstr);
         if count < 0i32 {
             dirpath.free();
-            drop_path_buf(pb);
+            pb.free();
             Err(IoErr::Failed)
         } else {
             let mut out: own Vec[own PathBuf] = Vec::new();
@@ -1200,7 +1178,7 @@ pub fn read_dir(path: &str, cap: &mut Cap[fs]) -> ResultOwnVecPathBufIoErr
             }
             chunk.free();
             dirpath.free();
-            drop_path_buf(pb);
+            pb.free();
             if (idx as i64) == (count as i64) {
                 Ok(PathBuf::sort_path_bufs(out))
             } else {

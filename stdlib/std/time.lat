@@ -9,12 +9,9 @@
 //! root's `provides(clock = …)` it elaborates to the provider type and the
 //! provider's impl answers — the same `cap.now_nanos()` either way.
 //!
-//! Two measured deviations from the SPEC text, both forced by the current
-//! build and both value-preserving on SPEC-admitted inputs:
+//! One measured deviation from the SPEC text, forced by the current
+//! build and value-preserving on SPEC-admitted inputs:
 //!
-//! * `Duration::ZERO` is the associated function `Duration::zero()`. An
-//!   associated const does not resolve by path in this build (`E1004`), and
-//!   an aggregate module const does not materialise in the VM (`E5005`).
 //! * `Duration::from_secs_nanos` normalises a `nanos >= 1_000_000_000`
 //!   argument by carry instead of requiring it away. The SPEC contract
 //!   admits only `nanos < 1e9`, where the two behaviours coincide; outside
@@ -47,11 +44,8 @@ pub struct Duration { secs: u64, nanos: u32 }
 pub type OptionDuration = Option[Duration];
 
 impl Duration {
-    /// The zero duration (`Duration::ZERO` in SPEC spelling — see the file
-    /// header for why this is a function in this build).
-    fn zero() -> Duration eff() cost(time <= 2, work <= 2, mem = 0) {
-        Duration { secs: 0u64, nanos: 0u32 }
-    }
+    /// The zero duration (SPEC §12.2 `Duration::ZERO`).
+    const ZERO: Duration = Duration { secs: 0u64, nanos: 0u32 };
 
     /// `secs` whole seconds.
     fn from_secs(secs: u64) -> Duration eff() cost(time <= 2, work <= 2, mem = 0) {
@@ -251,7 +245,7 @@ impl Instant {
         if now >= self.nanos {
             Duration::from_total_nanos(now - self.nanos)
         } else {
-            Duration::zero()
+            Duration::ZERO
         }
     }
 
@@ -263,7 +257,7 @@ impl Instant {
         if self.nanos >= earlier.nanos {
             Duration::from_total_nanos(self.nanos - earlier.nanos)
         } else {
-            Duration::zero()
+            Duration::ZERO
         }
     }
 

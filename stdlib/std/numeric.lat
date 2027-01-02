@@ -5,6 +5,10 @@
 //! instead: their finite domains make that a simpler, fully checked implementation
 //! than asking linear arithmetic to prove exponential or nonlinear induction.
 
+/// The largest `u64` value (D-115: a library module constant a program
+/// names by import or by full path, substituted by its value).
+pub const U64_MAX: u64 = 18446744073709551615u64;
+
 /// `10^n` for `n <= 19` (the range where `u64` does not overflow).
 /// The exhaustive table is deliberate: every valid input has an exact,
 /// checkable result without a nonlinear loop invariant.

@@ -229,6 +229,15 @@ pub struct TypeTable {
     /// terms of another one and still be evaluated at use, without depending on
     /// declaration order.
     pub const_exprs: BTreeMap<String, Expr>,
+    /// Initialisers of associated constants (`Duration::ZERO`), by
+    /// `Owner::NAME` (bare, the `impl_methods` precedent: a use site names
+    /// the owner type, not the module the impl was written in) and by the
+    /// declaring module's qualified spelling. Kept separate from
+    /// `const_exprs` because lowering materialises an associated constant
+    /// by evaluating its declared value at the use site — an aggregate
+    /// associated constant has no symbolic literal a backend could build,
+    /// where a module constant's symbol is the contract-facing form.
+    pub assoc_consts: BTreeMap<String, Expr>,
     pub generics: BTreeSet<String>,
     /// Method names declared with `&self`/`&mut self` (a borrow of the
     /// receiver), and those declared with `self` (a move of it). A call of a
@@ -796,6 +805,58 @@ impl TypeTable {
                         self.structs.entry(bare).or_insert(info);
                     }
                 }
+                ItemKind::Impl(imp) => {
+                    // Associated constants of a standard type resolve from the
+                    // signature side, before any splice: the path
+                    // `Duration::ZERO` names a value, not a function, so no
+                    // demand records it and the impl body is never linked on
+                    // its account — the constant table is the whole surface.
+                    let owner = head_name(&imp.self_ty);
+                    for it in &imp.items {
+                        if let ImplItem::Const(c) = it {
+                            let bare = format!("{owner}::{}", c.name.name);
+                            let qualified_name = qualified(&module, &bare);
+                            self.constants
+                                .entry(qualified_name.clone())
+                                .or_insert_with(|| c.ty.clone());
+                            self.const_exprs
+                                .entry(qualified_name.clone())
+                                .or_insert_with(|| c.value.clone());
+                            self.assoc_consts
+                                .entry(qualified_name)
+                                .or_insert_with(|| c.value.clone());
+                            self.constants
+                                .entry(bare.clone())
+                                .or_insert_with(|| c.ty.clone());
+                            self.const_exprs
+                                .entry(bare.clone())
+                                .or_insert_with(|| c.value.clone());
+                            self.assoc_consts
+                                .entry(bare)
+                                .or_insert_with(|| c.value.clone());
+                        }
+                    }
+                }
+                ItemKind::Const(c) => {
+                    // A library module constant (D-115): registered beside the
+                    // types so an import (`use std::numeric::U64_MAX;`) and a
+                    // full path (`std::numeric::U64_MAX`) both resolve before
+                    // any splice, with the value substituted at lowering like
+                    // a module constant of the program itself (D-74).
+                    let qualified_name = qualified(&module, &c.name.name);
+                    self.constants
+                        .entry(qualified_name.clone())
+                        .or_insert_with(|| c.ty.clone());
+                    self.const_exprs
+                        .entry(qualified_name)
+                        .or_insert_with(|| c.value.clone());
+                    self.constants
+                        .entry(c.name.name.clone())
+                        .or_insert_with(|| c.ty.clone());
+                    self.const_exprs
+                        .entry(c.name.name.clone())
+                        .or_insert_with(|| c.value.clone());
+                }
                 _ => {}
             }
         }
@@ -1015,6 +1076,33 @@ impl TypeTable {
                                     )
                                 });
                             }
+                        }
+                        if let ImplItem::Const(c) = item {
+                            // An associated constant is named by its owner
+                            // type (`Duration::ZERO`), so it registers beside
+                            // the module constants under both spellings a use
+                            // site can produce: the declaring module's
+                            // qualified key and the bare `Owner::NAME` key a
+                            // path in another module resolves by. Without this
+                            // the name pass rejects the path outright and
+                            // libraries spell constants as accessor functions
+                            // (`Duration::zero()` — the deviation `std::time`
+                            // carried for exactly this hole).
+                            let bare = format!("{owner}::{}", c.name.name);
+                            let qualified_name = qualified(module, &bare);
+                            self.constants.insert(qualified_name.clone(), c.ty.clone());
+                            self.const_exprs
+                                .insert(qualified_name.clone(), c.value.clone());
+                            self.assoc_consts.insert(qualified_name, c.value.clone());
+                            self.constants
+                                .entry(bare.clone())
+                                .or_insert_with(|| c.ty.clone());
+                            self.const_exprs
+                                .entry(bare.clone())
+                                .or_insert_with(|| c.value.clone());
+                            self.assoc_consts
+                                .entry(bare)
+                                .or_insert_with(|| c.value.clone());
                         }
                     }
                 }
@@ -1373,6 +1461,24 @@ impl TypeTable {
         self.constants
             .get(&qualified(module, &path.text()))
             .or_else(|| self.constants.get(&path.text()))
+    }
+
+    /// The declared value of the associated constant a path names
+    /// (`Duration::ZERO`), if the owner type declares one. Resolution
+    /// follows `constant`: the use site's qualified spelling first, then
+    /// the path as written (the bare `Owner::NAME` key).
+    pub fn assoc_const(&self, module: &[String], path: &Path) -> Option<&Expr> {
+        let text = path.text();
+        self.assoc_consts
+            .get(&qualified(module, &text))
+            .or_else(|| self.assoc_consts.get(&text))
+    }
+
+    /// Evaluate a constant's declared value to an integer, for a use site
+    /// that needs the number (an associated constant in a contract or an
+    /// index), at the same depth limit `const_value` applies.
+    pub fn eval_const_expr(&self, expr: &Expr, module: &[String]) -> Option<i128> {
+        self.eval_const(expr, module, 32)
     }
 
     /// Resolve core/std signatures from the actual library files, rather than
@@ -1819,6 +1925,34 @@ fn standard_type_items() -> Vec<(Vec<String>, Item)> {
             include_str!("../../../stdlib/std/fmt.lat"),
         ),
         (
+            vec!["core".to_string(), "numeric".to_string()],
+            include_str!("../../../stdlib/core/numeric.lat"),
+        ),
+        (
+            vec!["core".to_string(), "option".to_string()],
+            include_str!("../../../stdlib/core/option.lat"),
+        ),
+        (
+            vec!["core".to_string(), "result".to_string()],
+            include_str!("../../../stdlib/core/result.lat"),
+        ),
+        (
+            vec!["core".to_string(), "traits".to_string()],
+            include_str!("../../../stdlib/core/traits.lat"),
+        ),
+        (
+            vec!["std".to_string(), "numeric".to_string()],
+            include_str!("../../../stdlib/std/numeric.lat"),
+        ),
+        (
+            vec!["std".to_string(), "search".to_string()],
+            include_str!("../../../stdlib/std/search.lat"),
+        ),
+        (
+            vec!["std".to_string(), "sort".to_string()],
+            include_str!("../../../stdlib/std/sort.lat"),
+        ),
+        (
             vec!["std".to_string(), "ser".to_string()],
             include_str!("../../../stdlib/std/ser.lat"),
         ),
@@ -1875,7 +2009,16 @@ fn collect_standard_type_items(
                     collect_standard_type_items(inner, &child, out);
                 }
             }
-            ItemKind::Struct(_) | ItemKind::Enum(_) => out.push((module.to_vec(), item.clone())),
+            // `Impl` items travel so their associated constants (`Duration::ZERO`)
+            // merge into the constant tables beside the types: a path naming one
+            // must resolve before the splice lands the impl (see the merge arm
+            // in `build`), exactly as a type name resolves before its module
+            // is linked. Module constants travel the same way (D-115): a
+            // `pub const` of a library module resolves by import and by full
+            // path from the signature side, with its value substituted.
+            ItemKind::Struct(_) | ItemKind::Enum(_) | ItemKind::Impl(_) | ItemKind::Const(_) => {
+                out.push((module.to_vec(), item.clone()))
+            }
             _ => {}
         }
     }

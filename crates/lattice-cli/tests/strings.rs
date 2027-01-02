@@ -254,3 +254,37 @@ pub fn main() -> i64 {
 "#;
     assert_eq!(run("other", src), "7");
 }
+
+/// `String::as_bytes` is the byte view of the same buffer `as_str` borrows:
+/// a `&[u8]` a consumer can index under its own length guard, and the owner
+/// stays live and freeable afterwards (the view borrows, never consumes).
+/// Before this method existed the only view was `&str`, so byte-oriented
+/// consumers had to spell text to read bytes.
+#[test]
+fn a_string_borrows_its_bytes_without_being_consumed() {
+    let src = r#"
+pub fn sum_bytes(b: &[u8]) -> u64
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let n = b.len();
+  let mut acc = 0u64;
+  let mut i = 0u64;
+  while i < n {
+    acc = acc + (b[i] as u64);
+    i = i + 1u64;
+  }
+  acc
+}
+
+pub fn main() -> i64
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let s: own String = String::from_str("abc");
+  let total = sum_bytes(s.as_bytes());
+  let still = s.len();
+  s.free();
+  if total == 294u64 && still == 3u64 { 42i64 } else { -1i64 }
+}
+"#;
+    assert_eq!(run("bytes_borrow", src), "42");
+}

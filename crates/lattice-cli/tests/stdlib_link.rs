@@ -534,3 +534,60 @@ pub fn main() -> i64
         "VM and native must agree on the buffered streams"
     );
 }
+
+/// An associated constant resolves by path (`Owner::NAME`) and materialises
+/// its declared value at the use site: an integer one is the number itself,
+/// an aggregate one (`Duration::ZERO` — the SPEC spelling `std::time` used
+/// to fake with an accessor function, `E1004` before this resolution
+/// landed) is the value built, on both legs. The standard-library constant
+/// resolves from the signature side, before any splice lands the impl,
+/// because a value path records no call demand.
+#[test]
+fn an_associated_constant_materialises_at_the_use_site() {
+    let src = r#"use std::time::Duration;
+
+pub struct P { x: u64 }
+
+impl P {
+    const K: u64 = 5u64;
+}
+
+pub fn main() -> i64
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let k = P::K;
+  let z = Duration::ZERO;
+  let p = P { x: 37u64 };
+  let zn = match z.checked_as_nanos() { Some(n) => n, None => 99u64 };
+  if k == 5u64 && z.as_secs() == 0u64 && zn == 0u64 && p.x == 37u64 {
+    42i64
+  } else {
+    -1i64
+  }
+}
+"#;
+    assert_eq!(vm("assoc-const", src).1, "42", "VM leg");
+    assert_eq!(native("assoc-const", src), 42, "native leg");
+}
+
+/// D-115: a `pub const` of a library module resolves from a program by
+/// import and by full path, with its value substituted at lowering — the
+/// imported bare name and the qualified path are one integer, on both
+/// legs. Before the standard constant merge, both spellings were
+/// `E1004/UNKNOWN_NAME` and the library spelled the boundary as a literal
+/// at every site.
+#[test]
+fn a_library_module_constant_resolves_by_import_and_by_path() {
+    let src = r#"use std::numeric::U64_MAX;
+
+pub fn main() -> i64
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let a = U64_MAX;
+  let b = std::numeric::U64_MAX;
+  if a == b && a > 0u64 { 42i64 } else { -1i64 }
+}
+"#;
+    assert_eq!(vm("module-const", src).1, "42", "VM leg");
+    assert_eq!(native("module-const", src), 42, "native leg");
+}

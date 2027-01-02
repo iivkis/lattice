@@ -46,12 +46,11 @@ fn check(p: &Path) -> Output {
 }
 
 /// A whole program: the imports a caller writes, then a root that names
-/// `std::sim::fs::Mem`. The table is built once and given back with `drop_mem`,
+/// `std::sim::fs::Mem`. The table is built once and released with the derived `free`,
 /// because `Mem` owns its columns — a one-shot value, not a bag of copies.
 fn page_size(clause: &str, eff: &str, body: &str, table: &str) -> String {
     format!(
         "use std::sim::fs::Fs;
-use std::sim::fs::drop_mem;
 use std::sim::fs::file_of;
 use std::sim::fs::mem4;
 
@@ -61,7 +60,7 @@ pub fn main() -> u8
 {{
   let m = {table};
   let answer = {body};
-  drop_mem(m);
+  m.free();
   if answer {{ 0u8 }} else {{ 1u8 }}
 }}
 "
@@ -203,7 +202,6 @@ fn a_root_cannot_conjure_an_effect_it_has_no_value_for() {
     // the kind reaches it, provider-instantiated or not — so the refusal
     // is the ordinary `CAP_MISSING` on `touch` itself, at its declaration.
     let src = "use std::sim::fs::Fs;
-use std::sim::fs::drop_mem;
 use std::sim::fs::file;
 use std::sim::fs::mem4;
 
@@ -221,7 +219,7 @@ pub fn main() -> u8
     Result::Ok(_s) => true,
     _ => false,
   };
-  drop_mem(m);
+  m.free();
   if ok { 0u8 } else { 1u8 }
 }
 ";
@@ -254,8 +252,7 @@ fn a_copy_field_of_an_entry_reads_without_spending_the_entry() {
     // `E3001/DOUBLE_CONSUME`, which is why this provider's own code had to look
     // at the flag through a borrowed method receiver. A `Copy` element read
     // out of a column (`m.dirs.get(0)`) reads the same way through the aggregate.
-    let src = "use std::sim::fs::drop_mem;
-use std::sim::fs::file;
+    let src = "use std::sim::fs::file;
 use std::sim::fs::mem4;
 
 pub fn main() -> i64
@@ -275,7 +272,7 @@ pub fn main() -> i64
     Option::Some(b) => b,
     Option::None => true,
   };
-  drop_mem(m);
+  m.free();
   if d { 1 } else { if n == 50u64 && !slot_dir { 0 } else { 2 } }
 }
 ";
@@ -329,7 +326,6 @@ fn a_user_mem_does_not_shadow_the_standard_one() {
 }
 
 use std::sim::fs::Fs;
-use std::sim::fs::drop_mem;
 use std::sim::fs::file_of;
 use std::sim::fs::mem4;
 
@@ -350,7 +346,7 @@ pub fn main() -> u8
     Result::Ok(s) => s.size == 50u64,
     _ => false,
   };
-  drop_mem(m);
+  m.free();
   let u = user_size(inner::Mem { x: 7u64 });
   if ok && u == 7u64 { 0u8 } else { 1u8 }
 }
@@ -449,7 +445,6 @@ fn names_beyond_the_four_slots() {
     // name is still NotFound.
     let src = "use std::sim::fs::Fs;
 use std::sim::fs::dir;
-use std::sim::fs::drop_mem;
 use std::sim::fs::file_of;
 use std::sim::fs::mem;
 
@@ -481,7 +476,7 @@ pub fn main() -> i64
     _ => false,
   };
   let ok = s_e && b_f && isdir && gone;
-  drop_mem(m);
+  m.free();
   if ok { 42i64 } else { -1i64 }
 }
 ";

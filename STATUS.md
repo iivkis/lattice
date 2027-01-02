@@ -6,7 +6,7 @@
 История — `git log`, расхождения — [`DEVIATIONS.md`](DEVIATIONS.md), замеры —
 [`docs/BENCH.md`](docs/BENCH.md).
 
-Открытых расхождений со спекой — **60** записей (10 «не сделано», 43 «частично», 7 «осознанно») при 79 закрытых. Это покрытие функциональности, а не классы тихих ошибок
+Открытых расхождений со спекой — **60** записей (9 «не сделано», 43 «частично», 8 «осознанно») при 79 закрытых. Это покрытие функциональности, а не классы тихих ошибок
 исполнителей: известных расхождений трёх исполнителей (интерпретатор, машинный
 код, native) в дереве нет, и это утверждение проверяется, а не заявляется —
 `scripts/cross-check.sh`, `scripts/tri-check.sh` и `lat test --backend all`
@@ -35,7 +35,7 @@
 | `lat test --suite all` | **33/33** semantic suites: 67 проверок по 38 уникальным Cargo-target'ам, каждый target исполняется один раз (`acceptance.rs::distinct_targets`) |
 | `lat conformance --op-matrix all --fp-mode strict` | **14161/14161**, `native_checked = 14161` |
 | `lat conformance --op-matrix all --fp-mode fast` | **14623/14623**, `native_checked = 14623` |
-| `lat audit-repo` | **16 checks, 0 failed**: бюджеты LoC, запрет `unsafe` (одно объявленное исключение — `lattice-jit`, D-97), отсутствие внешних зависимостей и relaxation-флагов, константы формата (§2.4), `language-purity` (§0.1(5): четыре чистых крейта без слов потребителя), `corpus/min`, четыре проверки §12.4 и метрика `contract-vacuity` (**101 клауза в 13 файлах `stdlib`: `requires` 39/51 `true`, `ensures` 47/50 `true` — 85 % вакуумны**) |
+| `lat audit-repo` | **15 checks, 0 failed**: бюджеты LoC, запрет `unsafe` (одно объявленное исключение — `lattice-jit`, D-97), отсутствие внешних зависимостей и relaxation-флагов, константы формата (§2.4), `language-purity` (§0.1(5): четыре чистых крейта без слов потребителя), `corpus/min`, четыре проверки §12.4 и метрика `contract-vacuity` (**173 клаузы в 20 файлах `stdlib`: `requires` 75/87 `true`, `ensures` 83/86 `true` — 91 % вакуумны**) |
 | §12.4, библиотека (D-01.7) | у **46 из 52** функций есть `#[example]` (шесть заблокированы и названы в отчёте: `core::hash::sha256` — длина возвращённого `Arr[u8, 32]` не переживает вызов, `D-30`/`D-55`; `std::search`/`std::sort` — `D-30`), **47** примеров проходят `lat check` **и исполняются** до документированного ответа, у всех **52** объявлены `eff` и три измерения `cost`, **45** утверждений выведено, **7** функций помечены «не выводится» с причиной (в отчёте `audit-repo`) |
 | `scripts/native-check.sh` | **ok**, включая `vm == llvm` на строках, строковых буферах, `Vec`, `VecDeque`, `derived`-телах, `format!` и deque; `llvm-as` отсутствует (optional) |
 | `scripts/cross-check.sh` | **ok**: `lat test scripts/cross.lat --backend both` — 3/3 согласны, `tests/backend.rs` — 15 |

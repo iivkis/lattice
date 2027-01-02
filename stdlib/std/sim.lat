@@ -1,12 +1,14 @@
 //! `std::sim` — deterministic providers a test can name (SPEC §4.4, §12;
 //! `docs/TESTABILITY.md`).
 //!
-//! A capability in LATTICE is a *permission*: `eff(fs)` needs a reachable
-//! `&Cap[fs]`, and the token is minted by entry injection from the manifest, so
-//! the only reachable world is the real one. That is the right default and it is
-//! what makes `E3005/CAP_MISSING` a rejection rather than a request. It is also
-//! why a test today cannot answer "what does `page_size` do when the file says
-//! 50" without writing a file on the machine that runs it.
+//! A capability in LATTICE is an *instance of the kind's handler*
+//! (`docs/TESTABILITY.md` §2): `&Cap[fs]` is a borrow of the one object
+//! serving `fs` in this instantiation — by default the sealed sys token
+//! minted by entry injection, under a root's `provides(fs = …)` the
+//! provider value this module builds. Owning that borrow is the
+//! permission (`E3005/CAP_MISSING` when no borrow is reachable), so a
+//! test answers "what does `page_size` do when the file says 50" by
+//! naming a table that says 50, never by touching the machine.
 //!
 //! This module is the other half of the same idea: a *provider* a root can name
 //! instead of the OS table. Nothing here is a mock object and nothing is
@@ -33,10 +35,11 @@
 //! built through a constructor (`mem`, `fixed`, `seeded`) and, under a
 //! root's `provides(k = …)`, passed wherever `&Cap[k]` is declared — that
 //! elaboration is what makes the borrow check (`docs/TESTABILITY.md` §2);
-//! the table is four fields rather
-//! than an `Arr[Entry, 4]` because an executor cannot yet run an aggregate whose
-//! element holds a string constant; and `Mem` is a one-shot value (`own`), given
-//! back with `drop_mem`, because it owns the four vectors that hold the content.
+//! `Mem`'s rows are parallel columns rather than a vector of entries
+//! because a `Vec` of an aggregate holding a string constant does not
+//! run on the native leg yet (`E5006`, stated at the struct); and `Mem`
+//! is a one-shot value (`own`), released with the derived `free`,
+//! because it owns the vectors that hold the content.
 
 /// Deterministic time (§12.3 `std::time`): a clock a test can pin.
 pub mod clock {
@@ -535,7 +538,6 @@ pub fn main() -> i64
     /// answer that does not depend on the filesystem, the working directory, or
     /// the order tests run in.
     #[example(r#"use std::sim::fs::Fs;
-use std::sim::fs::drop_mem;
 use std::sim::fs::file;
 use std::sim::fs::mem4;
 
@@ -557,7 +559,7 @@ pub fn main() -> i64
     Result::Err(std::sim::fs::FsErr::Eof) => true,
     _ => false,
   };
-  drop_mem(m);
+  m.free();
   if last == 0u8 && past_the_end { 0 } else { 1 }
 }
 "#)]
@@ -602,42 +604,11 @@ pub fn main() -> i64
         pub dead: own Vec[bool],
     }
 
-    /// Give back a `Mem` table.
-    ///
-    /// `Mem` owns its columns, so it is a one-shot value: a caller that is done
-    /// with it releases it, and this is the name to call. It is a function
-    /// because a program cannot spell a library type — only the `provides` clause
-    /// can, and that is a type position, not an expression.
-    #[example(r#"use std::sim::fs::drop_mem;
-use std::sim::fs::file;
-use std::sim::fs::mem4;
-
-pub fn main() -> i64
-  eff() cost(time <= 32, work <= 32, mem <= 32)
-{
-  let m = mem4(
-    file("a.txt", 1u64),
-    file("b.txt", 2u64),
-    file("c.txt", 3u64),
-    file("d.txt", 4u64)
-  );
-  drop_mem(m);
-  0
-}
-"#)]
-    pub fn drop_mem(m: own Mem)
-        requires true
-        ensures true
-        eff() cost(time <= 8, work <= 8, mem = 0)
-    {
-        m.free();
-    }
 
     /// An empty `Mem` table: no rows yet. A program that wants a table of a
     /// size it does not know in advance starts here and adds entries with
     /// `add_entry`; `open_create` mints further rows as the program runs.
     #[example(r#"use std::sim::fs::Fs;
-use std::sim::fs::drop_mem;
 use std::sim::fs::mem;
 
 pub fn main() -> i64
@@ -649,7 +620,7 @@ pub fn main() -> i64
     Result::Ok(_) => false,
     _ => true,
   };
-  drop_mem(m);
+  m.free();
   if missing { 0 } else { 1 }
 }
 "#)]
@@ -670,7 +641,6 @@ pub fn main() -> i64
     /// only in the `provides` clause, which is a type position. For a table
     /// of any other size, start from `mem()` and `add_entry`.
     #[example(r#"use std::sim::fs::Fs;
-use std::sim::fs::drop_mem;
 use std::sim::fs::file_of;
 use std::sim::fs::mem4;
 
@@ -688,7 +658,7 @@ pub fn main() -> i64
     Result::Ok(s) => s.size,
     _ => 0u64,
   };
-  drop_mem(m);
+  m.free();
   if size == 50u64 { 0 } else { 1 }
 }
 "#)]
@@ -1538,14 +1508,13 @@ pub fn main() -> i64
 
     /// An empty `TmpDir`: a table with no rows and the name counter at
     /// zero.
-    #[example(r#"use std::sim::fs::drop_tmpdir;
-use std::sim::fs::tmpdir;
+    #[example(r#"use std::sim::fs::tmpdir;
 
 pub fn main() -> i64
   eff() cost(time <= 64, work <= 64, mem <= 32)
 {
   let d = tmpdir();
-  drop_tmpdir(d);
+  d.free();
   0
 }
 "#)]
@@ -1557,29 +1526,6 @@ pub fn main() -> i64
         TmpDir { inner: mem(), counter: 0u64 }
     }
 
-    /// Give back a `TmpDir` table.
-    ///
-    /// Like `Mem`, a `TmpDir` owns its columns, so it is a one-shot value:
-    /// a caller that is done with it releases it, and this is the name to
-    /// call.
-    #[example(r#"use std::sim::fs::drop_tmpdir;
-use std::sim::fs::tmpdir;
-
-pub fn main() -> i64
-  eff() cost(time <= 64, work <= 64, mem <= 32)
-{
-  let d = tmpdir();
-  drop_tmpdir(d);
-  0
-}
-"#)]
-    pub fn drop_tmpdir(d: own TmpDir)
-        requires true
-        ensures true
-        eff() cost(time <= 8, work <= 8, mem = 0)
-    {
-        d.free();
-    }
 
     impl Fs for TmpDir {
         fn stat(&self, path: &str) -> StatResult
@@ -2056,7 +2002,7 @@ pub mod net {
     /// does; and nothing blocks (see the module note).
     ///
     /// No `#[example]` on the type: the executing forms are the
-    /// `loopback()`/`drop_loopback()` examples below and the
+    /// `loopback()` examples below and the
     /// `bind_execution` regressions over `std::net`.
     #[derive(Free)]
     pub struct Loopback {
@@ -2088,7 +2034,6 @@ pub mod net {
 
     /// An empty datagram network: no sockets bound, nothing in flight.
     #[example(r#"use std::sim::net::Net;
-use std::sim::net::drop_loopback;
 use std::sim::net::loopback;
 
 pub fn main() -> i64
@@ -2097,7 +2042,7 @@ pub fn main() -> i64
 {
   let mut l = loopback();
   let fd = l.udp_bind(2130706433u32, 8080u16);
-  drop_loopback(l);
+  l.free();
   if fd == 0i32 { 0 } else { 1 }
 }"#)]
     pub fn loopback() -> Loopback
@@ -2113,24 +2058,6 @@ pub fn main() -> i64
         }
     }
 
-    /// Give back a `Loopback` network.
-    #[example(r#"use std::sim::net::drop_loopback;
-use std::sim::net::loopback;
-
-pub fn main() -> i64
-  eff() cost(time <= 64, work <= 64, mem <= 32)
-{
-  let l = loopback();
-  drop_loopback(l);
-  0
-}"#)]
-    pub fn drop_loopback(l: own Loopback)
-        requires true
-        ensures true
-        eff() cost(time <= 8, work <= 8, mem = 0)
-    {
-        l.free();
-    }
 
     /// The row operations the trait methods and the test-facing queries
     /// are written in terms of (the `Mem` pattern: helpers on the type,

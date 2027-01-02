@@ -42,9 +42,11 @@ pub mod clock {
     ///
     /// The seam a provider substitutes: `std::sim::clock::Fixed` answers
     /// the same trait question with a pinned number. A failed read answers
-    /// `0` — the monotonic origin — rather than trapping: the value is a
-    /// duration, and `0` is a duration a caller can reason about, while a
-    /// trap would make every time read a fallible operation.
+    /// `u64::MAX` — a reading no monotonic clock gives (it would take 584
+    /// years of uptime), so a failure poisons every duration computed from
+    /// it instead of masquerading as the plausible origin `0` (D-132).
+    /// With a valid clock id the read cannot fail in practice; if it ever
+    /// did, the answer must be loud, not soothing.
     // No `#[example]`: calling this function splices the bind block above,
     // and a bind boundary that has not passed the header preflight is
     // refused under default-options analysis (E5003) — the audit's headless
@@ -60,14 +62,15 @@ pub mod clock {
         if rc == 0i32 {
             (ts.tv_sec as u64) * 1_000_000_000u64 + (ts.tv_nsec as u64)
         } else {
-            0u64
+            18446744073709551615u64
         }
     }
 
     /// The wall clock (`CLOCK_REALTIME`): whole seconds since the epoch and
     /// the nanosecond remainder, as one read — the pair `std::time::SystemTime`
     /// is built from, so the two halves can never disagree. A failed read
-    /// answers the epoch `(0, 0)`, for the same reason `now_nanos` answers `0`.
+    /// answers the maximal pair, for the same reason `now_nanos` answers
+    /// `u64::MAX` (D-132): failure poisons, it does not soothe.
     // No `#[example]` for the reason `now_nanos` carries above.
     pub fn wall_clock(cap: &Cap[clock]) -> (i64, u64)
         requires true
@@ -76,7 +79,11 @@ pub mod clock {
     {
         let mut ts = Timespec { tv_sec: 0i64, tv_nsec: 0i64 };
         let rc = clock_gettime(0i32, &mut ts);
-        if rc == 0i32 { (ts.tv_sec, ts.tv_nsec as u64) } else { (0i64, 0u64) }
+        if rc == 0i32 {
+            (ts.tv_sec, ts.tv_nsec as u64)
+        } else {
+            (9223372036854775807i64, 18446744073709551615u64)
+        }
     }
 
     /// Whole seconds on the monotonic clock, or `-1` when the read failed.
@@ -405,11 +412,20 @@ pub mod fs {
     /// How many entries sit directly in the directory `path`
     /// (`.`/`..` excluded), or `-1` when the directory cannot be
     /// opened. The stream is walked once and closed either way.
+    ///
+    /// The `19` in `ent + 19` below (and at the other two `memcpy`
+    /// sites in this module) is the offset of `d_name` in the host
+    /// `struct dirent`: `ino` 8 + `off` 8 + `reclen` 2 + `type` 1, on
+    /// the Linux x86_64 ABI this build targets — the same class of
+    /// host constant as `AF_INET`/`SOCK_DGRAM` in the `net` module.
+    /// It is stated here, once, rather than derived per site, because
+    /// a pointer-returning bind cannot spell the field yet; if the
+    /// target ABI changes, this offset is the one place that lies.
     // No `#[example]` for the reason `clock::now_nanos` carries.
     pub fn dir_count(cap: &mut Cap[fs], path: &str) -> i32
         requires true
         ensures true
-        eff(fs) cost(time <= 4096, work <= 4096, mem <= 64)
+        eff(fs) cost(time <= 1000000, work <= 1000000, mem <= 64)
     {
         let dir: u64 = opendir(path);
         if dir == 0u64 {

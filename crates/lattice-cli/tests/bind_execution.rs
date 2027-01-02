@@ -944,7 +944,6 @@ use std::fs::close;
 use std::fs::exists;
 use std::fs::OpenErr;
 use std::fs::SeekFrom;
-use std::sim::fs::drop_mem;
 use std::sim::fs::file_of;
 use std::sim::fs::mem4;
 
@@ -960,7 +959,7 @@ pub fn main() -> i64
     );
     let mut f: own File = match File::open("a.txt", &mut m) {
         Ok(f0) => f0,
-        Err(OpenErr::Failed) => { drop_mem(m); return -11i64; }
+        Err(OpenErr::Failed) => { m.free(); return -11i64; }
     };
     let mut total: u64 = 0u64;
     match f.read_to_end(&mut m) {
@@ -997,7 +996,7 @@ pub fn main() -> i64
     let nex = exists("missing.txt", &mut m);
     let mut w: own File = match File::create("a.txt", &mut m) {
         Ok(f0) => f0,
-        Err(OpenErr::Failed) => { drop_mem(m); return -12i64; }
+        Err(OpenErr::Failed) => { m.free(); return -12i64; }
     };
     let mut src: own ByteBuf[4] = ByteBuf::new();
     match src.try_push(88u8) { Ok(_) => {} Err(_) => {} }
@@ -1021,7 +1020,7 @@ pub fn main() -> i64
         }
         Err(_) => { rlen = 98u64; }
     }
-    drop_mem(m);
+    m.free();
     if total == 4u64 && nr == 3u64 && ex && !nex && wok && rlen == 2u64 { 42i64 } else { -13i64 }
 }
 "#,
@@ -1091,7 +1090,6 @@ use std::fs::close;
 use std::fs::exists;
 use std::fs::OpenErr;
 use std::fs::SeekFrom;
-use std::sim::fs::drop_mem;
 use std::sim::fs::file_of;
 use std::sim::fs::mem4;
 
@@ -1108,7 +1106,7 @@ pub fn main() -> i64
   let mut verdict: i64 = 42i64;
   let mut w: own File = match File::create("new.txt", &mut m) {
     Ok(f0) => f0,
-    Err(OpenErr::Failed) => { drop_mem(m); return -11i64; }
+    Err(OpenErr::Failed) => { m.free(); return -11i64; }
   };
   let mut src: own ByteBuf[8] = ByteBuf::new();
   match src.try_push(65u8) { Ok(_) => {} Err(_) => {} }
@@ -1146,7 +1144,7 @@ pub fn main() -> i64
     Err(_) => { if verdict == 42i64 { verdict = -20i64; } }
   }
   if verdict == 42i64 && exists("nope.txt", &mut m) { verdict = -21i64; }
-  drop_mem(m);
+  m.free();
   verdict
 }"#,
     );
@@ -1210,7 +1208,6 @@ fn fs_tmpdir_executes_over_sim_provider() {
 use std::fs::close;
 use std::fs::exists;
 use std::fs::OpenErr;
-use std::sim::fs::drop_tmpdir;
 use std::sim::fs::tmpdir;
 
 pub fn main() -> i64
@@ -1224,7 +1221,7 @@ pub fn main() -> i64
   if n1.len() != 4u64 || n2.len() != 4u64 { verdict = -11i64; }
   let mut w: own File = match File::create(n1.as_str(), &mut d) {
     Ok(f0) => f0,
-    Err(OpenErr::Failed) => { n1.free(); n2.free(); drop_tmpdir(d); return -12i64; }
+    Err(OpenErr::Failed) => { n1.free(); n2.free(); d.free(); return -12i64; }
   };
   let mut src: own ByteBuf[4] = ByteBuf::new();
   match src.try_push(104u8) { Ok(_) => {} Err(_) => {} }
@@ -1253,7 +1250,7 @@ pub fn main() -> i64
     }
   }
   let ne = n1 != n2;
-  drop_tmpdir(d);
+  d.free();
   if verdict == 42i64 && ne { 42i64 } else { verdict }
 }"#,
     );
@@ -1946,7 +1943,6 @@ fn per_root_instantiations_of_different_kinds_run_side_by_side() {
 use std::sim::clock::fixed;
 use std::fs::File;
 use std::fs::close;
-use std::sim::fs::drop_mem;
 use std::sim::fs::file_of;
 use std::sim::fs::mem4;
 
@@ -1984,7 +1980,7 @@ pub fn sim_fs() -> bool
   );
   let mut f: own File = match File::open("a.txt", &mut m) {
     Ok(f0) => f0,
-    Err(_) => { drop_mem(m); return false; }
+    Err(_) => { m.free(); return false; }
   };
   let mut ok = false;
   match f.read_to_end(&mut m) {
@@ -1995,7 +1991,7 @@ pub fn sim_fs() -> bool
     Ok(_) => {}
     Err(_) => { ok = false; }
   }
-  drop_mem(m);
+  m.free();
   ok
 }
 "#,
@@ -2041,10 +2037,8 @@ use std::fs::rename;
 use std::fs::exists;
 use std::fs::write;
 use std::fs::PathBuf;
-use std::fs::drop_path_buf;
 use std::fs::Metadata;
 use std::sim::fs::Fs;
-use std::sim::fs::drop_mem;
 
 pub fn main() -> i64
   provides(fs = std::sim::fs::Mem)
@@ -2100,12 +2094,12 @@ pub fn main() -> i64
   let empty = PathBuf::from_str("");
   let ej = empty.join("rel.txt");
   if ej.as_str().len() != 7u64 { verdict = -16i64; }
-  drop_path_buf(p);
-  drop_path_buf(j);
-  drop_path_buf(rooted);
-  drop_path_buf(empty);
-  drop_path_buf(ej);
-  drop_mem(cap);
+  p.free();
+  j.free();
+  rooted.free();
+  empty.free();
+  ej.free();
+  cap.free();
   verdict
 }"#,
     );
@@ -2419,7 +2413,6 @@ use std::net::IoErr;
 use std::net::Ipv4Addr;
 use std::net::SockAddr;
 use std::net::UdpSocket;
-use std::sim::net::drop_loopback;
 use std::sim::net::loopback;
 
 fn addr(port: u16) -> SockAddr
@@ -2440,14 +2433,14 @@ pub fn main() -> i64
   match hello.try_push(10u8) { Ok(_) => {} Err(_) => {} }
   let mut a: own UdpSocket = match UdpSocket::bind(addr(9101u16), &mut cap) {
     Ok(s) => s,
-    Err(_) => { hello.free(); drop_loopback(cap); return -1i64; }
+    Err(_) => { hello.free(); cap.free(); return -1i64; }
   };
   let mut b: own UdpSocket = match UdpSocket::bind(addr(9102u16), &mut cap) {
     Ok(s) => s,
     Err(_) => {
       match close(a, &mut cap) { Ok(_) => {} Err(_) => {} }
       hello.free();
-      drop_loopback(cap);
+      cap.free();
       return -2i64;
     }
   };
@@ -2504,7 +2497,7 @@ pub fn main() -> i64
       match close(b, &mut cap) { Ok(_) => {} Err(_) => {} }
       buf.free();
       hello.free();
-      drop_loopback(cap);
+      cap.free();
       return -21i64;
     }
   };
@@ -2542,7 +2535,7 @@ pub fn main() -> i64
     Ok(_) => {}
     Err(_) => { verdict = -32i64; }
   }
-  drop_loopback(cap);
+  cap.free();
   buf.free();
   hello.free();
   verdict
@@ -2745,7 +2738,6 @@ fn fs_read_to_string_executes_over_sim_provider() {
     package(
         &dir,
         r#"use std::fs::IoErr;
-use std::sim::fs::drop_mem;
 use std::sim::fs::file_of;
 use std::sim::fs::mem4;
 
@@ -2779,7 +2771,7 @@ pub fn main() -> i64
         Err(IoErr::Failed) => { score = score + 4i64; }
         Err(_) => {}
     }
-    drop_mem(m);
+    m.free();
     if score == 7i64 { 42i64 } else { score }
 }
 "#,
@@ -2916,11 +2908,9 @@ fn fs_create_dir_all_executes_over_sim_provider() {
         r#"use std::fs::IoErr;
 use std::fs::PathBuf;
 use std::fs::create_dir_all;
-use std::fs::drop_path_buf;
 use std::fs::metadata;
 use std::fs::read;
 use std::fs::write;
-use std::sim::fs::drop_mem;
 
 pub fn main() -> i64
   provides(fs = std::sim::fs::Mem)
@@ -2996,7 +2986,7 @@ pub fn main() -> i64
       if sv.len() == 1u64 {
         if sv[0u64] != 97u8 { verdict = -14i64; }
       } else { verdict = -14i64; }
-      drop_path_buf(parb);
+      parb.free();
     }
     Option::None => { verdict = -14i64; }
   }
@@ -3022,16 +3012,16 @@ pub fn main() -> i64
     }
     Option::None => { verdict = -16i64; }
   }
-  drop_path_buf(pb);
+  pb.free();
   let solo = PathBuf::from_str("solo");
   match solo.parent() {
     Option::Some(parb) => {
       if parb.as_str().len() != 0u64 { verdict = -17i64; }
-      drop_path_buf(parb);
+      parb.free();
     }
     Option::None => { verdict = -17i64; }
   }
-  drop_path_buf(solo);
+  solo.free();
   let hid = PathBuf::from_str(".gitignore");
   match hid.extension() {
     Option::Some(s) => { verdict = -18i64; s.free(); }
@@ -3040,21 +3030,21 @@ pub fn main() -> i64
   match hid.parent() {
     Option::Some(parb) => {
       if parb.as_str().len() != 0u64 { verdict = -19i64; }
-      drop_path_buf(parb);
+      parb.free();
     }
     Option::None => { verdict = -19i64; }
   }
-  drop_path_buf(hid);
+  hid.free();
   let root = PathBuf::from_str("/");
   match root.parent() {
-    Option::Some(parb) => { verdict = -20i64; drop_path_buf(parb); }
+    Option::Some(parb) => { verdict = -20i64; parb.free(); }
     Option::None => {}
   }
   match root.file_name() {
     Option::Some(s) => { verdict = -21i64; s.free(); }
     Option::None => {}
   }
-  drop_path_buf(root);
+  root.free();
   let dot = PathBuf::from_str(".");
   match dot.file_name() {
     Option::Some(s) => { verdict = -22i64; s.free(); }
@@ -3063,12 +3053,12 @@ pub fn main() -> i64
   match dot.parent() {
     Option::Some(parb) => {
       if parb.as_str().len() != 0u64 { verdict = -23i64; }
-      drop_path_buf(parb);
+      parb.free();
     }
     Option::None => { verdict = -23i64; }
   }
-  drop_path_buf(dot);
-  drop_mem(cap);
+  dot.free();
+  cap.free();
   verdict
 }"#,
     );
@@ -3131,7 +3121,6 @@ fn fs_create_dir_all_executes_over_sys() {
     let source = r#"use std::fs::IoErr;
 use std::fs::PathBuf;
 use std::fs::create_dir_all;
-use std::fs::drop_path_buf;
 use std::fs::metadata;
 use std::fs::read;
 use std::fs::write;
@@ -3205,7 +3194,7 @@ pub fn main(cap: &mut Cap[fs]) -> i64
     }
     Option::None => { verdict = -12i64; }
   }
-  drop_path_buf(pb);
+  pb.free();
   verdict
 }"#;
     package(&dir, &source.replace("__DIR__", &base));
@@ -3250,7 +3239,6 @@ use std::fs::create_dir_all;
 use std::fs::read_dir;
 use std::fs::PathBuf;
 use std::fs::write;
-use std::sim::fs::drop_mem;
 
 pub fn main() -> i64
   provides(fs = std::sim::fs::Mem)
@@ -3405,7 +3393,7 @@ pub fn main() -> i64
     }
     Err(_) => { verdict = -19i64; }
   }
-  drop_mem(cap);
+  cap.free();
   verdict
 }"#,
     );

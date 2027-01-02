@@ -7,7 +7,10 @@
 //! `&mut Cap[stdio]` borrow, so this surface is written once for both
 //! instantiations (D-119 step 2): the sealed sys handler
 //! (`std::sys::stdio`) answers in the default one, a provider
-//! (`std::sim::stdio::Sink` today) under `provides(stdio = …)`.
+//! (`std::sim::stdio::Capture`/`Sink`) under `provides(stdio = …)`.
+//! The `print!` family follows the same door (D-119, 2027-01-02): with
+//! an elaborated provider value in scope the macros lower to its
+//! `write_to`, and only the sys instantiation takes the builtin write.
 //!
 //! Measured deviations from the SPEC text, forced by what the sys
 //! layer can cross today and value-preserving:

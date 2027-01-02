@@ -10313,10 +10313,22 @@ impl<'a> Lowerer<'a> {
                     // An integer constant is its value, everywhere: a symbol here
                     // would leave `ret` opaque to the solver, so `requires x <= M`
                     // would say nothing about the number `M` stands for (D-74).
-                    if path.segments.len() == 1 {
-                        if let Some(value) = self.table.const_value(&self.module, path) {
+                    // The substitution is by path, not by segment count: a library
+                    // module constant named by its full path (`std::numeric::U64_MAX`,
+                    // D-115) is the same integer as the imported bare name, and a
+                    // symbolic literal for it would compare unequal to its own value.
+                    if let Some(value) = self.table.const_value(&self.module, path) {
+                        return Ok(Typed::lit(LitVal::Int(value), ty.clone()));
+                    }
+                    if let Some(expr) = self.table.assoc_const(&self.module, path).cloned() {
+                        if let Some(value) = self.table.eval_const_expr(&expr, &self.module) {
                             return Ok(Typed::lit(LitVal::Int(value), ty.clone()));
                         }
+                        // An aggregate associated constant (`Duration::ZERO`)
+                        // has no backend-buildable symbol literal: materialise
+                        // its declared value at the use site, exactly as if
+                        // the use site had written the literal itself.
+                        return self.lower_expr(&expr);
                     }
                     return Ok(Typed {
                         op: Operand::Lit(LitVal::Sym(path.text())),
@@ -15846,6 +15858,12 @@ impl<'a> Lowerer<'a> {
             return Ok(None);
         }
         let str_ref = || borrowed_type(path_type("str", span), span);
+        let bytes_ref = || {
+            borrowed_type(
+                Type::new(TypeKind::Slice(Box::new(path_type("u8", span))), span),
+                span,
+            )
+        };
         let mut builtin = |target: &str, operands: Vec<u32>, ty: Type| {
             let value = self.emit(
                 Op::Call {
@@ -15902,6 +15920,11 @@ impl<'a> Lowerer<'a> {
                 }
             }
             "as_str" => builtin("__lat_str_as_str", vec![ops[0]], str_ref()),
+            // The byte view of the same buffer `as_str` borrows: one runtime
+            // answer, two types — the kind of the view is the caller's choice
+            // (`&str` is text, `&[u8]` is bytes), and erasure carries both as
+            // the same pointer+length pair.
+            "as_bytes" => builtin("__lat_str_as_str", vec![ops[0]], bytes_ref()),
             "push_str" => {
                 if ops.len() != 2 {
                     return Err(Diagnostic::new(
@@ -18537,8 +18560,10 @@ impl<'a> Lowerer<'a> {
                 .receiver_type(recv)
                 .is_some_and(|ty| head_name(&ty) == "Box");
         let string_borrow = string_borrow || vector_borrow || buffer_borrow || box_borrow;
-        let intrinsic_borrow =
-            matches!(name, "len" | "is_some" | "is_none" | "as_str" | "cmp") || string_borrow;
+        let intrinsic_borrow = matches!(
+            name,
+            "len" | "is_some" | "is_none" | "as_str" | "as_bytes" | "cmp"
+        ) || string_borrow;
         let borrows = preliminary.as_ref().is_some_and(|s| s.borrows_self()) || intrinsic_borrow;
         let r = if let Some(r) = prelowered {
             r
@@ -18625,6 +18650,7 @@ impl<'a> Lowerer<'a> {
                     | "is_some"
                     | "is_none"
                     | "as_str"
+                    | "as_bytes"
                     | "cmp"
             );
         if sig.is_none()

@@ -1,8 +1,17 @@
 //! `std::ser` — deterministic JSON and binary data formats.
 //!
 //! The public functions are typed wrappers around the compiler's bounded
-//! traversal builtin.  The empty schema is a placeholder filled from the
-//! instantiated call; it is not an opaque runtime format.
+//! traversal builtin.  The empty schema is filled from the instantiated
+//! call by lowering (`lower_derived_call`): the schema is a function of
+//! the type, never of the value, so the wrapper is exact, not opaque.
+//!
+//! Costs are stated the way the rest of `std` states data-dependent ones.
+//! Serialisation walks the value, whose size the cost language cannot
+//! name from `&T`, so the `to_*` wrappers declare the house ceiling
+//! (`1_000_000`) — a budget a caller must explicitly carry, never the
+//! `(1, 1, 0)` fiction of a traversal that allocates its result.
+//! Deserialisation scales with the input it consumes, which the language
+//! can name: `64 * (len + 1)` per component, the `fill` shape.
 
 pub mod json {
     pub enum JsonError {
@@ -16,7 +25,7 @@ pub mod json {
 pub struct Point { x: u64, y: u64 }
 
 pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 32, work <= 32, mem <= 128)
+  eff(stdio) cost(time <= 1000000, work <= 1000000, mem <= 1000000)
 {
   let p = Point { x: 1u64, y: 2u64 };
   match to_json(&p) {
@@ -31,7 +40,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
 "#)]
 
     pub fn to_json[T: Serialize](value: &T) -> Result[own String, JsonError]
-        eff() cost(time <= 1, work <= 1, mem = 0)
+        eff() cost(time <= 1000000, work <= 1000000, mem <= 1000000)
     {
         __lat_derive_to_json(value, "")
     }
@@ -42,7 +51,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
 pub struct Point { x: u64, y: u64 }
 
 pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 32, work <= 32, mem <= 128)
+  eff(stdio) cost(time <= 512, work <= 512, mem <= 512)
 {
   let r: Result[own Point, JsonError] = from_json("{}");
   match r {
@@ -53,7 +62,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
 "#)]
 
     pub fn from_json[T: Deserialize](input: &str) -> Result[own T, JsonError]
-        eff() cost(time <= 1, work <= 1, mem = 0)
+        eff() cost(time <= 64 * (input.len() + 1), work <= 64 * (input.len() + 1), mem <= 64 * (input.len() + 1))
     {
         __lat_derive_from_json(input, "")
     }
@@ -71,7 +80,7 @@ pub mod binary {
 pub struct Point { x: u64, y: u64 }
 
 pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 32, work <= 32, mem <= 128)
+  eff(stdio) cost(time <= 1000000, work <= 1000000, mem <= 1000000)
 {
   let p = Point { x: 1u64, y: 2u64 };
   let bytes = match to_bytes(&p) {
@@ -85,7 +94,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
 "#)]
 
     pub fn to_bytes[T: Serialize](value: &T) -> Result[own Vec[u8], BinaryError]
-        eff() cost(time <= 1, work <= 1, mem = 0)
+        eff() cost(time <= 1000000, work <= 1000000, mem <= 1000000)
     {
         __lat_derive_to_bytes(value, "")
     }
@@ -96,7 +105,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
 pub struct Point { x: u64, y: u64 }
 
 pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 64, work <= 64, mem <= 256)
+  eff(stdio) cost(time <= 512, work <= 512, mem <= 512)
 {
   let raw: Arr[u8, 2] = [0u8, 0u8];
   let input = &raw[0u64..2u64];
@@ -109,7 +118,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
 "#)]
 
     pub fn from_bytes[T: Deserialize](input: &[u8]) -> Result[own T, BinaryError]
-        eff() cost(time <= 1, work <= 1, mem = 0)
+        eff() cost(time <= 64 * (input.len() + 1), work <= 64 * (input.len() + 1), mem <= 64 * (input.len() + 1))
     {
         __lat_derive_from_bytes(input, "")
     }
