@@ -721,7 +721,16 @@ impl Parser {
     fn parse_path(&mut self) -> Option<Path> {
         let start = self.cur().span;
         let mut segments = Vec::new();
-        segments.push(self.ident()?);
+        // `str` is a keyword (the text type), but as a path head it names
+        // the type's own associated functions (`str::from_utf8(..)`):
+        // accept it as the first segment so those paths parse as paths.
+        if self.at_kw("str") {
+            let sp = self.cur().span;
+            self.bump();
+            segments.push(Ident::new("str", sp));
+        } else {
+            segments.push(self.ident()?);
+        }
         while self.at(Punct::ColonColon) && matches!(&self.nth(1).kind, TokenKind::Ident(_)) {
             self.bump();
             segments.push(self.ident()?);
@@ -2466,6 +2475,9 @@ impl Parser {
                 }
                 self.diags.truncate(dlen);
                 self.pos = save;
+                self.parse_path_expr()
+            }
+            TokenKind::Kw("str") if matches!(self.nth(1).kind, TokenKind::P(Punct::ColonColon)) => {
                 self.parse_path_expr()
             }
             TokenKind::Ident(_) => {

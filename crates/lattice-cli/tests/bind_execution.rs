@@ -726,6 +726,7 @@ pub fn main(cap: &mut Cap[fs]) -> i64 eff(fs) cost(time <= 4000000, work <= 4000
         Ok(n) => { nw = n; }
         Err(IoErr::Failed) => { nw = 0u64; }
         Err(IoErr::UnexpectedEof) => { nw = 0u64; }
+        Err(IoErr::InvalidData) => { nw = 0u64; }
     }
     src.free();
     let mut synced: bool = false;
@@ -733,6 +734,7 @@ pub fn main(cap: &mut Cap[fs]) -> i64 eff(fs) cost(time <= 4000000, work <= 4000
         Ok(_) => { synced = true; }
         Err(IoErr::Failed) => { synced = false; }
         Err(IoErr::UnexpectedEof) => { synced = false; }
+        Err(IoErr::InvalidData) => { synced = false; }
     }
     let mut closed: bool = false;
     let cres = close(w, cap);
@@ -740,6 +742,7 @@ pub fn main(cap: &mut Cap[fs]) -> i64 eff(fs) cost(time <= 4000000, work <= 4000
         Ok(_) => { closed = true; }
         Err(IoErr::Failed) => { closed = false; }
         Err(IoErr::UnexpectedEof) => { closed = false; }
+        Err(IoErr::InvalidData) => { closed = false; }
     }
     if nw != 5u64 || !synced || !closed {
         return -4i64;
@@ -759,12 +762,14 @@ pub fn main(cap: &mut Cap[fs]) -> i64 eff(fs) cost(time <= 4000000, work <= 4000
         Ok(n) => { nr = n; }
         Err(IoErr::Failed) => { nr = 0u64; }
         Err(IoErr::UnexpectedEof) => { nr = 0u64; }
+        Err(IoErr::InvalidData) => { nr = 0u64; }
     }
     let mut pos: u64 = 0u64;
     match r.seek(SeekFrom::Current(0i64), cap) {
         Ok(p) => { pos = p; }
         Err(IoErr::Failed) => { pos = 0u64; }
         Err(IoErr::UnexpectedEof) => { pos = 0u64; }
+        Err(IoErr::InvalidData) => { pos = 0u64; }
     }
     let view = dst.as_bytes();
     let b0: u8 = if view.len() > 0u64 { view[0u64] } else { 0u8 };
@@ -783,6 +788,7 @@ pub fn main(cap: &mut Cap[fs]) -> i64 eff(fs) cost(time <= 4000000, work <= 4000
         }
         Err(IoErr::Failed) => { tail_len = 0u64; }
         Err(IoErr::UnexpectedEof) => { tail_len = 0u64; }
+        Err(IoErr::InvalidData) => { tail_len = 0u64; }
     }
     dst.free();
     let mut closed2: bool = false;
@@ -791,6 +797,7 @@ pub fn main(cap: &mut Cap[fs]) -> i64 eff(fs) cost(time <= 4000000, work <= 4000
         Ok(_) => { closed2 = true; }
         Err(IoErr::Failed) => { closed2 = false; }
         Err(IoErr::UnexpectedEof) => { closed2 = false; }
+        Err(IoErr::InvalidData) => { closed2 = false; }
     }
     let mut hb: own ByteBuf[4] = ByteBuf::new();
     match hb.try_push(90u8) { Ok(_) => {} Err(_) => {} }
@@ -801,6 +808,7 @@ pub fn main(cap: &mut Cap[fs]) -> i64 eff(fs) cost(time <= 4000000, work <= 4000
         Ok(_) => { wrok = true; }
         Err(IoErr::Failed) => { wrok = false; }
         Err(IoErr::UnexpectedEof) => { wrok = false; }
+        Err(IoErr::InvalidData) => { wrok = false; }
     }
     hb.free();
     let mut hlen: u64 = 0u64;
@@ -815,6 +823,7 @@ pub fn main(cap: &mut Cap[fs]) -> i64 eff(fs) cost(time <= 4000000, work <= 4000
         }
         Err(IoErr::Failed) => { hlen = 0u64; }
         Err(IoErr::UnexpectedEof) => { hlen = 0u64; }
+        Err(IoErr::InvalidData) => { hlen = 0u64; }
     }
     let ex1: bool = exists("__PATH2__", cap);
     let ex0: bool = exists("__PATH3__", cap);
@@ -2314,6 +2323,7 @@ pub fn main(cap: &mut Cap[net]) -> i64
     }
     Err(IoErr::Failed) => { verdict = -13i64; }
     Err(IoErr::UnexpectedEof) => { verdict = -14i64; }
+    Err(IoErr::InvalidData) => { verdict = -14i64; }
   }
   let rb = buf.as_bytes();
   if rb.len() > 2u64 {
@@ -2466,6 +2476,7 @@ pub fn main() -> i64
     }
     Err(IoErr::Failed) => { verdict = -13i64; }
     Err(IoErr::UnexpectedEof) => { verdict = -14i64; }
+    Err(IoErr::InvalidData) => { verdict = -14i64; }
   }
   let rb = buf.as_bytes();
   if rb.len() > 2u64 {
@@ -2570,6 +2581,304 @@ pub fn main() -> i64
     assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
 
     let exe = dir.join("netfacadesim_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}
+
+/// The UTF-8 crossing executes: `std::text::validate` over a
+/// buffer-backed slice answers the valid view and the `valid_up_to`
+/// position (payload read downstream), and `String::from_utf8` over a
+/// `Vec` — whose index-slice views the container header in this build,
+/// so the conversion walks by direct index instead (see
+/// `stdlib/std/text.lat`) — owns valid text byte-for-byte and refuses
+/// invalid bytes at the first bad sequence, truncated tails naming
+/// their head. VM, native and jit legs must agree.
+#[test]
+fn text_utf8_validation_executes() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("text-utf8");
+    package(
+        &dir,
+        r#"use std::text::validate;
+use std::text::Utf8Err;
+use std::text::FromUtf8Err;
+
+pub fn main() -> i64
+  eff() cost(time <= 100000, work <= 100000, mem <= 100000)
+{
+    let mut score: i64 = 0i64;
+    let mut b: own ByteBuf[16] = ByteBuf::new();
+    match b.try_push(104u8) { Ok(_) => {} Err(_) => {} }
+    match b.try_push(0xC3u8) { Ok(_) => {} Err(_) => {} }
+    match b.try_push(0xA9u8) { Ok(_) => {} Err(_) => {} }
+    match validate(b.as_bytes()) {
+        Ok(s) => { if s.len() == 3u64 { score = score + 1i64; } }
+        Err(_) => {}
+    }
+    b.free();
+    let mut c: own ByteBuf[16] = ByteBuf::new();
+    match c.try_push(97u8) { Ok(_) => {} Err(_) => {} }
+    match c.try_push(0xFFu8) { Ok(_) => {} Err(_) => {} }
+    match validate(c.as_bytes()) {
+        Ok(_) => {}
+        Err(Utf8Err::Invalid(at)) => { if at == 1u64 { score = score + 2i64; } }
+    }
+    c.free();
+    let mut v: own Vec[u8] = Vec::new();
+    v.push(104u8);
+    v.push(105u8);
+    let oklen: u64 = match String::from_utf8(v) {
+        Ok(s) => { let n = s.len(); s.free(); n }
+        Err(_) => 999u64,
+    };
+    if oklen == 2u64 { score = score + 4i64; }
+    let mut u: own Vec[u8] = Vec::new();
+    u.push(104u8);
+    u.push(0xC3u8);
+    u.push(0xA9u8);
+    u.push(33u8);
+    let good: bool = match String::from_utf8(u) {
+        Ok(s) => {
+            let sv = s.as_str();
+            let ok: bool = if sv.len() == 4u64 {
+                sv[1u64] == 0xC3u8 && sv[2u64] == 0xA9u8 && sv[3u64] == 33u8 && sv[0u64] == 104u8
+            } else { false };
+            s.free();
+            ok
+        }
+        Err(_) => false,
+    };
+    if good { score = score + 8i64; }
+    let mut w: own Vec[u8] = Vec::new();
+    w.push(97u8);
+    w.push(0xC3u8);
+    w.push(0x28u8);
+    let at: u64 = match String::from_utf8(w) {
+        Ok(s) => { s.free(); 999u64 }
+        Err(FromUtf8Err::Invalid(a)) => a,
+    };
+    if at == 1u64 { score = score + 16i64; }
+    let mut x: own Vec[u8] = Vec::new();
+    x.push(0xF0u8);
+    x.push(0x9Fu8);
+    x.push(0x92u8);
+    let at2: u64 = match String::from_utf8(x) {
+        Ok(s) => { s.free(); 999u64 }
+        Err(FromUtf8Err::Invalid(a)) => a,
+    };
+    if at2 == 0u64 { score = score + 32i64; }
+    if score == 63i64 { 42i64 } else { score }
+}
+
+#[test]
+pub fn text_from_utf8_refuses_truncated_tail() -> bool
+  eff() cost(time <= 100000, work <= 100000, mem <= 100000)
+{
+    let mut x: own Vec[u8] = Vec::new();
+    x.push(0x61u8);
+    x.push(0xE2u8);
+    x.push(0x82u8);
+    match String::from_utf8(x) {
+        Ok(s) => { s.free(); false }
+        Err(FromUtf8Err::Invalid(a)) => a == 1u64,
+    }
+}
+"#,
+    );
+    let manifest = dir.join("lat.toml");
+    let run = lat(&dir, &["run", manifest.to_str().unwrap()], &clang);
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+
+    let exe = dir.join("textutf8_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+
+    let jit = lat(
+        &dir,
+        &["test", manifest.to_str().unwrap(), "--backend", "jit"],
+        &clang,
+    );
+    assert_eq!(jit.code, 0, "jit stderr: {}", jit.stderr);
+    assert!(
+        jit.stdout.contains("1 passed"),
+        "jit stdout: {}",
+        jit.stdout
+    );
+}
+
+/// `fs::read_to_string` over a `sim` provider: valid text comes back
+/// owned, invalid bytes answer `IoErr::InvalidData` (the kind
+/// `read_to_string`'s own validation produces), and a missing path
+/// answers `IoErr::Failed` — all three answers of the bytes crossing,
+/// on both executors, with no bind crossed.
+#[test]
+fn fs_read_to_string_executes_over_sim_provider() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("fs-read-string-sim");
+    package(
+        &dir,
+        r#"use std::fs::IoErr;
+use std::sim::fs::drop_mem;
+use std::sim::fs::file_of;
+use std::sim::fs::mem4;
+
+pub fn main() -> i64
+  provides(fs = std::sim::fs::Mem)
+  eff(fs) cost(time <= 8192, work <= 8192, mem <= 4096)
+{
+    let mut m = mem4(
+        file_of("a.txt", 0x61u8, 3u64),
+        file_of("bad.bin", 0xFFu8, 2u64),
+        file_of("c.txt", 2u8, 0u64),
+        file_of("d.txt", 3u8, 1u64)
+    );
+    let mut score: i64 = 0i64;
+    match std::fs::read_to_string("a.txt", &mut m) {
+        Ok(s) => {
+            let sv = s.as_str();
+            if sv.len() == 3u64 { if sv[0u64] == 0x61u8 { score = score + 1i64; } }
+            s.free();
+        }
+        Err(_) => {}
+    }
+    match std::fs::read_to_string("bad.bin", &mut m) {
+        Ok(s) => { s.free(); }
+        Err(IoErr::InvalidData) => { score = score + 2i64; }
+        Err(IoErr::Failed) => {}
+        Err(IoErr::UnexpectedEof) => {}
+    }
+    match std::fs::read_to_string("missing.txt", &mut m) {
+        Ok(s) => { s.free(); }
+        Err(IoErr::Failed) => { score = score + 4i64; }
+        Err(_) => {}
+    }
+    drop_mem(m);
+    if score == 7i64 { 42i64 } else { score }
+}
+"#,
+    );
+    let manifest = dir.join("lat.toml");
+    let run = lat(&dir, &["run", manifest.to_str().unwrap()], &clang);
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+
+    let exe = dir.join("fsreadstring_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}
+
+/// `fs::read_to_string` over the sys handler: the same three answers
+/// through real descriptors — invalid bytes written to a file answer
+/// `InvalidData`, valid multibyte text answers owned and byte-exact,
+/// and a missing path answers `Failed`.
+#[test]
+fn fs_read_to_string_executes_over_sys() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("fs-read-string-sys");
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"fsreadstring\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n",
+    )
+    .unwrap();
+    let good = dir.join("good.txt");
+    let bad = dir.join("bad.bin");
+    let missing = dir.join("missing.txt");
+    let source = r#"use std::fs::IoErr;
+
+pub fn main(cap: &mut Cap[fs]) -> i64 eff(fs) cost(time <= 4000000, work <= 4000000, mem <= 4000000) {
+    let mut score: i64 = 0i64;
+    let mut bb: own ByteBuf[4] = ByteBuf::new();
+    match bb.try_push(0xFFu8) { Ok(_) => {} Err(_) => {} }
+    match bb.try_push(0x41u8) { Ok(_) => {} Err(_) => {} }
+    match std::fs::write("__BAD__", bb.as_bytes(), cap) {
+        Ok(_) => {}
+        Err(_) => {}
+    }
+    bb.free();
+    match std::fs::read_to_string("__BAD__", cap) {
+        Ok(s) => { s.free(); }
+        Err(IoErr::InvalidData) => { score = score + 1i64; }
+        Err(_) => {}
+    }
+    let mut gb: own ByteBuf[4] = ByteBuf::new();
+    match gb.try_push(104u8) { Ok(_) => {} Err(_) => {} }
+    match gb.try_push(0xC3u8) { Ok(_) => {} Err(_) => {} }
+    match gb.try_push(0xA9u8) { Ok(_) => {} Err(_) => {} }
+    match std::fs::write("__GOOD__", gb.as_bytes(), cap) {
+        Ok(_) => {}
+        Err(_) => {}
+    }
+    gb.free();
+    match std::fs::read_to_string("__GOOD__", cap) {
+        Ok(s) => {
+            let sv = s.as_str();
+            let ok: bool = if sv.len() == 3u64 {
+                sv[0u64] == 104u8 && sv[1u64] == 0xC3u8 && sv[2u64] == 0xA9u8
+            } else { false };
+            if ok { score = score + 2i64; }
+            s.free();
+        }
+        Err(_) => {}
+    }
+    match std::fs::read_to_string("__MISSING__", cap) {
+        Ok(s) => { s.free(); }
+        Err(IoErr::Failed) => { score = score + 4i64; }
+        Err(_) => {}
+    }
+    if score == 7i64 { 42i64 } else { score }
+}"#
+    .replace("__MISSING__", missing.to_str().unwrap())
+    .replace("__GOOD__", good.to_str().unwrap())
+    .replace("__BAD__", bad.to_str().unwrap());
+    std::fs::write(dir.join("src/main.lat"), source).unwrap();
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(&dir, &["run", manifest.to_str().unwrap()], &clang);
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+    assert_eq!(std::fs::read(&bad).unwrap(), vec![0xFFu8, 0x41u8]);
+
+    let exe = dir.join("fsreadstring_sys_native");
     let build = lat(
         &dir,
         &[

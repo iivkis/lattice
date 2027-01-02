@@ -1,0 +1,191 @@
+//! `std::text` — UTF-8 validation (SPEC §12.2 *Text*): the crossing from
+//! bytes to text the facade family waited on (`std::fs::read_to_string`
+//! and the `PathBuf` queries spell their answers through here).
+//!
+//! `validate` views a byte slice as `&str` on proof of validity — the
+//! view keeps the caller's borrow, so validation is zero-copy. Its
+//! validation is the runtime DFA behind the compiler's
+//! `str::from_utf8` intrinsic (RFC 3629: overlong forms, surrogates
+//! and scalars above `U+10FFFF` are invalid, as are stray
+//! continuations and a truncated tail; the error names the byte where
+//! the first invalid sequence starts, the host `valid_up_to` semantics
+//! both executors spell identically). Bytes cannot be spelled `&str`
+//! any other way, so this module is the one door from `&[u8]` to text.
+//! `String::from_utf8` owns the copy by a different route (below).
+//!
+//! Measured deviations from the SPEC text:
+//!
+//! * `encode_utf8(char, &mut Arr[u8, 4])`, scalar decode and the
+//!   `Chars` iterator wait for the `char` surface: the type exists, but
+//!   there is no `char::from_u32` construction and no decode spelling
+//!   to build on yet (SPEC §12.2 *Text and parsing* continues there).
+//! * `Utf8Err` carries the position only. The host error's second half
+//!   (the length of the invalid subsequence) is not crossed: no facade
+//!   answer so far distinguishes it, and `read_to_string` maps the
+//!   whole report to `IoErr::InvalidData` regardless.
+//! * `FromUtf8Err::Invalid` carries the position flattened, not a
+//!   nested `Utf8Err`: projecting a nested enum payload downstream is
+//!   refused by erasure in this build (E5006, measured — DEVIATIONS,
+//!   D-124), while the flattened `u64` projects on both executors.
+//! * `String::from_utf8` walks the bytes by direct index with its own
+//!   DFA and stages each completed scalar through a `ByteBuf[4]` +
+//!   `validate` + `push_str`, instead of validating one slice view:
+//!   an index-slice of a header-carrying container (`Vec`, `ByteBuf`)
+//!   currently views from the container's header word, not its first
+//!   element (measured on both executors — DEVIATIONS, D-123), so the
+//!   `&bytes[0..n]` view the copy would take does not hold the bytes
+//!   yet. `validate` over a buffer-backed slice (`ByteBuf::as_bytes`,
+//!   an `Arr` view) is sound today and stays the intrinsic path.
+
+/// Validation failed: no valid scalar starts at the carried byte index —
+/// the byte there is an overlong or out-of-range lead, a stray
+/// continuation, or the head of a sequence the slice truncates.
+pub enum Utf8Err {
+    /// The first invalid sequence starts at this byte index.
+    Invalid(u64),
+}
+
+/// `String::from_utf8` refused the bytes.
+pub enum FromUtf8Err {
+    /// The bytes are not valid UTF-8; the payload is where the first
+    /// invalid sequence starts — the same position `Utf8Err::Invalid`
+    /// carries from `validate`, flattened into this variant: a nested
+    /// enum payload (`Invalid(Utf8Err)`) cannot be projected downstream
+    /// in this build (E5006 erased-layout refusal, measured — see
+    /// DEVIATIONS), and the position is the only part a caller acts on.
+    Invalid(u64),
+}
+
+/// View `bytes` as text if they are valid UTF-8 (SPEC §12.2
+/// `validate`): the `Ok` view borrows the caller's slice, the `Err`
+/// names where the first invalid sequence starts.
+#[example(r#"use std::text::validate;
+
+pub fn main() -> i64
+  eff() cost(time <= 512, work <= 512, mem <= 512)
+{
+  let mut buf: own ByteBuf[16] = ByteBuf::new();
+  match buf.try_push(104u8) { Ok(_) => {} Err(_) => {} }
+  match buf.try_push(105u8) { Ok(_) => {} Err(_) => {} }
+  let good = match validate(buf.as_bytes()) {
+    Result::Ok(s) => s.len() == 2u64,
+    Result::Err(_) => false,
+  };
+  buf.free();
+  let mut bad: own ByteBuf[16] = ByteBuf::new();
+  match bad.try_push(0xFFu8) { Ok(_) => {} Err(_) => {} }
+  let refused = match validate(bad.as_bytes()) {
+    Result::Ok(_) => false,
+    Result::Err(_) => true,
+  };
+  bad.free();
+  if good && refused { 0 } else { 1 }
+}"#)]
+pub fn validate(bytes: &[u8]) -> Result[&str, Utf8Err]
+    eff() cost(time <= 64 * (bytes.len() + 1), work <= 64 * (bytes.len() + 1), mem = 0)
+{
+    match str::from_utf8(bytes) {
+        Result::Ok(s) => Result::Ok(s),
+        Result::Err(at) => Result::Err(Utf8Err::Invalid(at)),
+    }
+}
+
+impl String {
+    /// The owned text `bytes` holds, if they are valid UTF-8 (SPEC
+    /// §12.2 `String::from_utf8`): the bytes are consumed either way —
+    /// on the `Err` path they are freed here, never leaked into the
+    /// caller's hand (the Rust `FromUtf8Error` hands them back; this
+    /// facade's callers re-read instead).
+    ///
+    /// The walk is a byte-at-a-time DFA over direct indexes
+    /// (`bytes[i]`), not a slice view: in this build an index-slice of
+    /// a header-carrying container (`Vec`, `ByteBuf`) views from the
+    /// container's header word, not its first element (measured on
+    /// both executors — see DEVIATIONS), so `validate(&bytes[..])`
+    /// would validate the header bytes. Each scalar the DFA completes
+    /// is staged into a `ByteBuf[4]`, viewed through `validate` (the
+    /// intrinsic — over a buffer-backed slice, which is sound) and
+    /// appended with `push_str`; a scalar the DFA accepted validates
+    /// standalone by construction. The verdict word is `n + 1` when
+    /// every byte passed, else the index where the first invalid
+    /// sequence starts (a truncated tail names its first byte): the
+    /// same `valid_up_to` the intrinsic answers and `validate` +
+    /// `String::from_str` would give over a sound slice, spelled here
+    /// in the facade's own code so both executors agree by
+    /// construction.
+    fn from_utf8(bytes: own Vec[u8]) -> Result[own String, FromUtf8Err]
+        eff() cost(time <= 2048 * (bytes.len() + 1), work <= 2048 * (bytes.len() + 1), mem <= 256 * (bytes.len() + 1))
+    {
+        let n: u64 = bytes.len();
+        let mut out: own String = String::new();
+        let verdict: u64 = fold (i = 0u64, start = 0u64, left = 0u64, lo = 0x80u8, hi = 0xBFu8, bad = false, at = 0u64)
+          meas(n - i, LINEAR) inv(i <= n) init by lia
+        {
+            if bad {
+                done at;
+            } else if i < n {
+                let b: u8 = bytes[i];
+                if left > 0u64 {
+                    if b < lo || b > hi {
+                        next i = i + 1u64, start = start, left = left, lo = lo, hi = hi, bad = true, at = start;
+                    } else if left == 1u64 {
+                        let s0: u64 = start;
+                        let m: u64 = i - s0 + 1u64;
+                        let mut stage: own ByteBuf[4] = ByteBuf::new();
+                        fold (j = 0u64) meas(m - j, LINEAR) inv(j <= m) init by lia {
+                            if j < m {
+                                let byte: u8 = if s0 + j < n { bytes[s0 + j] } else { 0u8 };
+                                match stage.try_push(byte) { Ok(_) => {} Err(_) => {} }
+                                next j = j + 1u64;
+                            } else {
+                                done ();
+                            }
+                        }
+                        match validate(stage.as_bytes()) {
+                            Ok(view) => { out.push_str(view); }
+                            Err(_) => {}
+                        }
+                        stage.free();
+                        next i = i + 1u64, start = i + 1u64, left = 0u64, lo = 0x80u8, hi = 0xBFu8, bad = bad, at = at;
+                    } else {
+                        next i = i + 1u64, start = start, left = left - 1u64, lo = 0x80u8, hi = 0xBFu8, bad = bad, at = at;
+                    }
+                } else if b < 0x80u8 {
+                    let mut stage: own ByteBuf[4] = ByteBuf::new();
+                    match stage.try_push(b) { Ok(_) => {} Err(_) => {} }
+                    match validate(stage.as_bytes()) {
+                        Ok(view) => { out.push_str(view); }
+                        Err(_) => {}
+                    }
+                    stage.free();
+                    next i = i + 1u64, start = i + 1u64, left = 0u64, lo = lo, hi = hi, bad = bad, at = at;
+                } else if b < 0xC2u8 {
+                    next i = i + 1u64, start = start, left = left, lo = lo, hi = hi, bad = true, at = i;
+                } else if b < 0xE0u8 {
+                    next i = i + 1u64, start = start, left = 1u64, lo = 0x80u8, hi = 0xBFu8, bad = bad, at = at;
+                } else if b < 0xF0u8 {
+                    let nlo: u8 = if b == 0xE0u8 { 0xA0u8 } else { 0x80u8 };
+                    let nhi: u8 = if b == 0xEDu8 { 0x9Fu8 } else { 0xBFu8 };
+                    next i = i + 1u64, start = start, left = 2u64, lo = nlo, hi = nhi, bad = bad, at = at;
+                } else if b < 0xF5u8 {
+                    let nlo: u8 = if b == 0xF0u8 { 0x90u8 } else { 0x80u8 };
+                    let nhi: u8 = if b == 0xF4u8 { 0x8Fu8 } else { 0xBFu8 };
+                    next i = i + 1u64, start = start, left = 3u64, lo = nlo, hi = nhi, bad = bad, at = at;
+                } else {
+                    next i = i + 1u64, start = start, left = left, lo = lo, hi = hi, bad = true, at = i;
+                }
+            } else if left > 0u64 {
+                done start;
+            } else {
+                done n + 1u64;
+            }
+        };
+        bytes.free();
+        if verdict == n + 1u64 {
+            Result::Ok(out)
+        } else {
+            out.free();
+            Result::Err(FromUtf8Err::Invalid(verdict))
+        }
+    }
+}

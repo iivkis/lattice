@@ -312,6 +312,21 @@ pub fn execute(
                 host, &bytes,
             )?)))
         }
+        // `str::from_utf8(&[u8]) -> Result[&str, u64]`: the runtime answers
+        // the sentinel `-1` for valid input, else the index where the first
+        // invalid sequence starts (std's `valid_up_to`); lowering wraps the
+        // answer into the `Result`. Validity is decided here, in the host,
+        // with the same DFA the C runtime spells for the native leg
+        // (`lat_str_from_utf8` in lattice-llvm's driver) — the two agree by
+        // the conformance corpus in the strings tests.
+        "from_utf8" => {
+            require(args, 1, operation)?;
+            let bytes = bytes_of(host, &args[0])?;
+            match core::str::from_utf8(&bytes) {
+                Ok(_) => Ok(DerivedResult::plain(Value::Int(-1))),
+                Err(e) => Ok(DerivedResult::plain(Value::Int(e.valid_up_to() as i128))),
+            }
+        }
         // `StringBuf[cap]::from_str(&str) -> Result[own Self, cap]`: copy the
         // source bytes into the buffer's data area (`shift` bytes past its own
         // length header) and answer the copied length, or `-1` when the source

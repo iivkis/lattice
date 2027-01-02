@@ -132,6 +132,7 @@ const EXAMPLE_BLOCKED: &[(&str, &str)] = &[
     // (`swap16`/`swap32`) carry examples of their own.
     ("std::sys::net::sockaddr_v4", "D-119/D-105"),
     ("std::fs::read", "D-119/D-105"),
+    ("std::fs::read_to_string", "D-119/D-105"),
     ("std::fs::write", "D-119/D-105"),
     ("std::fs::exists", "D-119/D-105"),
     ("std::fs::metadata", "D-119/D-105"),

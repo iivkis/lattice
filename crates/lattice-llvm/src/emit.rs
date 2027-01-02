@@ -1403,6 +1403,22 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
                 return;
             }
         },
+        "from_utf8" => match args.first() {
+            Some((value, ty)) => {
+                let Some((p, n)) = text_parts(e, *value, ty) else {
+                    return;
+                };
+                (
+                    e.need_intrinsic("lat_str_from_utf8", "i64", &["ptr", "i64"]),
+                    "i64",
+                    vec![p, n],
+                )
+            }
+            None => {
+                e.fail("`str::from_utf8` needs a `&[u8]` operand");
+                return;
+            }
+        },
         "len" => match arg(0) {
             Some(a) => (
                 e.need_intrinsic("lat_str_len", "i64", &["ptr"]),

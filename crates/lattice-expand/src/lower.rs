@@ -15872,6 +15872,89 @@ impl<'a> Lowerer<'a> {
         }))
     }
 
+    /// Lower `str::from_utf8(&[u8]) -> Result[&str, u64]` (§12.2 text).
+    ///
+    /// The crossing the facade family waited on: bytes become a `&str`
+    /// view only through validation, so the runtime
+    /// (`__lat_str_from_utf8`) answers a sentinel the same way
+    /// `StringBuf::from_str` does — `-1` (the all-ones `u64`) for valid
+    /// input, else the index where the first invalid sequence starts —
+    /// and this lowering wraps the answer into the `Result` with the
+    /// input slice itself as the `Ok` payload: the view keeps the
+    /// caller's borrow, typed as text. Unvalidated bytes can never be
+    /// spelled `&str` (the `as &str` cast refuses at this lowering).
+    fn lower_str_from_utf8(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        let ExprKind::Path { path, .. } = &callee.kind else {
+            return Ok(None);
+        };
+        if path.segments.len() != 2
+            || path.segments[0].name != "str"
+            || path.segments[1].name != "from_utf8"
+        {
+            return Ok(None);
+        }
+        if args.len() != 1 {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                "`str::from_utf8` expects exactly one `&[u8]`",
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let formal = borrowed_type(
+            Type::new(TypeKind::Slice(Box::new(path_type("u8", span))), span),
+            span,
+        );
+        let lowered = self.lower_expr_expected(&args[0], Some(&formal))?;
+        self.check_typed(&formal, &lowered, &args[0])?;
+        let label = lowered.label;
+        let source = self.materialise(&lowered);
+        let verdict = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_str_from_utf8".to_string()),
+                nargs: 1,
+            },
+            vec![source],
+            vec![],
+        );
+        self.annotate_call(
+            verdict,
+            vec![],
+            vec![path_type("u64", span)],
+            BTreeMap::new(),
+        );
+        let valid = self.const_operand(-1, path_type("u64", span));
+        let cond = self.emit(
+            Op::Cmp(lattice_ast::core::CmpPred::Eq),
+            vec![verdict, valid],
+            vec![],
+        );
+        let result_ty = named_type(
+            "Result",
+            vec![
+                TypeArg::Type(borrowed_type(path_type("str", span), span)),
+                TypeArg::Type(path_type("u64", span)),
+            ],
+            span,
+        );
+        let mut typed = self.lower_result_branch(
+            cond,
+            &result_ty,
+            span,
+            Vec::new(),
+            Vec::new(),
+            &mut move |_this| Ok(vec![source]),
+            &mut move |_this| Ok(vec![verdict]),
+        )?;
+        typed.label = label;
+        Ok(Some(typed))
+    }
+
     /// Lower `Arr::from_static("…")` to an owned fixed array. The constructor
     /// was previously recognized only for its result type, leaving a call to a
     /// nonexistent `Arr::from_static` symbol in Core. Byte stores give both
@@ -16557,6 +16640,9 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(string) = self.lower_string_ctor(callee, args, span)? {
             return Ok(string);
+        }
+        if let Some(text) = self.lower_str_from_utf8(callee, args, span)? {
+            return Ok(text);
         }
         if let Some(vector) = self.lower_vec_ctor(callee, args, span)? {
             return Ok(vector);

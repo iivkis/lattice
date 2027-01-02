@@ -381,9 +381,10 @@ extern "C" { fn probe_read() -> c_int eff(fs) cost(time <= 10, work <= 10, mem =
    `File::metadata` (`sync_all` был), `PathBuf::from_str`/`as_str`/`join`
    и `drop_path_buf`. Отложено одним crossing'ом байты↔`String` (записано
    в шапке `fs.lat`): `read_dir`, `create_dir_all` (префиксный обход
-   требует `&str`-префиксов — слайсы здесь `&[u8]`), компонентные запросы
-   `PathBuf` и `read_to_string`; одношаговый `mkdir_path` под обход
-   посажен везде, обход станет фасад-only изменением. Попутный баг
+   требует `&str`-префиксов — слайсы здесь `&[u8]`) и компонентные запросы
+   `PathBuf`; сам crossing и `read_to_string` посажены следом (абзац про
+   текст ниже). Одношаговый `mkdir_path` под обход посажен везде, обход
+   станет фасад-only изменением. Попутный баг
    компилятора: имя extern-блока mint'илось числом его функций
    (`extern#{items.len()}`) — два одноблочных bind'а `fcntl.h`/`stdio.h`
    коллидировали `DUPLICATE_ITEM`; заменено бегущим счётчиком (как
@@ -420,6 +421,36 @@ extern "C" { fn probe_read() -> c_int eff(fs) cost(time <= 10, work <= 10, mem =
    `..._over_sim_provider` (VM/native 42; sim: ноль `b1|`, replay
    идентичен). Осталось по виду: TCP-формы (ждут generic
    `std::io`-слой §12.3), v6-подложка и `recvmsg`-метаданные.
+   **Текст и `read_to_string` посажены (2027-01-01):** crossing
+   байты→текст, которого ждали фасады, пришёл из двух кусков.
+   Компиляторно — validate-only intrinsic `str::from_utf8(&[u8]) ->
+   Result[&str, u64]` (runtime-DFA в обеих ногах: сентинел `-1` =
+   валидно, иначе `valid_up_to`; Ok-view — сам входной срез, без
+   аллокации; парсер принял `str` заголовочным сегментом пути —
+   ключевое слово не было `Ident`); stdlib — модуль `std::text`
+   (`validate(&[u8]) -> Result[&str, Utf8Err]`,
+   `Utf8Err::Invalid(u64)`, `String::from_utf8(Vec[u8]) ->
+   Result[own String, FromUtf8Err]`, `FromUtf8Err::Invalid(u64)` —
+   позиция уплощена: вложенная payload-проекция enum-в-enum вниз по
+   сплайсу упирается в `E5006`, wildcard-дискриминант работает).
+   `String::from_utf8` свою копию собирает без среза `Vec`:
+   index-срез header-контейнера (`Vec`, `ByteBuf`) в этом билде
+   адресуется от заголовка, не от данных (измерено на обеих ногах —
+   DEVIATIONS D-123), поэтому конверсия идёт прямым индексом
+   (`bytes[i]` через `__lat_vec_at`) однофолдовым DFA с emit'ом
+   завершённых скаляров через staging `ByteBuf[4]` + `validate` +
+   `push_str` — те же ответы `valid_up_to`, что дал бы intrinsic по
+   корректному срезу, и согласие ног по построению.
+   `fs::read_to_string` — `read` + `String::from_utf8`, невалидные
+   байты отвечают новым вариантом `IoErr::InvalidData` (SPEC-вид
+   invalid-UTF-8; честный вариант по прецеденту `UnexpectedEof` —
+   все match'ы `IoErr` в stdlib и регрессиях получили третью руку).
+   `read_dir` (sorted ascending by path bytes) по-прежнему ждёт
+   entry-name substrate в трейтах/sys, `create_dir_all` и запросы
+   `PathBuf` — фасад-only поверх посаженного crossing'а.
+   Регрессии — `bind_execution::text_utf8_validation_executes`
+   (VM/native/jit), `fs_read_to_string_executes_over_sim_provider`
+   и `..._over_sys` (VM/native 42).
 1. **Провайдер как значение** — `std::sim` для того, что уже исполняется
    (сделано в этом срезе: `clock`, `rand`).
 2. **Линковка библиотечного типа и его `impl`** — сделано; это была отдельная

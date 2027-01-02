@@ -183,6 +183,54 @@ void *lat_str_from_str(const char *src, uint64_t len) {
   return s;
 }
 
+/* `str::from_utf8(&[u8])`: RFC 3629 validation spelling the same DFA the
+   VM host runs (`strbuf.rs` answers with std's `valid_up_to`). Returns
+   UINT64_MAX for valid input, else the index where the first invalid
+   sequence starts — overlong leads (C0/C1), surrogate seconds (ED A0..),
+   out-of-range seconds (E0 80.., F0 80.., F4 90..), stray continuations
+   and F5..FF leads all fail at their sequence start, as does a sequence
+   truncated by the end of the slice. */
+uint64_t lat_str_from_utf8(const unsigned char *p, uint64_t len) {
+  uint64_t i = 0;
+  while (i < len) {
+    unsigned char c = p[i];
+    if (c < 0x80) { i++; continue; }
+    uint64_t need;
+    unsigned char lo2 = 0x80, hi2 = 0xBF;
+    if (c >= 0xC2 && c <= 0xDF) {
+      need = 1;
+    } else if (c == 0xE0) {
+      need = 2; lo2 = 0xA0;
+    } else if (c >= 0xE1 && c <= 0xEC) {
+      need = 2;
+    } else if (c == 0xED) {
+      need = 2; hi2 = 0x9F;
+    } else if (c >= 0xEE && c <= 0xEF) {
+      need = 2;
+    } else if (c == 0xF0) {
+      need = 3; lo2 = 0x90;
+    } else if (c >= 0xF1 && c <= 0xF3) {
+      need = 3;
+    } else if (c == 0xF4) {
+      need = 3; hi2 = 0x8F;
+    } else {
+      return i;
+    }
+    if (i + need >= len) return i;
+    {
+      unsigned char c2 = p[i + 1];
+      uint64_t k;
+      if (c2 < lo2 || c2 > hi2) return i;
+      for (k = 2; k <= need; k++) {
+        unsigned char ck = p[i + k];
+        if (ck < 0x80 || ck > 0xBF) return i;
+      }
+    }
+    i += need + 1;
+  }
+  return UINT64_MAX;
+}
+
 uint64_t lat_str_len(void *s) { return lat_str_fields(s)[0]; }
 
 /* `String::as_str()` (§12.2): the object's bytes as a view, so a caller reads

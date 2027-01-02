@@ -42,19 +42,20 @@
 //!   `PathBuf::as_str` returns exactly that view. `Path` as a type waits
 //!   for unsized structs; no other signature changes when it lands.
 //! * `read_dir`, `create_dir_all`, and the `PathBuf` queries `parent` /
-//!   `file_name` / `extension` are not here yet: all wait on one missing
-//!   crossing — bytes back into a `String`/`&str`. `read_dir` needs
-//!   directory-entry names crossed from C strings; the queries need
-//!   sub-`&str` views of the path they already hold; `create_dir_all`'s
-//!   prefix walk needs each `&path[..k]` prefix as a `&str` — and this
-//!   build's slice indexing yields `&[u8]`, never a `&str` slice, so
-//!   none of the three can be spelled. It is the same crossing
-//!   `read_to_string`'s validation waits on (`std::text`); the §12.2
-//!   rules recorded with the delay — `read_dir`'s sorted-ascending-by-
-//!   path-bytes order included — land with it, not before. The one-step
-//!   `mkdir_path` substrate beneath `create_dir_all` has landed in the
-//!   trait, the sys handler and `Mem`, so the walk is a facade-only
-//!   change when the crossing arrives.
+//!   `file_name` / `extension` are not here yet. The crossing they
+//!   waited on has landed — `read_to_string`'s validation rides it:
+//!   `std::text::validate` views a byte slice as `&str` on proof of
+//!   validity, and `String::from_utf8` owns the copy. What remains is
+//!   substrate, not spelling: `read_dir` needs directory-entry names
+//!   crossed from C strings (no readdir verb in the trait or the sys
+//!   handler yet); the queries and `create_dir_all`'s prefix walk are
+//!   facade-only spells over the landed crossing (a `&path[..k]`
+//!   prefix is a `&[u8]` slice indexing a `&str` yields, viewed through
+//!   `validate`) and land in their own step, with the §12.2 rules
+//!   recorded here — `read_dir`'s sorted-ascending-by-path-bytes order
+//!   included. The one-step `mkdir_path` substrate beneath
+//!   `create_dir_all` has landed in the trait, the sys handler and
+//!   `Mem`.
 //! * `PathBuf` carries no `derive` (SPEC spells `Clone`, `Free`,
 //!   `Serialize`/`Deserialize`): two measured gaps stack here.
 //!   Derive-generated trait impls do not cross this module's per-item
@@ -71,13 +72,14 @@
 //!   this module has no business reaching.
 //!
 //! Landed: `File` with `read_to_end`/`write_all` loops and
-//! `sync_all`/`metadata`; the path helpers `read` / `write` / `exists` /
-//! `metadata` / `remove_file` / `rename` over the descriptor and path
-//! surfaces; `Metadata`; and `PathBuf` with `from_str`/`as_str`/`join`.
-//! Not yet in this module, by design order: `read_to_string` (needs
-//! `std::text` validation), `read_dir` / `create_dir_all` / the
-//! component queries (the same bytes-to-`String` crossing named
-//! above), and buffering (`BufReader`/`BufWriter`, the `std::io` step).
+//! `sync_all`/`metadata`; the path helpers `read` / `read_to_string` /
+//! `write` / `exists` / `metadata` / `remove_file` / `rename` over the
+//! descriptor and path surfaces; `Metadata`; and `PathBuf` with
+//! `from_str`/`as_str`/`join`.
+//! Not yet in this module, by design order: `read_dir` (needs the
+//! entry-name substrate), `create_dir_all` / the component queries
+//! (facade-only spells over the landed `std::text` crossing), and
+//! buffering (`BufReader`/`BufWriter`, the `std::io` step).
 
 /// Why an open failed. One variant today — see the file header for the
 /// errno(kind) deviation this records honestly instead of hiding.
@@ -94,6 +96,11 @@ pub enum IoErr {
     /// The operation needed more bytes than the stream had left. Produced
     /// by the facade's own counting, never by a syscall.
     UnexpectedEof,
+    /// The bytes read were not valid UTF-8. Produced by
+    /// `read_to_string`'s own validation (`std::text`), never by a
+    /// syscall — the SPEC's invalid-UTF-8 kind, honest like
+    /// `UnexpectedEof` above.
+    InvalidData,
 }
 
 /// The result of a byte-counting descriptor operation — spelled once, as
@@ -107,6 +114,10 @@ pub type ResultIoErr = Result[(), IoErr];
 /// The result of reading a whole stream into memory — spelled once, as
 /// the module's repeated composite type (§12.4 `TYPE_REPEAT`).
 pub type ResultOwnVecU8IoErr = Result[own Vec[u8], IoErr];
+
+/// The result of reading a whole stream as text — spelled once, as the
+/// module's repeated composite type (§12.4 `TYPE_REPEAT`).
+pub type ResultOwnStringIoErr = Result[own String, IoErr];
 
 /// The anchor a `File::seek` counts its offset from.
 pub enum SeekFrom {
@@ -343,6 +354,7 @@ impl File {
                     }
                     Err(IoErr::Failed) => { done Err(IoErr::Failed); }
                     Err(IoErr::UnexpectedEof) => { done Err(IoErr::Failed); }
+                    Err(IoErr::InvalidData) => { done Err(IoErr::Failed); }
                 }
             } else {
                 done Ok(());
@@ -390,6 +402,11 @@ impl File {
                     return Err(IoErr::Failed);
                 }
                 Err(IoErr::UnexpectedEof) => {
+                    chunk.free();
+                    out.free();
+                    return Err(IoErr::Failed);
+                }
+                Err(IoErr::InvalidData) => {
                     chunk.free();
                     out.free();
                     return Err(IoErr::Failed);
@@ -470,10 +487,36 @@ pub fn read(path: &str, cap: &mut Cap[fs]) -> ResultOwnVecU8IoErr
                 Ok(_) => {}
                 Err(IoErr::Failed) => {}
                 Err(IoErr::UnexpectedEof) => {}
+                Err(IoErr::InvalidData) => {}
             }
             r
         }
         Err(OpenErr::Failed) => Err(IoErr::Failed),
+    }
+}
+
+/// Read the whole file at `path` as text (SPEC §12.2
+/// `fs::read_to_string`): the bytes of `read`, validated — valid UTF-8
+/// comes back as the owned string, anything else answers
+/// `IoErr::InvalidData` (SPEC's invalid-UTF-8 kind; produced by the
+/// facade's own validation through `String::from_utf8` — `std::text` —
+/// never by a syscall). The bytes are consumed either way: the
+/// position of the first invalid sequence is `std::text`'s report to
+/// give, not this helper's, and a caller who needs it validates the
+/// `read` bytes itself.
+pub fn read_to_string(path: &str, cap: &mut Cap[fs]) -> ResultOwnStringIoErr
+    eff(fs) cost(time <= 3000000, work <= 3000000, mem <= 3000000)
+{
+    match read(path, cap) {
+        Ok(bytes) => {
+            match String::from_utf8(bytes) {
+                Ok(s) => Ok(s),
+                Err(_) => Err(IoErr::InvalidData),
+            }
+        }
+        Err(IoErr::Failed) => Err(IoErr::Failed),
+        Err(IoErr::UnexpectedEof) => Err(IoErr::UnexpectedEof),
+        Err(IoErr::InvalidData) => Err(IoErr::InvalidData),
     }
 }
 
@@ -493,6 +536,7 @@ pub fn write(path: &str, data: &[u8], cap: &mut Cap[fs]) -> ResultIoErr
                 Ok(_) => cres,
                 Err(IoErr::Failed) => Err(IoErr::Failed),
                 Err(IoErr::UnexpectedEof) => Err(IoErr::Failed),
+                Err(IoErr::InvalidData) => Err(IoErr::Failed),
             }
         }
         Err(OpenErr::Failed) => Err(IoErr::Failed),
@@ -511,6 +555,7 @@ pub fn exists(path: &str, cap: &mut Cap[fs]) -> bool
                 Ok(_) => true,
                 Err(IoErr::Failed) => true,
                 Err(IoErr::UnexpectedEof) => true,
+                Err(IoErr::InvalidData) => true,
             }
         }
         Err(OpenErr::Failed) => false,
