@@ -383,8 +383,9 @@ extern "C" { fn probe_read() -> c_int eff(fs) cost(time <= 10, work <= 10, mem =
    в шапке `fs.lat`): `read_dir`, `create_dir_all` (префиксный обход
    требует `&str`-префиксов — слайсы здесь `&[u8]`) и компонентные запросы
    `PathBuf`; сам crossing и `read_to_string` посажены следом (абзац про
-   текст ниже). Одношаговый `mkdir_path` под обход посажен везде, обход
-   станет фасад-only изменением. Попутный баг
+   текст ниже). Одношаговый `mkdir_path` под обход посажен везде; сам обход
+   посажен следом фасад-only изменением (абзац про `create_dir_all`
+   ниже). Попутный баг
    компилятора: имя extern-блока mint'илось числом его функций
    (`extern#{items.len()}`) — два одноблочных bind'а `fcntl.h`/`stdio.h`
    коллидировали `DUPLICATE_ITEM`; заменено бегущим счётчиком (как
@@ -446,11 +447,49 @@ extern "C" { fn probe_read() -> c_int eff(fs) cost(time <= 10, work <= 10, mem =
    invalid-UTF-8; честный вариант по прецеденту `UnexpectedEof` —
    все match'ы `IoErr` в stdlib и регрессиях получили третью руку).
    `read_dir` (sorted ascending by path bytes) по-прежнему ждёт
-   entry-name substrate в трейтах/sys, `create_dir_all` и запросы
-   `PathBuf` — фасад-only поверх посаженного crossing'а.
+   entry-name substrate в трейтах/sys; `create_dir_all` и запросы
+   `PathBuf` посажены следом (абзац ниже).
    Регрессии — `bind_execution::text_utf8_validation_executes`
    (VM/native/jit), `fs_read_to_string_executes_over_sim_provider`
    и `..._over_sys` (VM/native 42).
+   **`create_dir_all` и компонентные запросы `PathBuf` посажены
+   (2027-01-01):** фасад-only поверх crossing'а и одношагового
+   `mkdir_path` (трейт/хэндлер/`Mem` посажены раньше). Обход — fold
+   по позициям строки: каждый `/`-префикс и обрезанный путь как
+   написаны создаются прежним одношаговым `mkdir_path` по префиксной
+   строке из `copied`, освобождаемой до разветвления, которое
+   завершается `next`/`done` (own-строка внутри таких ветвей чекер
+   не видит потреблённой — измерено E3003 на минимальном repro,
+   поэтому шаг инлайнён на своих трёх сайтах, а не вынесен в хелпер:
+   метод с `cap` в `impl PathBuf` тянул бы sys-сплайс в каждый
+   пример типа — impl-блок линкуется целиком, измерено E5003 в
+   example-ноге аудита);
+   имя, отклонённое `mkdir`, перечитывается через `metadata`, и
+   успешен только существующий каталог (файл на месте префикса —
+   честный `IoErr::Failed`; повторный обход по созданному дереву —
+   `Ok`). Вердикт выходит из fold голым `bool`, а `ResultIoErr`
+   собирается прямолинейно после него, формой `rename`: enum,
+   сконструированный в `done`-позиции этого модуля, через его
+   сплайс не эразится (измерено E5006). Запросы
+   `parent`/`file_name`/`extension` отвечают правилами §12.2 по
+   байтам как написано (trailing `/` игнорируется; parent пути без
+   `/` — пустой путь, `/a` — `/`, пустой путь и корень — `None`;
+   финальные `.`/`..` имени файла не имеют; ведущая точка компонента
+   расширения не даёт), но owned-значениями
+   (`OptionOwnPathBuf`/`OptionOwnString`), не borrowed-видами SPEC:
+   sub-view удержанной строки в этом билде не spell'ится (index-срез
+   строки — дыра D-123, `&Path` ждёт unsized-структуры), поэтому
+   `copied` собирает диапазон поскалярно staging'ом `ByteBuf[4]` +
+   `validate` + `push_str` — маршрутом `String::from_utf8`. Ещё
+   измеренная граница: clamped локалы (`let hi = if hi <= n …`)
+   реляционных фактов в fold не экспортируют (E2002) — рабочие формы
+   branch-guard вокруг fold и whole-range scan с условной записью.
+   `read_dir` по-прежнему ждёт entry-name substrate (readdir-verb'а
+   в трейтах/sys нет; сортировка по байтам пути записана в шапке
+   `fs.lat`). Регрессии —
+   `bind_execution::fs_create_dir_all_executes_over_sim_provider`
+   (VM/native 42; трейс без bind'ов, replay идентичен) и
+   `..._over_sys` (VM/native 42).
 1. **Провайдер как значение** — `std::sim` для того, что уже исполняется
    (сделано в этом срезе: `clock`, `rand`).
 2. **Линковка библиотечного типа и его `impl`** — сделано; это была отдельная

@@ -117,6 +117,7 @@ const EXAMPLE_BLOCKED: &[(&str, &str)] = &[
     // `stdlib/std/fs.lat`), so unlike the inherent `File` methods it is
     // enumerated here: its example would splice the sys bind blocks.
     ("std::fs::close", "D-119/D-105"),
+    ("std::fs::create_dir_all", "D-119/D-105"),
     // `std::net::close` likewise: a module function over the sys bind
     // blocks (inherent socket methods are exempt); the executing form
     // is `bind_execution::net_datagrams_execute_over_sys`.

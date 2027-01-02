@@ -41,21 +41,24 @@
 //!   view is spelled `&str` — the same spelling the sys binds take — and
 //!   `PathBuf::as_str` returns exactly that view. `Path` as a type waits
 //!   for unsized structs; no other signature changes when it lands.
-//! * `read_dir`, `create_dir_all`, and the `PathBuf` queries `parent` /
-//!   `file_name` / `extension` are not here yet. The crossing they
-//!   waited on has landed — `read_to_string`'s validation rides it:
-//!   `std::text::validate` views a byte slice as `&str` on proof of
-//!   validity, and `String::from_utf8` owns the copy. What remains is
-//!   substrate, not spelling: `read_dir` needs directory-entry names
+//! * `read_dir` is not here yet — it needs directory-entry names
 //!   crossed from C strings (no readdir verb in the trait or the sys
-//!   handler yet); the queries and `create_dir_all`'s prefix walk are
-//!   facade-only spells over the landed crossing (a `&path[..k]`
-//!   prefix is a `&[u8]` slice indexing a `&str` yields, viewed through
-//!   `validate`) and land in their own step, with the §12.2 rules
-//!   recorded here — `read_dir`'s sorted-ascending-by-path-bytes order
-//!   included. The one-step `mkdir_path` substrate beneath
-//!   `create_dir_all` has landed in the trait, the sys handler and
-//!   `Mem`.
+//!   handler yet), substrate rather than spelling; its §12.2 order
+//!   (sorted ascending by path bytes) is recorded here for the step
+//!   that lands it. `create_dir_all` and the `PathBuf` queries
+//!   `parent` / `file_name` / `extension` have landed over the
+//!   `std::text` crossing (`read_to_string`'s validation ride), with
+//!   one spelling deviation: the queries answer *owned* values
+//!   (`OptionOwnPathBuf` / `OptionOwnString`), not the SPEC's
+//!   borrowed `Option[&Path]` / `Option[&str]` views — a sub-view of
+//!   the held string cannot be spelled in this build (index-slicing
+//!   a string is the D-123 gap, and `&Path` waits on unsized
+//!   structs, above), so `copied` walks the component out scalar by
+//!   scalar through the `String::from_utf8` staging route. The walk
+//!   itself is facade-only over the one-step `mkdir_path` substrate
+//!   (trait, sys handler and `Mem`): each `/`-bounded prefix is
+//!   created, a taken name reads back through `metadata`, and only
+//!   an existing directory counts as success.
 //! * `PathBuf` carries no `derive` (SPEC spells `Clone`, `Free`,
 //!   `Serialize`/`Deserialize`): two measured gaps stack here.
 //!   Derive-generated trait impls do not cross this module's per-item
@@ -118,6 +121,14 @@ pub type ResultOwnVecU8IoErr = Result[own Vec[u8], IoErr];
 /// The result of reading a whole stream as text — spelled once, as the
 /// module's repeated composite type (§12.4 `TYPE_REPEAT`).
 pub type ResultOwnStringIoErr = Result[own String, IoErr];
+
+/// An owned string or nothing — the component queries' answer shape,
+/// spelled once (§12.4 `TYPE_REPEAT`).
+pub type OptionOwnString = Option[own String];
+
+/// An owned path or nothing — `PathBuf::parent`'s answer shape, spelled
+/// once (§12.4 `TYPE_REPEAT`).
+pub type OptionOwnPathBuf = Option[own PathBuf];
 
 /// The anchor a `File::seek` counts its offset from.
 pub enum SeekFrom {
@@ -255,6 +266,221 @@ impl PathBuf {
                 PathBuf { inner: format!("{}{}", base, rel) }
             } else {
                 PathBuf { inner: format!("{}/{}", base, rel) }
+            }
+        }
+    }
+
+    /// The directory this path lives in, as a new owned value (SPEC
+    /// §12.2 `parent(&self) -> Option[&Path]` — owned, not the borrowed
+    /// view: a sub-`&str` of the held string cannot be spelled in this
+    /// build, and `&Path` itself waits on unsized structs; see the
+    /// header). The rules are byte rules over the path as spelled (the
+    /// type normalises nothing): trailing `/`s are ignored, then the
+    /// cut is at the last remaining `/` — `a/b/c` → `a/b`, `a/b/` →
+    /// `a`, `/a` → `/`, a path with no `/` → the empty path, and the
+    /// empty path or a root alone → `None`.
+    fn parent(&self) -> OptionOwnPathBuf
+        eff() cost(time <= 1024 * (self.inner.len() + 1), work <= 1024 * (self.inner.len() + 1), mem <= 512 * (self.inner.len() + 1))
+    {
+        let e = self.trimmed_end();
+        if e == 0u64 {
+            Option::None
+        } else {
+            let (found, k) = self.last_slash(e);
+            if !found {
+                Option::Some(PathBuf { inner: self.copied(0u64, 0u64) })
+            } else if k == 0u64 {
+                Option::Some(PathBuf { inner: self.copied(0u64, 1u64) })
+            } else {
+                Option::Some(PathBuf { inner: self.copied(0u64, k) })
+            }
+        }
+    }
+
+    /// The final component of this path, as a new owned string (SPEC
+    /// §12.2 `file_name(&self) -> Option[&str]` — owned, for the same
+    /// reason as `parent`'s): trailing `/`s ignored, then everything
+    /// after the last remaining `/`. A final component of `.` or `..`
+    /// has no file name (`None`, as the host rules have it), and so do
+    /// the empty path and a root alone.
+    fn file_name(&self) -> OptionOwnString
+        eff() cost(time <= 1024 * (self.inner.len() + 1), work <= 1024 * (self.inner.len() + 1), mem <= 512 * (self.inner.len() + 1))
+    {
+        let e = self.trimmed_end();
+        if e == 0u64 {
+            Option::None
+        } else {
+            let (found, k) = self.last_slash(e);
+            let lo: u64 = if found { k + 1u64 } else { 0u64 };
+            let s = self.as_str();
+            let clen: u64 = e - lo;
+            let mut dotty: bool = false;
+            if clen == 1u64 { if lo < s.len() { if s[lo] == 46u8 { dotty = true; } } }
+            if clen == 2u64 { if lo < s.len() { if s[lo] == 46u8 { if lo + 1u64 < s.len() { if s[lo + 1u64] == 46u8 { dotty = true; } } } } }
+            if dotty {
+                Option::None
+            } else {
+                Option::Some(self.copied(lo, e))
+            }
+        }
+    }
+
+    /// The extension of the final component, as a new owned string
+    /// (SPEC §12.2 `extension(&self) -> Option[&str]` — owned, for the
+    /// same reason as `parent`'s): what follows the component's last
+    /// `.`. No dot, a dot leading the component (a hidden file —
+    /// `.gitignore` has no extension), or no file name at all answers
+    /// `None`; a trailing dot answers the empty string.
+    fn extension(&self) -> OptionOwnString
+        eff() cost(time <= 1024 * (self.inner.len() + 1), work <= 1024 * (self.inner.len() + 1), mem <= 512 * (self.inner.len() + 1))
+    {
+        let e = self.trimmed_end();
+        if e == 0u64 {
+            Option::None
+        } else {
+            let (found, k) = self.last_slash(e);
+            let lo: u64 = if found { k + 1u64 } else { 0u64 };
+            let s = self.as_str();
+            let n: u64 = s.len();
+            let (dfound, dlast): (bool, u64) = fold (i = 0u64, last = 0u64, f2 = false)
+              meas(n - i, LINEAR) inv(i <= n && last <= n) init by lia
+            {
+                if i < n {
+                    if i >= lo {
+                        if i < e {
+                            if s[i] == 46u8 {
+                                next i = i + 1u64, last = i, f2 = true;
+                            } else {
+                                next i = i + 1u64, last = last, f2 = f2;
+                            }
+                        } else {
+                            next i = i + 1u64, last = last, f2 = f2;
+                        }
+                    } else {
+                        next i = i + 1u64, last = last, f2 = f2;
+                    }
+                } else {
+                    done (f2, last);
+                }
+            };
+            if !dfound {
+                Option::None
+            } else if dlast == lo {
+                Option::None
+            } else {
+                Option::Some(self.copied(dlast + 1u64, e))
+            }
+        }
+    }
+
+    /// The owned string holding bytes `[lo, hi)` of this path (the
+    /// queries' and `create_dir_all`'s prefix spelling): both bounds
+    /// must sit on scalar boundaries — every caller cuts at an ASCII
+    /// separator or dot, or at the ends, so the range is valid UTF-8
+    /// by the string's own validity. Built scalar by scalar through a
+    /// `ByteBuf[4]` stage and `push_str`, the `String::from_utf8`
+    /// route (`std::text`): a sub-slice view of the held string is the
+    /// D-123 gap, so the bytes are walked by direct index instead. A
+    /// range outside the string, or misaligned, is clamped/dropped
+    /// rather than trapped — the callers' ranges are exact by
+    /// construction and this helper is not part of the surface.
+    fn copied(&self, lo: u64, hi: u64) -> own String
+        eff() cost(time <= 512 * (self.inner.len() + 1), work <= 512 * (self.inner.len() + 1), mem <= 512 * (self.inner.len() + 1))
+    {
+        let s = self.as_str();
+        let n: u64 = s.len();
+        let mut out: own String = String::new();
+        let mut stage: own ByteBuf[4] = ByteBuf::new();
+        if lo <= hi {
+            if hi <= n {
+                fold (i = lo, left = 0u64)
+                  meas(hi - i, LINEAR) inv(i <= hi && hi <= n) init by lia
+                {
+                    if i < hi {
+                        let b: u8 = s[i];
+                        match stage.try_push(b) { Ok(_) => {} Err(_) => {} }
+                        if left == 0u64 {
+                            if b < 0x80u8 {
+                                match std::text::validate(stage.as_bytes()) {
+                                    Ok(view) => { out.push_str(view); }
+                                    Err(_) => {}
+                                }
+                                stage.clear();
+                                next i = i + 1u64, left = 0u64;
+                            } else if b < 0xE0u8 {
+                                next i = i + 1u64, left = 1u64;
+                            } else if b < 0xF0u8 {
+                                next i = i + 1u64, left = 2u64;
+                            } else {
+                                next i = i + 1u64, left = 3u64;
+                            }
+                        } else if left == 1u64 {
+                            match std::text::validate(stage.as_bytes()) {
+                                Ok(view) => { out.push_str(view); }
+                                Err(_) => {}
+                            }
+                            stage.clear();
+                            next i = i + 1u64, left = 0u64;
+                        } else {
+                            next i = i + 1u64, left = left - 1u64;
+                        }
+                    } else {
+                        done ();
+                    }
+                }
+            }
+        }
+        stage.free();
+        out
+    }
+
+    /// The end of this path with trailing `/`s ignored: the index just
+    /// past the last non-`/` byte, `0` when the path is empty or all
+    /// separators. The queries' shared first step.
+    fn trimmed_end(&self) -> u64
+        eff() cost(time <= 256 * (self.inner.len() + 1), work <= 256 * (self.inner.len() + 1), mem = 0)
+    {
+        let s = self.as_str();
+        let n: u64 = s.len();
+        fold (i = 0u64, e = 0u64)
+          meas(n - i, LINEAR) inv(i <= n && e <= i) init by lia
+        {
+            if i < n {
+                if s[i] == 47u8 {
+                    next i = i + 1u64, e = e;
+                } else {
+                    next i = i + 1u64, e = i + 1u64;
+                }
+            } else {
+                done e;
+            }
+        }
+    }
+
+    /// Whether a `/` occurs before `end`, and where the last one is:
+    /// the queries' shared second step. An `end` past the string scans
+    /// the whole string (every caller passes a `trimmed_end`, which
+    /// never does).
+    fn last_slash(&self, end: u64) -> (bool, u64)
+        eff() cost(time <= 256 * (self.inner.len() + 1), work <= 256 * (self.inner.len() + 1), mem = 0)
+    {
+        let s = self.as_str();
+        let n: u64 = s.len();
+        fold (i = 0u64, last = 0u64, found = false)
+          meas(n - i, LINEAR) inv(i <= n && last <= n) init by lia
+        {
+            if i < n {
+                if i < end {
+                    if s[i] == 47u8 {
+                        next i = i + 1u64, last = i, found = true;
+                    } else {
+                        next i = i + 1u64, last = last, found = found;
+                    }
+                } else {
+                    next i = i + 1u64, last = last, found = found;
+                }
+            } else {
+                done (found, last);
             }
         }
     }
@@ -622,3 +848,114 @@ pub fn rename(from: &str, to: &str, cap: &mut Cap[fs]) -> ResultIoErr
     if cap.rename_path(from, to) == 0i32 { Ok(()) } else { Err(IoErr::Failed) }
 }
 
+/// Create `path` and every missing ancestor (SPEC §12.2
+/// `fs::create_dir_all`): a prefix walk over the one-step
+/// `mkdir_path` substrate — each `/`-bounded prefix, then the whole
+/// trimmed path. A prefix that refuses creation because the name is
+/// taken is read back through `metadata`: an existing directory is
+/// the walk's success, anything else (a file in the way, a missing
+/// ancestor the substrate cannot name) refuses `IoErr::Failed`.
+/// Trailing `/`s are ignored (`a/b/` creates `a`, then `a/b`); the
+/// empty path creates nothing and answers `Ok`, as the host walk
+/// does. `.` and `..` segments are spelled to the substrate as
+/// written — the sys handler resolves them through the OS, `Mem`
+/// rows are literal names (the documented `Mem` spelling).
+pub fn create_dir_all(path: &str, cap: &mut Cap[fs]) -> ResultIoErr
+    eff(fs) cost(time <= 131072 * (path.len() + 1) * (path.len() + 1), work <= 131072 * (path.len() + 1) * (path.len() + 1), mem <= 4096 * (path.len() + 1) * (path.len() + 1))
+{
+    if path.len() == 0u64 {
+        Ok(())
+    } else {
+        let pb = PathBuf::from_str(path);
+        let s = pb.as_str();
+        let n: u64 = s.len();
+        let c: u64 = pb.trimmed_end();
+        if c <= n {
+            // The walk's verdict travels out of the fold as a bare
+            // flag, not the `ResultIoErr` itself: an enum constructed
+            // in a `done` position here does not erase across this
+            // module's splice boundary (measured E5006 — the
+            // straight-line spelling below, `rename`'s shape, does).
+            // The mkdir step is spelled inline at its three sites,
+            // the prefix string freed before the branch that ends in
+            // `next`/`done` (a `free` inside those branches is not
+            // seen by the checker — measured E3003 on a minimal
+            // repro): an inherent helper taking the cap would pull
+            // the sys splice into every `PathBuf` example (the impl
+            // block links whole; measured E5003 in the audit's
+            // example leg), which is the same reason `close` is a
+            // module function and not a method.
+            let good: bool = fold (i = 1u64)
+              meas(n + 1u64 - i, LINEAR) inv(i <= n + 1u64) init by lia
+            {
+                if i < n {
+                    if i == c {
+                            let pre: own String = pb.copied(0u64, i);
+                            let r: i32 = cap.mkdir_path(pre.as_str());
+                            let ok: bool = if r == 0i32 {
+                                true
+                            } else {
+                                match metadata(pre.as_str(), cap) {
+                                    Ok(m) => m.is_dir,
+                                    Err(_) => false,
+                                }
+                            };
+                            pre.free();
+                            if ok {
+                                next i = i + 1u64;
+                            } else {
+                                done false;
+                            }
+                    } else if s[i] == 47u8 {
+                        if i < c {
+                            let pre: own String = pb.copied(0u64, i);
+                            let r: i32 = cap.mkdir_path(pre.as_str());
+                            let ok: bool = if r == 0i32 {
+                                true
+                            } else {
+                                match metadata(pre.as_str(), cap) {
+                                    Ok(m) => m.is_dir,
+                                    Err(_) => false,
+                                }
+                            };
+                            pre.free();
+                            if ok {
+                                next i = i + 1u64;
+                            } else {
+                                done false;
+                            }
+                        } else {
+                            next i = i + 1u64;
+                        }
+                    } else {
+                        next i = i + 1u64;
+                    }
+                } else if i == c {
+                        let pre: own String = pb.copied(0u64, i);
+                        let r: i32 = cap.mkdir_path(pre.as_str());
+                        let ok: bool = if r == 0i32 {
+                            true
+                        } else {
+                            match metadata(pre.as_str(), cap) {
+                                Ok(m) => m.is_dir,
+                                Err(_) => false,
+                            }
+                        };
+                        pre.free();
+                        if ok {
+                            next i = i + 1u64;
+                        } else {
+                            done false;
+                        }
+                } else {
+                    done true;
+                }
+            };
+            drop_path_buf(pb);
+            if good { Ok(()) } else { Err(IoErr::Failed) }
+        } else {
+            drop_path_buf(pb);
+            Err(IoErr::Failed)
+        }
+    }
+}

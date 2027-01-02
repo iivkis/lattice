@@ -2895,3 +2895,338 @@ pub fn main(cap: &mut Cap[fs]) -> i64 eff(fs) cost(time <= 4000000, work <= 4000
     let native = Command::new(&exe).output().unwrap();
     assert_eq!(native.status.code(), Some(42), "native exit code");
 }
+
+/// The `fs::create_dir_all` prefix walk and the `PathBuf` component
+/// queries over the sim provider: nested creation lands every
+/// ancestor as a directory row, a second walk over existing
+/// directories answers `Ok`, a plain file keeping a prefix name
+/// refuses `IoErr::Failed` (at the file and below it), the empty
+/// path and a root alone answer `Ok`, trailing slashes are ignored,
+/// and `parent`/`file_name`/`extension` answer the §12.2 component
+/// rules (owned values — the methods' doc comments record why the
+/// SPEC's borrowed views are not spelled). Trace carries no bind
+/// records (`b1|`), replay identical — the walk is facade logic over
+/// the provider trait, not new syscalls.
+#[test]
+fn fs_create_dir_all_executes_over_sim_provider() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("fs-create-dir-all-sim");
+    package(
+        &dir,
+        r#"use std::fs::IoErr;
+use std::fs::PathBuf;
+use std::fs::create_dir_all;
+use std::fs::drop_path_buf;
+use std::fs::metadata;
+use std::fs::read;
+use std::fs::write;
+use std::sim::fs::drop_mem;
+
+pub fn main() -> i64
+  provides(fs = std::sim::fs::Mem)
+  eff(fs) cost(time <= 4000000, work <= 4000000, mem <= 4000000)
+{
+  let mut cap = std::sim::fs::mem();
+  let mut verdict: i64 = 42i64;
+  match create_dir_all("logs/2027/01", &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -1i64; }
+  }
+  match metadata("logs/2027/01", &mut cap) {
+    Ok(m) => { if !m.is_dir { verdict = -2i64; } }
+    Err(_) => { verdict = -2i64; }
+  }
+  match metadata("logs/2027", &mut cap) {
+    Ok(m) => { if !m.is_dir { verdict = -3i64; } }
+    Err(_) => { verdict = -3i64; }
+  }
+  match create_dir_all("logs/2027/01", &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -4i64; }
+  }
+  let mut wb: own ByteBuf[8] = ByteBuf::new();
+  match wb.try_push(104u8) { Ok(_) => {} Err(_) => {} }
+  match wb.try_push(105u8) { Ok(_) => {} Err(_) => {} }
+  match write("logs/2027/01/a.txt", wb.as_bytes(), &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -5i64; }
+  }
+  wb.free();
+  match read("logs/2027/01/a.txt", &mut cap) {
+    Ok(v) => { if v.len() != 2u64 { verdict = -6i64; } v.free(); }
+    Err(_) => { verdict = -6i64; }
+  }
+  let mut fb: own ByteBuf[4] = ByteBuf::new();
+  match fb.try_push(120u8) { Ok(_) => {} Err(_) => {} }
+  match write("plain", fb.as_bytes(), &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -7i64; }
+  }
+  fb.free();
+  match create_dir_all("plain", &mut cap) {
+    Ok(_) => { verdict = -8i64; }
+    Err(IoErr::Failed) => {}
+    Err(_) => { verdict = -8i64; }
+  }
+  match create_dir_all("plain/sub", &mut cap) {
+    Ok(_) => { verdict = -9i64; }
+    Err(IoErr::Failed) => {}
+    Err(_) => { verdict = -9i64; }
+  }
+  match create_dir_all("", &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -10i64; }
+  }
+  match create_dir_all("/", &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -11i64; }
+  }
+  match create_dir_all("x/y/", &mut cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -12i64; }
+  }
+  match metadata("x/y", &mut cap) {
+    Ok(m) => { if !m.is_dir { verdict = -13i64; } }
+    Err(_) => { verdict = -13i64; }
+  }
+  let pb = PathBuf::from_str("a/b.tar.gz");
+  match pb.parent() {
+    Option::Some(parb) => {
+      let sv = parb.as_str();
+      if sv.len() == 1u64 {
+        if sv[0u64] != 97u8 { verdict = -14i64; }
+      } else { verdict = -14i64; }
+      drop_path_buf(parb);
+    }
+    Option::None => { verdict = -14i64; }
+  }
+  match pb.file_name() {
+    Option::Some(s) => {
+      let sv = s.as_str();
+      if sv.len() == 8u64 {
+        if sv[0u64] != 98u8 { verdict = -15i64; }
+        if sv[7u64] != 122u8 { verdict = -15i64; }
+      } else { verdict = -15i64; }
+      s.free();
+    }
+    Option::None => { verdict = -15i64; }
+  }
+  match pb.extension() {
+    Option::Some(s) => {
+      let sv = s.as_str();
+      if sv.len() == 2u64 {
+        if sv[0u64] != 103u8 { verdict = -16i64; }
+        if sv[1u64] != 122u8 { verdict = -16i64; }
+      } else { verdict = -16i64; }
+      s.free();
+    }
+    Option::None => { verdict = -16i64; }
+  }
+  drop_path_buf(pb);
+  let solo = PathBuf::from_str("solo");
+  match solo.parent() {
+    Option::Some(parb) => {
+      if parb.as_str().len() != 0u64 { verdict = -17i64; }
+      drop_path_buf(parb);
+    }
+    Option::None => { verdict = -17i64; }
+  }
+  drop_path_buf(solo);
+  let hid = PathBuf::from_str(".gitignore");
+  match hid.extension() {
+    Option::Some(s) => { verdict = -18i64; s.free(); }
+    Option::None => {}
+  }
+  match hid.parent() {
+    Option::Some(parb) => {
+      if parb.as_str().len() != 0u64 { verdict = -19i64; }
+      drop_path_buf(parb);
+    }
+    Option::None => { verdict = -19i64; }
+  }
+  drop_path_buf(hid);
+  let root = PathBuf::from_str("/");
+  match root.parent() {
+    Option::Some(parb) => { verdict = -20i64; drop_path_buf(parb); }
+    Option::None => {}
+  }
+  match root.file_name() {
+    Option::Some(s) => { verdict = -21i64; s.free(); }
+    Option::None => {}
+  }
+  drop_path_buf(root);
+  let dot = PathBuf::from_str(".");
+  match dot.file_name() {
+    Option::Some(s) => { verdict = -22i64; s.free(); }
+    Option::None => {}
+  }
+  match dot.parent() {
+    Option::Some(parb) => {
+      if parb.as_str().len() != 0u64 { verdict = -23i64; }
+      drop_path_buf(parb);
+    }
+    Option::None => { verdict = -23i64; }
+  }
+  drop_path_buf(dot);
+  drop_mem(cap);
+  verdict
+}"#,
+    );
+    let manifest = dir.join("lat.toml");
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(trace.matches("b1|").count(), 0, "trace:\n{trace}");
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+    let exe = dir.join("fscdasim_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}
+
+/// The same walk over the sys handler: `mkdir` binds create the
+/// ancestors for real, an existing directory prefix reads back
+/// through `stat` as success, a plain file in the way refuses
+/// `IoErr::Failed`, and a file written into the created tree reads
+/// back whole. No cleanup between the legs: the walk is idempotent
+/// by construction, so the native leg re-walking the VM leg's tree
+/// is itself part of the claim.
+#[test]
+fn fs_create_dir_all_executes_over_sys() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("fs-create-dir-all-sys");
+    let base = dir.to_str().unwrap().to_string();
+    let source = r#"use std::fs::IoErr;
+use std::fs::PathBuf;
+use std::fs::create_dir_all;
+use std::fs::drop_path_buf;
+use std::fs::metadata;
+use std::fs::read;
+use std::fs::write;
+
+pub fn main(cap: &mut Cap[fs]) -> i64
+  eff(fs) cost(time <= 4000000, work <= 4000000, mem <= 4000000)
+{
+  let mut verdict: i64 = 42i64;
+  match create_dir_all("__DIR__/deep/deeper", cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -1i64; }
+  }
+  match metadata("__DIR__/deep/deeper", cap) {
+    Ok(m) => { if !m.is_dir || m.is_file { verdict = -2i64; } }
+    Err(_) => { verdict = -2i64; }
+  }
+  match metadata("__DIR__/deep", cap) {
+    Ok(m) => { if !m.is_dir { verdict = -3i64; } }
+    Err(_) => { verdict = -3i64; }
+  }
+  match create_dir_all("__DIR__/deep/deeper", cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -4i64; }
+  }
+  let mut wb: own ByteBuf[8] = ByteBuf::new();
+  match wb.try_push(104u8) { Ok(_) => {} Err(_) => {} }
+  match wb.try_push(105u8) { Ok(_) => {} Err(_) => {} }
+  match write("__DIR__/deep/deeper/f.txt", wb.as_bytes(), cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -5i64; }
+  }
+  wb.free();
+  match read("__DIR__/deep/deeper/f.txt", cap) {
+    Ok(v) => { if v.len() != 2u64 { verdict = -6i64; } v.free(); }
+    Err(_) => { verdict = -6i64; }
+  }
+  let mut fb: own ByteBuf[4] = ByteBuf::new();
+  match fb.try_push(120u8) { Ok(_) => {} Err(_) => {} }
+  match write("__DIR__/blocker", fb.as_bytes(), cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -7i64; }
+  }
+  fb.free();
+  match create_dir_all("__DIR__/blocker", cap) {
+    Ok(_) => { verdict = -8i64; }
+    Err(IoErr::Failed) => {}
+    Err(_) => { verdict = -8i64; }
+  }
+  match create_dir_all("__DIR__/blocker/sub", cap) {
+    Ok(_) => { verdict = -9i64; }
+    Err(IoErr::Failed) => {}
+    Err(_) => { verdict = -9i64; }
+  }
+  match create_dir_all("__DIR__/trail/", cap) {
+    Ok(_) => {}
+    Err(_) => { verdict = -10i64; }
+  }
+  match metadata("__DIR__/trail", cap) {
+    Ok(m) => { if !m.is_dir { verdict = -11i64; } }
+    Err(_) => { verdict = -11i64; }
+  }
+  let pb = PathBuf::from_str("a/b.tar.gz");
+  match pb.extension() {
+    Option::Some(s) => {
+      let sv = s.as_str();
+      if sv.len() == 2u64 {
+        if sv[0u64] != 103u8 { verdict = -12i64; }
+        if sv[1u64] != 122u8 { verdict = -12i64; }
+      } else { verdict = -12i64; }
+      s.free();
+    }
+    Option::None => { verdict = -12i64; }
+  }
+  drop_path_buf(pb);
+  verdict
+}"#;
+    package(&dir, &source.replace("__DIR__", &base));
+    let manifest = dir.join("lat.toml");
+    let run = lat(&dir, &["run", manifest.to_str().unwrap()], &clang);
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+    let exe = dir.join("fscdasy_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}
