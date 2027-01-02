@@ -14943,6 +14943,36 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+        // `clone` deep-copies what the elements own, so it reaches the runtime
+        // only when every nested element kind is one the runtime clones
+        // (D-01.2): a `Copy` scalar, a `String`, or a `Vec` of those. A nominal
+        // element that owns a resource clones through program glue the runtime
+        // cannot call — the same refusal `free` makes for an element without
+        // `Free`.
+        if name == "clone" {
+            let mut nested = element.clone();
+            while let Some(elem) = nested {
+                if self.element_kind(&elem).is_none() {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Backend,
+                        span,
+                        format!(
+                            "`{head}[{}]::clone` would copy the element, and `{}` owns a \
+                             resource the runtime cannot clone (DEVIATIONS D-01.2); \
+                             clone the element through its own `Clone` impl instead",
+                            element.as_ref().map(|e| e.describe()).unwrap_or_default(),
+                            elem.describe()
+                        ),
+                    )
+                    .with_subcode(if is_deque {
+                        "DEQUE_ELEMENT"
+                    } else {
+                        "VEC_ELEMENT"
+                    }));
+                }
+                nested = elem_of(elem.strip_mode());
+            }
+        }
         // Draining the elements is a program: `__lat_drop_vec`/`__lat_drop_deque`
         // walks the container and calls `T::free` on each element before the
         // runtime releases the block. Emitted here, ahead of the runtime call
@@ -15016,6 +15046,21 @@ impl<'a> Lowerer<'a> {
                         label: Label::Public,
                     }
                 }
+            }
+            // §12.2 `clone(&self) -> Self`: the deep copy the derived `Clone`
+            // needs for an owned vector field. The element gate above refused
+            // the kinds the runtime cannot clone.
+            "clone" => {
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Vec::clone` takes no argument",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let ty = Type::new(TypeKind::Own(Box::new(receiver.strip_mode().clone())), span);
+                builtin("__lat_vec_clone", vec![ops[0]], ty)
             }
             // §12.2 `get(&self, i) -> Option[&T]` and `pop(&mut self) ->
             // Option[T]`, as `Option[T]`: this slice holds `Copy` elements, so
@@ -15925,6 +15970,13 @@ impl<'a> Lowerer<'a> {
             // (`&str` is text, `&[u8]` is bytes), and erasure carries both as
             // the same pointer+length pair.
             "as_bytes" => builtin("__lat_str_as_str", vec![ops[0]], bytes_ref()),
+            // `clone(&self) -> Self`: a deep copy at a fresh object, the field
+            // answer a derived `Clone` needs for an owned `String` field.
+            "clone" => builtin(
+                "__lat_str_clone",
+                vec![ops[0]],
+                Type::new(TypeKind::Own(Box::new(path_type("String", span))), span),
+            ),
             "push_str" => {
                 if ops.len() != 2 {
                     return Err(Diagnostic::new(
@@ -18740,8 +18792,14 @@ impl<'a> Lowerer<'a> {
         // `self.field.eq(&other.field)`; those must lower to a copy and a
         // comparison respectively. Copy aggregates use the same value without
         // consuming their receiver.
+        //
+        // The owned heap objects are the exception: a `&String`/`&Vec` receiver
+        // is itself `Copy`, but copying the borrow is not cloning the pointee —
+        // it would alias the allocation. Those heads fall through to their
+        // intrinsic deep-copy (`__lat_str_clone`/`__lat_vec_clone`) below.
         if name == "clone"
             && args.is_empty()
+            && !matches!(head.as_str(), "String" | "Vec" | "VecDeque")
             && (primitive_receiver || (copy_receiver && !concrete_signature))
         {
             let ret = sig

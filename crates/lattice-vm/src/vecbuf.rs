@@ -47,10 +47,10 @@ use lattice_lir::lir::LirTy;
 
 /// Bytes of the `Vec` object itself.
 pub const VECTOR_OBJECT_BYTES: usize = 64;
-const LEN_OFFSET: usize = 0;
+pub(crate) const LEN_OFFSET: usize = 0;
 const CAP_OFFSET: usize = 8;
-const DATA_OFFSET: usize = 16;
-const ELEM_SIZE_OFFSET: usize = 24;
+pub(crate) const DATA_OFFSET: usize = 16;
+pub(crate) const ELEM_SIZE_OFFSET: usize = 24;
 const KIND_OFFSET: usize = 32;
 /// Elements the first push reserves.
 const MIN_CAPACITY: u64 = 8;
@@ -253,6 +253,76 @@ fn free_vector(host: &mut dyn DerivedHost, object: u32) -> Result<(), Trap> {
     host.arena_mut().free(object)
 }
 
+/// A deep copy of the vector object at `object` (`Vec::clone`, and the field
+/// answer of a derived `Clone`): packed lanes copy block-for-block; table
+/// elements copy by kind — `Copy` values as they stand, `String`/`Vec`
+/// elements cloned recursively. Nominal elements never reach here: lowering
+/// refuses them, because their clone is program glue the runtime cannot call
+/// (the same wall `free` meets, DEVIATIONS D-01.2).
+fn clone_vector(host: &mut dyn DerivedHost, object: u32) -> Result<u32, Trap> {
+    let h = header(host, object)?;
+    let kind = read_u64(host, object, KIND_OFFSET)?;
+    let fresh = host.arena_mut().alloc(VECTOR_OBJECT_BYTES)?;
+    for offset in [
+        LEN_OFFSET,
+        CAP_OFFSET,
+        DATA_OFFSET,
+        ELEM_SIZE_OFFSET,
+        KIND_OFFSET,
+    ] {
+        write_u64(host, fresh, offset, 0)?;
+    }
+    write_u64(host, fresh, LEN_OFFSET, h.len)?;
+    write_u64(host, fresh, CAP_OFFSET, h.cap)?;
+    write_u64(host, fresh, ELEM_SIZE_OFFSET, h.elem_size)?;
+    write_u64(host, fresh, KIND_OFFSET, kind)?;
+    if h.cap > 0 {
+        let data = host.arena_mut().alloc((h.cap * h.stride()) as usize)?;
+        write_u64(host, fresh, DATA_OFFSET, u64::from(data))?;
+        if h.packed() && h.len > 0 {
+            let bytes = host
+                .arena()
+                .read(h.data, 0, (h.len * LANE_BYTES) as usize)?
+                .to_vec();
+            host.arena_mut().write(data, 0, &bytes)?;
+        }
+    }
+    if h.packed() {
+        host.vector_elements(fresh);
+        return Ok(fresh);
+    }
+    let elements = host.vector_elements(object).clone();
+    let mut cloned = Vec::with_capacity(elements.len());
+    for element in &elements {
+        cloned.push(match kind {
+            KIND_COPY => element.clone(),
+            KIND_STRING => match element {
+                Value::Ptr(ptr) => Value::Ptr(crate::strbuf::clone_object(host, *ptr)?),
+                other => {
+                    return Err(Trap::Runtime(format!(
+                        "vector `String` element is not an object: `{other:?}`"
+                    )))
+                }
+            },
+            KIND_VEC => match element {
+                Value::Ptr(ptr) => Value::Ptr(clone_vector(host, *ptr)?),
+                other => {
+                    return Err(Trap::Runtime(format!(
+                        "vector `Vec` element is not an object: `{other:?}`"
+                    )))
+                }
+            },
+            other => {
+                return Err(Trap::Runtime(format!(
+                    "vector clone of element kind {other} is not supported"
+                )))
+            }
+        });
+    }
+    *host.vector_elements(fresh) = cloned;
+    Ok(fresh)
+}
+
 /// Make room for one more element: the block is allocated on the first push and
 /// doubled when it is full, like the C runtime does byte for byte.
 ///
@@ -361,6 +431,13 @@ pub fn execute_typed(
             }
             host.vector_elements(object);
             Ok(DerivedResult::plain(Value::Ptr(object)))
+        }
+        "clone" => {
+            require(args, 1, operation)?;
+            let object = object_of(&args[0], operation)?;
+            Ok(DerivedResult::plain(Value::Ptr(clone_vector(
+                host, object,
+            )?)))
         }
         "push" => {
             require(args, 2, operation)?;

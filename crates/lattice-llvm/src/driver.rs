@@ -183,6 +183,13 @@ void *lat_str_from_str(const char *src, uint64_t len) {
   return s;
 }
 
+/* `String::clone`: a fresh object and byte block with the same contents, so
+   the copy grows and is freed independently of the source (the VM spells the
+   same copy in `strbuf::clone_object`). */
+void *lat_str_clone(void *s) {
+  return lat_str_from_str(lat_str_data(s), lat_str_fields(s)[0]);
+}
+
 /* `str::from_utf8(&[u8])`: RFC 3629 validation spelling the same DFA the
    VM host runs (`strbuf.rs` answers with std's `valid_up_to`). Returns
    UINT64_MAX for valid input, else the index where the first invalid
@@ -597,6 +604,8 @@ void lat_str_free(void *s) {
 /* What the elements own, from the static element type: the same three values
    `lattice-vm`'s `vecbuf` uses (`KIND_COPY`, `KIND_STRING`, `KIND_VEC`). */
 #define LAT_VECTOR_KIND_COPY 0u
+#define LAT_VECTOR_KIND_STRING 1u
+#define LAT_VECTOR_KIND_VEC 2u
 #define LAT_VECTOR_MIN_CAPACITY 8u
 
 static uint64_t *lat_vec_fields(void *v) { return (uint64_t *)v; }
@@ -633,6 +642,38 @@ void lat_vec_lane(void *v, uint64_t width) {
 void lat_vec_kind(void *v, uint64_t kind) {
   if (kind > 2) abort();
   lat_vec_fields(v)[4] = kind;
+}
+
+/* `Vec::clone`: a fresh object whose block copies the source's element for
+   element. `Copy` elements need nothing more; `String`/`Vec` elements are
+   pointers in the block, so each copied pointer is replaced by a clone —
+   the copy must not alias what the source owns. Nominal elements never
+   reach here: lowering refuses them, because their clone is program glue
+   (the same wall `free` meets, DEVIATIONS D-01.2). The VM spells the same
+   copy in `vecbuf::clone_vector`. */
+void *lat_vec_clone(void *v) {
+  uint64_t *f = lat_vec_fields(v);
+  void *copy = lat_vec_new();
+  uint64_t *cf = lat_vec_fields(copy);
+  cf[3] = f[3];
+  cf[4] = f[4];
+  if (f[1] != 0) {
+    cf[1] = f[1];
+    cf[2] = (uint64_t)(uintptr_t)lat_alloc(f[1] * f[3]);
+    memcpy((void *)(uintptr_t)cf[2], (void *)(uintptr_t)f[2],
+           (size_t)(f[0] * f[3]));
+  }
+  cf[0] = f[0];
+  if (f[4] == LAT_VECTOR_KIND_STRING) {
+    void **dst = (void **)(uintptr_t)cf[2];
+    void **src = (void **)(uintptr_t)f[2];
+    for (uint64_t i = 0; i < f[0]; i++) dst[i] = lat_str_clone(src[i]);
+  } else if (f[4] == LAT_VECTOR_KIND_VEC) {
+    void **dst = (void **)(uintptr_t)cf[2];
+    void **src = (void **)(uintptr_t)f[2];
+    for (uint64_t i = 0; i < f[0]; i++) dst[i] = lat_vec_clone(src[i]);
+  }
+  return copy;
 }
 
 void lat_vec_push(void *v, const void *element, uint64_t elem_size) {

@@ -35,6 +35,28 @@ fn run(name: &str, src: &str) -> String {
     stdout(&o).trim().to_string()
 }
 
+fn run_native(name: &str, src: &str) -> i64 {
+    let p = scratch(name, src);
+    let exe = p.with_extension("native");
+    let o = lat(&[
+        "build",
+        p.to_str().unwrap(),
+        "--target",
+        "llvm",
+        "-o",
+        exe.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "native build failed: {}{}",
+        stdout(&o),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let out = Command::new(&exe).output().expect("run native program");
+    out.status.code().unwrap_or(-1) as i64
+}
+
 fn ir(name: &str, src: &str) -> String {
     let p = scratch(name, src);
     let out = p.with_extension("ll");
@@ -287,4 +309,32 @@ pub fn main() -> i64
 }
 "#;
     assert_eq!(run("bytes_borrow", src), "42");
+}
+
+/// `String::clone` is a deep copy: the clone grows independently and the
+/// source stays usable through a shared borrow. Before the intrinsic,
+/// `clone` on a `String` was `E1004` — and a derived `Clone` over a
+/// `String` field inherited the refusal. The borrow shortcut in lowering
+/// must not turn `(&s).clone()` back into a copy of the borrow itself.
+#[test]
+fn a_cloned_string_is_a_deep_copy() {
+    let src = r#"
+pub fn main() -> i64
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let s = String::from_str("hi");
+  let c = (&s).clone();
+  c.push_str("!");
+  let ok = s.len() == 2u64 && c.len() == 3u64;
+  s.free();
+  c.free();
+  if ok { 42i64 } else { -1i64 }
+}
+"#;
+    assert!(
+        ir("clone", src).contains("@lat_str_clone"),
+        "native leg lost the clone intrinsic"
+    );
+    assert_eq!(run("clone", src), "42");
+    assert_eq!(run_native("clone", src), 42);
 }

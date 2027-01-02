@@ -71,12 +71,10 @@ pub fn execute(
         .map_err(|message| Trap::Runtime(format!("invalid derived schema: {message}")))?;
     let schema = schema::DeriveSchema::decode(&bytes)
         .map_err(|message| Trap::Runtime(format!("invalid derived schema: {message}")))?;
-    let args = {
-        let arena = host.arena();
-        args.iter()
-            .map(|value| materialize_derived_value(&schema, schema.root, value, arena, 0))
-            .collect::<Result<Vec<_>, _>>()?
-    };
+    let args = args
+        .iter()
+        .map(|value| materialize_derived_value(&schema, schema.root, value, host, 0))
+        .collect::<Result<Vec<_>, _>>()?;
     let args = args.as_slice();
     match operation {
         "debug" => {
@@ -242,7 +240,7 @@ fn materialize_derived_value(
     schema: &schema::DeriveSchema,
     id: u32,
     value: &Value,
-    arena: &crate::machine::Arena,
+    host: &mut dyn DerivedHost,
     depth: usize,
 ) -> Result<Value, Trap> {
     if depth > 128 {
@@ -255,7 +253,7 @@ fn materialize_derived_value(
         // the type put on the value: a reflector reads it instead of sniffing
         // the bytes, so `&str` and `&[u8]` cannot be confused for each other.
         Value::Slice { ptr, len, text } => {
-            let bytes = arena.read(*ptr, 0, *len as usize)?;
+            let bytes = host.arena().read(*ptr, 0, *len as usize)?;
             match resolve_ref(schema, id, 0)? {
                 // A view of wider elements is a run of values, not a byte
                 // sequence; decoding it as bytes would invent a shape.
@@ -283,25 +281,57 @@ fn materialize_derived_value(
             let pointer = *pointer;
             match node {
                 schema::DeriveType::Ref(inner) => {
-                    materialize_derived_value(schema, *inner, value, arena, depth + 1)
+                    materialize_derived_value(schema, *inner, value, host, depth + 1)
                 }
                 schema::DeriveType::Array { elem, len } => {
-                    materialize_array(schema, *elem, *len, pointer, arena, depth + 1)
+                    materialize_array(schema, *elem, *len, pointer, host, depth + 1)
                 }
                 schema::DeriveType::Int { bits, signed } => {
                     let size = (*bits as usize / 8).max(1);
-                    let bytes = arena.read(pointer, 0, size)?;
+                    let bytes = host.arena().read(pointer, 0, size)?;
                     Ok(read_derived_scalar(bytes, *bits, *signed))
                 }
-                schema::DeriveType::Bool => Ok(Value::Bool(arena.read(pointer, 0, 1)?[0] != 0)),
+                schema::DeriveType::Bool => {
+                    Ok(Value::Bool(host.arena().read(pointer, 0, 1)?[0] != 0))
+                }
                 schema::DeriveType::Float { bits } => {
                     let size = (*bits as usize / 8).max(1);
-                    Ok(read_derived_float(arena.read(pointer, 0, size)?, *bits))
+                    Ok(read_derived_float(
+                        host.arena().read(pointer, 0, size)?,
+                        *bits,
+                    ))
                 }
                 schema::DeriveType::Char => {
-                    let bytes = arena.read(pointer, 0, 4)?;
+                    let bytes = host.arena().read(pointer, 0, 4)?;
                     let scalar = u32::from_le_bytes(bytes.try_into().unwrap());
                     Ok(Value::Int(scalar as i128))
+                }
+                // An owned `String` is a heap object `{len, cap, data}`
+                // (`crate::strbuf`): its bytes are the field's value, read
+                // through the header — the traversal must see the text, not
+                // the address. Before this arm the pointer fell through
+                // cloned and every walker trapped on it ("JSON string is
+                // not a string" on any struct with a `String` field).
+                schema::DeriveType::String | schema::DeriveType::Str => {
+                    let header = host.arena().read(pointer, 0, 24)?;
+                    let len = u64::from_le_bytes(
+                        header[crate::strbuf::LEN_OFFSET..crate::strbuf::LEN_OFFSET + 8]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let data = u64::from_le_bytes(
+                        header[crate::strbuf::DATA_OFFSET..crate::strbuf::DATA_OFFSET + 8]
+                            .try_into()
+                            .unwrap(),
+                    ) as u32;
+                    let bytes = host.arena().read(data, 0, len as usize)?;
+                    Ok(Value::Str(view_text(bytes, true)?))
+                }
+                // An owned `Vec[T]` is a heap object whose storage splits in
+                // two (`crate::vecbuf`): packed eight-byte lanes in the arena
+                // block for scalar elements, host-held values for the rest.
+                schema::DeriveType::Vec(elem) => {
+                    materialize_vector(schema, *elem, pointer, host, depth + 1)
                 }
                 // Opaque and secret pointers are never dereferenced by derive.
                 schema::DeriveType::Secret(_)
@@ -311,12 +341,12 @@ fn materialize_derived_value(
             }
         }
         Value::Agg(items) => {
-            let materialize_item = |child_id: u32, item: &Value| {
-                materialize_derived_value(schema, child_id, item, arena, depth + 1)
+            let mut materialize_item = |child_id: u32, item: &Value| {
+                materialize_derived_value(schema, child_id, item, host, depth + 1)
             };
             match node {
                 schema::DeriveType::Ref(inner) => {
-                    materialize_derived_value(schema, *inner, value, arena, depth + 1)
+                    materialize_derived_value(schema, *inner, value, host, depth + 1)
                 }
                 schema::DeriveType::Struct(st) => {
                     if items.len() != st.fields.len() {
@@ -365,10 +395,10 @@ fn materialize_derived_value(
                     ))
                 }
                 schema::DeriveType::Option(inner) => {
-                    materialize_option_result(schema, items, *inner, None, arena, depth + 1)
+                    materialize_option_result(schema, items, *inner, None, host, depth + 1)
                 }
                 schema::DeriveType::Result(ok, err) => {
-                    materialize_option_result(schema, items, *ok, Some(*err), arena, depth + 1)
+                    materialize_option_result(schema, items, *ok, Some(*err), host, depth + 1)
                 }
                 _ => Ok(value.clone()),
             }
@@ -382,7 +412,7 @@ fn materialize_option_result(
     items: &[Value],
     ok: u32,
     err: Option<u32>,
-    arena: &crate::machine::Arena,
+    host: &mut dyn DerivedHost,
     depth: usize,
 ) -> Result<Value, Trap> {
     let Some(Value::Sym(tag)) = items.first() else {
@@ -396,8 +426,82 @@ fn materialize_option_result(
     if items.len() != 2 {
         return Ok(Value::Agg(items.to_vec()));
     }
-    let payload = materialize_derived_value(schema, payload_id, &items[1], arena, depth + 1)?;
+    let payload = materialize_derived_value(schema, payload_id, &items[1], host, depth + 1)?;
     Ok(Value::Agg(vec![Value::Sym(tag.clone()), payload]))
+}
+
+/// Materialise an owned `Vec[T]` heap object (`crate::vecbuf`): the header
+/// word at offset 24 decides where the elements live. A lane width means
+/// packed eight-byte lanes in the arena block at `data`; zero means the host
+/// side table holds the element values. Reading only the table (the first
+/// cut) made every scalar vector serialise as `[]` while `len` still
+/// answered correctly everywhere else.
+fn materialize_vector(
+    schema: &schema::DeriveSchema,
+    elem: u32,
+    object: u32,
+    host: &mut dyn DerivedHost,
+    depth: usize,
+) -> Result<Value, Trap> {
+    let header = host.arena().read(object, 0, 32)?;
+    let word = |offset: usize| u64::from_le_bytes(header[offset..offset + 8].try_into().unwrap());
+    let len = word(crate::vecbuf::LEN_OFFSET);
+    let data = word(crate::vecbuf::DATA_OFFSET) as u32;
+    let elem_size = word(crate::vecbuf::ELEM_SIZE_OFFSET);
+    if elem_size == crate::vecbuf::LANE_BYTES {
+        let mut out = Vec::with_capacity((len as usize).min(4096));
+        for index in 0..len {
+            let offset = usize::try_from(index)
+                .ok()
+                .and_then(|index| index.checked_mul(crate::vecbuf::LANE_BYTES as usize))
+                .ok_or_else(|| Trap::Runtime("vector byte offset overflow".into()))?;
+            let bytes = host.arena().read(data, offset, 8)?;
+            let lane = u64::from_le_bytes(bytes.try_into().unwrap());
+            let lane_bytes = lane.to_le_bytes();
+            let value = match ty(schema, elem)? {
+                schema::DeriveType::Int { bits, signed } => {
+                    let size = (*bits as usize / 8).max(1);
+                    read_derived_scalar(&lane_bytes[..size], *bits, *signed)
+                }
+                schema::DeriveType::Bool => Value::Bool(lane != 0),
+                schema::DeriveType::Float { bits } => {
+                    let size = (*bits as usize / 8).max(1);
+                    read_derived_float(&lane_bytes[..size], *bits)
+                }
+                schema::DeriveType::Char => Value::Int(lane as u32 as i128),
+                _ => {
+                    return Err(Trap::Runtime(
+                        "packed vector lane element requires a scalar layout".into(),
+                    ))
+                }
+            };
+            out.push(materialize_derived_value(
+                schema,
+                elem,
+                &value,
+                host,
+                depth + 1,
+            )?);
+        }
+        return Ok(Value::Agg(out));
+    }
+    if elem_size != 0 {
+        return Err(Trap::Runtime(format!(
+            "unsupported vector element width {elem_size}"
+        )));
+    }
+    let elements = host.vector_elements(object).clone();
+    let mut out = Vec::with_capacity(elements.len());
+    for item in &elements {
+        out.push(materialize_derived_value(
+            schema,
+            elem,
+            item,
+            host,
+            depth + 1,
+        )?);
+    }
+    Ok(Value::Agg(out))
 }
 
 fn materialize_array(
@@ -405,13 +509,13 @@ fn materialize_array(
     elem: u32,
     len: u64,
     pointer: u32,
-    arena: &crate::machine::Arena,
+    host: &mut dyn DerivedHost,
     depth: usize,
 ) -> Result<Value, Trap> {
     if is_u8(schema, elem) {
         let len = usize::try_from(len)
             .map_err(|_| Trap::Runtime("array length does not fit host memory".into()))?;
-        return Ok(Value::Bytes(arena.read(pointer, 0, len)?.to_vec()));
+        return Ok(Value::Bytes(host.arena().read(pointer, 0, len)?.to_vec()));
     }
     let size = derived_scalar_size(schema, elem)?;
     let mut values = Vec::with_capacity((len as usize).min(4096));
@@ -420,7 +524,7 @@ fn materialize_array(
             .ok()
             .and_then(|index| index.checked_mul(size))
             .ok_or_else(|| Trap::Runtime("array byte offset overflow".into()))?;
-        let bytes = arena.read(pointer, offset, size)?;
+        let bytes = host.arena().read(pointer, offset, size)?;
         let value = match ty(schema, elem)? {
             schema::DeriveType::Int { bits, signed } => read_derived_scalar(bytes, *bits, *signed),
             schema::DeriveType::Bool => Value::Bool(bytes[0] != 0),
@@ -438,7 +542,7 @@ fn materialize_array(
             schema,
             elem,
             &value,
-            arena,
+            host,
             depth + 1,
         )?);
     }

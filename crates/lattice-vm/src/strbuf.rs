@@ -27,9 +27,9 @@ use crate::value::Value;
 
 /// Bytes of the `String` object itself.
 pub const STRING_OBJECT_BYTES: usize = 64;
-const LEN_OFFSET: usize = 0;
+pub(crate) const LEN_OFFSET: usize = 0;
 const CAP_OFFSET: usize = 8;
-const DATA_OFFSET: usize = 16;
+pub(crate) const DATA_OFFSET: usize = 16;
 /// Smallest byte block a growing string allocates.
 const MIN_CAPACITY: usize = 8;
 
@@ -103,6 +103,14 @@ fn new_object(host: &mut dyn DerivedHost) -> Result<u32, Trap> {
     write_u64(host, object, CAP_OFFSET, MIN_CAPACITY as u64)?;
     write_u64(host, object, DATA_OFFSET, u64::from(data))?;
     Ok(object)
+}
+
+/// A deep copy of the string object at `ptr`: fresh object and byte block
+/// with the same contents, so the copy can grow and be freed independently
+/// (`String::clone`, and the `String`-element arm of a vector clone).
+pub(crate) fn clone_object(host: &mut dyn DerivedHost, ptr: u32) -> Result<u32, Trap> {
+    let bytes = bytes_of(host, &Value::Ptr(ptr))?;
+    object_from_bytes(host, &bytes)
 }
 
 /// An object holding a copy of `bytes`.
@@ -311,6 +319,15 @@ pub fn execute(
             Ok(DerivedResult::plain(Value::Ptr(object_from_bytes(
                 host, &bytes,
             )?)))
+        }
+        "clone" => {
+            require(args, 1, operation)?;
+            let Value::Ptr(ptr) = &args[0] else {
+                return Err(Trap::Unsupported(
+                    "`clone` needs an owned string object".into(),
+                ));
+            };
+            Ok(DerivedResult::plain(Value::Ptr(clone_object(host, *ptr)?)))
         }
         // `str::from_utf8(&[u8]) -> Result[&str, u64]`: the runtime answers
         // the sentinel `-1` for valid input, else the index where the first

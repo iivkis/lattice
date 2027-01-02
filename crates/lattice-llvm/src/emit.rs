@@ -1284,6 +1284,17 @@ fn emit_vector_runtime(
                 return;
             }
         },
+        "clone" => match arg(0) {
+            Some((vector, _)) => (
+                e.need_intrinsic("lat_vec_clone", "ptr", &["ptr"]),
+                "ptr",
+                vec![format!("ptr %v{vector}")],
+            ),
+            None => {
+                e.fail("`Vec::clone` needs a receiver");
+                return;
+            }
+        },
         "len" => match arg(0) {
             Some((vector, _)) => (
                 e.need_intrinsic("lat_vec_len", "i64", &["ptr"]),
@@ -1392,6 +1403,17 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
     };
     let (symbol, ret, arguments): (String, &str, Vec<String>) = match operation {
         "new" => (e.need_intrinsic("lat_str_new", "ptr", &[]), "ptr", vec![]),
+        "clone" => match arg(0) {
+            Some(src) => (
+                e.need_intrinsic("lat_str_clone", "ptr", &["ptr"]),
+                "ptr",
+                vec![src],
+            ),
+            None => {
+                e.fail("`String::clone` needs a receiver");
+                return;
+            }
+        },
         "push_buf" => match (arg(0), arg(1), num(2), num(3)) {
             (Some(acc), Some(base), Some(shift), Some(len)) => (
                 e.need_intrinsic("lat_str_push_buf", "ptr", &["ptr", "ptr", "i64", "i64"]),
