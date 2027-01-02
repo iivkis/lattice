@@ -10452,6 +10452,37 @@ impl<'a> Lowerer<'a> {
                 // cast was picked from the borrow too (`&f32 as f64` read as an
                 // integer cast).
                 let t = read_through(&t);
+                // Between byte and text views a cast is a reinterpretation,
+                // not a conversion: the two share a layout but not a
+                // validity proof, and the erased cast silently produced a
+                // wrong (empty) view (D-123). Bytes become text only
+                // through validation (`str::from_utf8`); the reverse
+                // direction spells `as_bytes`/`as_str` borrows instead.
+                let is_str_ref = |x: &Type| {
+                    matches!(&x.kind, TypeKind::Borrow { inner, .. }
+                        if matches!(&inner.kind, TypeKind::Path { path, .. }
+                            if path.segments.last().is_some_and(|s| s.name == "str")))
+                };
+                let is_byte_slice = |x: &Type| {
+                    matches!(&x.kind, TypeKind::Borrow { inner, .. }
+                        if matches!(&inner.kind, TypeKind::Slice(e) if head_name(e) == "u8"))
+                };
+                if (is_str_ref(ty) && is_byte_slice(&t.ty))
+                    || (is_byte_slice(ty) && is_str_ref(&t.ty))
+                {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        e.span,
+                        format!(
+                            "`{} as {}` reinterprets between bytes and text without validation; \
+                             spell `str::from_utf8(..)` for bytes→text (the `as &str` cast has \
+                             no correct lowering today, D-123)",
+                            type_key(&t.ty),
+                            type_key(ty),
+                        ),
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
                 let from = type_key(&t.ty);
                 let to = type_key(ty);
                 let kind = if is_float(&t.ty) && is_float(ty) {
@@ -18947,6 +18978,13 @@ impl<'a> Lowerer<'a> {
                     Some(len_lin.clone()),
                 ),
             };
+            // The view's base is the receiver as-is only when its elements
+            // live at the handle (`Arr[T, n]`, `&[T]`, `&str`); the header
+            // containers keep theirs elsewhere, and a view from the handle
+            // read the header words instead of the elements (D-123).
+            // `slice_operands` picks the base by receiver kind — and, for
+            // the inline buffers, shifts both bounds past the header.
+            let (base, idx_op, hi) = self.slice_operands(&r.ty, base, idx_op, hi, span)?;
             // The view *is* the base pointer (erasure keeps the identity), so
             // the expression has a value: passing `&xs[lo..hi]` to a callee must
             // hand over that pointer, not `unit` (DEVIATIONS D-82).
@@ -19031,6 +19069,115 @@ impl<'a> Lowerer<'a> {
             elem_ty,
             label: r.label,
         })
+    }
+
+    /// The `(base, lo, hi)` a slice view is taken over, by receiver kind
+    /// (D-123). `Arr[T, n]`, `&[T]` and `&str` receivers keep the handle:
+    /// their elements live where it points. A `Vec[T]`'s elements live in
+    /// the block its header points at (`__lat_vec_data`); a `String`'s in
+    /// its byte block (the `as_str` view, then the sub-range); the fixed
+    /// buffers' inline after the padded length header, so both bounds
+    /// shift by the header measured in elements — the same shift
+    /// `as_bytes`/`as_slice` spell with `SliceAt`.
+    fn slice_operands(
+        &mut self,
+        receiver_ty: &Type,
+        base: ValueId,
+        lo: ValueId,
+        hi: ValueId,
+        span: Span,
+    ) -> Result<(ValueId, ValueId, ValueId), Diagnostic> {
+        if let Some(element) = vec_element(receiver_ty) {
+            let data = self.emit(
+                Op::Call {
+                    target: CallTarget::Builtin("__lat_vec_data".to_string()),
+                    nargs: 1,
+                },
+                vec![base],
+                vec![],
+            );
+            let ret = Type::new(
+                TypeKind::Borrow {
+                    lifetime: None,
+                    mutable: false,
+                    inner: Box::new(element),
+                },
+                span,
+            );
+            self.annotate_call(data, vec![], vec![ret], BTreeMap::new());
+            return Ok((data, lo, hi));
+        }
+        match head_name(receiver_ty).as_str() {
+            "String" => {
+                let view = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin("__lat_str_as_str".to_string()),
+                        nargs: 1,
+                    },
+                    vec![base],
+                    vec![],
+                );
+                self.annotate_call(
+                    view,
+                    vec![],
+                    vec![borrowed_type(path_type("str", span), span)],
+                    BTreeMap::new(),
+                );
+                Ok((view, lo, hi))
+            }
+            "ByteBuf" | "StringBuf" => {
+                let shift = buffer_data_offset(1);
+                Ok((
+                    base,
+                    self.shift_bound(lo, shift, span),
+                    self.shift_bound(hi, shift, span),
+                ))
+            }
+            "DynVec" => {
+                let element = dynvec_element(receiver_ty).ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "a slice of `DynVec[T, cap]` needs its element type",
+                    )
+                    .with_subcode("TYPE_MISMATCH")
+                })?;
+                let stride = dynvec_stride(&element).ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Erasure,
+                        span,
+                        format!(
+                            "a slice of `DynVec[{}]` needs the element's byte stride, and \
+                             lowering computes one only for scalars (DEVIATIONS D-01.4)",
+                            element.describe()
+                        ),
+                    )
+                    .with_subcode("BUFFER_CAPACITY")
+                })?;
+                let shift = buffer_data_offset(stride) / stride;
+                Ok((
+                    base,
+                    self.shift_bound(lo, shift, span),
+                    self.shift_bound(hi, shift, span),
+                ))
+            }
+            _ => Ok((base, lo, hi)),
+        }
+    }
+
+    /// `bound + shift` — the header shift a buffer slice's bounds carry
+    /// (see `slice_operands`).
+    fn shift_bound(&mut self, bound: ValueId, shift: u32, span: Span) -> ValueId {
+        let by = self.const_operand(i128::from(shift), path_type("u64", span));
+        self.emit(
+            Op::Arith {
+                kind: ArithKind::Add,
+                ty: PrimTy::U64,
+                mode: ArithMode::Wrap,
+            },
+            vec![bound, by],
+            vec![],
+        )
     }
 
     fn lower_if(

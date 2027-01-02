@@ -2565,8 +2565,8 @@ impl<'p> Machine<'p> {
             LirInstr::Call {
                 target,
                 args,
+                rets,
                 aggregate,
-                ..
             } => {
                 if let Some(cap) = target.strip_prefix("cap:") {
                     let granted = self.caps.iter().any(|c| c == cap);
@@ -2619,7 +2619,7 @@ impl<'p> Machine<'p> {
                 };
                 match plan {
                     CallPlan::Vec => {
-                        let executed = crate::vecbuf::execute(target, vals, self)?;
+                        let executed = crate::vecbuf::execute_typed(target, vals, rets, self)?;
                         if let Some((index, replacement)) = executed.update {
                             let Some((operand, _)) = args.get(index) else {
                                 return Err(Trap::Runtime(
@@ -4971,7 +4971,7 @@ fn read_scalar(bytes: &[u8], ty: &LirTy) -> Result<Value, Trap> {
     }
 }
 
-fn write_scalar(v: &Value, ty: &LirTy, size: usize) -> Result<Vec<u8>, Trap> {
+pub(crate) fn write_scalar(v: &Value, ty: &LirTy, size: usize) -> Result<Vec<u8>, Trap> {
     let mut out = vec![0u8; size];
     match ty {
         LirTy::Unit => {}

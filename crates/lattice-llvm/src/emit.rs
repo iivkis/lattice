@@ -1054,6 +1054,42 @@ fn emit_vector_runtime(
                 return;
             }
         },
+        // `__lat_vec_data(v)`: the element block field (+16) as a pointer —
+        // the base a slice view is then taken over (D-123). The `at` arm
+        // below opens with the same field load and adds the index offset;
+        // here the loaded pointer is the whole answer.
+        "data" => match arg(0) {
+            Some((vector, _)) => {
+                let declared = rets.first().cloned().unwrap_or_else(|| LirTy::Ptr {
+                    to: Box::new(LirTy::u64()),
+                    mutable: false,
+                });
+                let Some(out) = dst.or_else(|| e.fresh_value()) else {
+                    e.fail("no fresh SSA id for a vector data block");
+                    return;
+                };
+                let Some(field) = e.fresh_value() else {
+                    e.fail("no fresh SSA id for the element block field");
+                    return;
+                };
+                let Some(base) = e.fresh_value() else {
+                    e.fail("no fresh SSA id for the element block");
+                    return;
+                };
+                let _ = writeln!(
+                    e.out,
+                    "  %v{field} = getelementptr inbounds i8, ptr %v{vector}, i64 16"
+                );
+                let _ = writeln!(e.out, "  %v{base} = load i64, ptr %v{field}, align 8");
+                let _ = writeln!(e.out, "  %v{out} = inttoptr i64 %v{base} to ptr");
+                e.types.insert(out, declared);
+                return;
+            }
+            _ => {
+                e.fail("`__lat_vec_data` needs a vector");
+                return;
+            }
+        },
         // Element access is emitted inline: the object carries the element
         // block, so element `i` lives at `data + i * elem_size`. A scalar is
         // loaded at its own width; an aggregate's LIR value *is* its address, so

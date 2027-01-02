@@ -637,3 +637,60 @@ fn a_view_index_is_an_index_into_the_data() {
     assert_eq!(o.status.code(), Some(0), "{}{}", stdout(&o), stderr(&o));
     assert_eq!(stdout(&o), "[AZ] 65 90\n0\n");
 }
+
+/// A slice view of a fixed-capacity buffer reads the inline bytes past
+/// the length header, not the header word itself (D-123): `&b[0u64..n]`
+/// over `[65, 66, 67]` reads `[65, 66, ...]`. Before the fix the view
+/// started at the header, so both executors answered the length byte
+/// (`3, 0, ...`) — the same answer `as_bytes` never gave. All three
+/// buffer kinds, both executors.
+#[test]
+fn slice_views_read_buffer_data_not_the_header() {
+    let src = r#"#[test]
+fn buffer_slices_agree(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 100000, work <= 100000, mem <= 10000)
+{
+  let mut b: own ByteBuf[8] = ByteBuf::new();
+  match b.try_push(65u8) { Ok(_) => {} Err(_) => {} }
+  match b.try_push(66u8) { Ok(_) => {} Err(_) => {} }
+  match b.try_push(67u8) { Ok(_) => {} Err(_) => {} }
+  let nb: u64 = b.len();
+  let bs = &b[0u64..nb];
+  let bb0: u8 = if bs.len() > 0u64 { bs[0u64] } else { 0u8 };
+  let bb1: u8 = if bs.len() > 1u64 { bs[1u64] } else { 0u8 };
+  let bl: u64 = bs.len();
+  b.free();
+  let mut d: own DynVec[u8, 8] = DynVec::new();
+  match d.try_push(65u8) { Ok(_) => {} Err(_) => {} }
+  match d.try_push(66u8) { Ok(_) => {} Err(_) => {} }
+  match d.try_push(67u8) { Ok(_) => {} Err(_) => {} }
+  let nd: u64 = d.len();
+  let ds = &d[0u64..nd];
+  let db0: u8 = if ds.len() > 0u64 { ds[0u64] } else { 0u8 };
+  let db1: u8 = if ds.len() > 1u64 { ds[1u64] } else { 0u8 };
+  let dl: u64 = ds.len();
+  d.free();
+  let made: Result[own StringBuf[8], u64] = StringBuf::from_str("ABC");
+  let sb: (u8, u8, u64) = match made {
+    Ok(b) => {
+      let nn: u64 = b.len();
+      let ss = &b[0u64..nn];
+      let x0: u8 = if ss.len() > 0u64 { ss[0u64] } else { 0u8 };
+      let x1: u8 = if ss.len() > 1u64 { ss[1u64] } else { 0u8 };
+      let xl: u64 = ss.len();
+      b.free();
+      (x0, x1, xl)
+    }
+    Err(_) => (0u8, 0u8, 0u64),
+  };
+  bb0 == 65u8 && bb1 == 66u8 && bl == 3u64 && db0 == 65u8 && db1 == 66u8
+    && dl == 3u64 && sb.0 == 65u8 && sb.1 == 66u8 && sb.2 == 3u64
+}
+"#;
+    let p = scratch("slice-both", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("vm == native"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
+}

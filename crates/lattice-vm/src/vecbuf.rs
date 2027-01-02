@@ -41,8 +41,9 @@
 //! once at `Vec::new`; the runtime never guesses it from the bytes.
 
 use crate::derive::{DerivedHost, DerivedResult};
-use crate::machine::Trap;
+use crate::machine::{write_scalar, Trap};
 use crate::value::Value;
+use lattice_lir::lir::LirTy;
 
 /// Bytes of the `Vec` object itself.
 pub const VECTOR_OBJECT_BYTES: usize = 64;
@@ -329,6 +330,19 @@ pub fn execute(
     args: &[Value],
     host: &mut dyn DerivedHost,
 ) -> Result<DerivedResult, Trap> {
+    execute_typed(target, args, &[], host)
+}
+
+/// `execute` with the call's erased result types. Only `__lat_vec_data`
+/// (D-123) needs them: materialising an unpacked vector's element block
+/// encodes each element at the element type the annotation carries, and
+/// the runtime's values alone do not name that type.
+pub fn execute_typed(
+    target: &str,
+    args: &[Value],
+    rets: &[LirTy],
+    host: &mut dyn DerivedHost,
+) -> Result<DerivedResult, Trap> {
     let operation = target
         .strip_prefix("__lat_vec_")
         .ok_or_else(|| Trap::Runtime(format!("malformed vector call `{target}`")))?;
@@ -507,6 +521,67 @@ pub fn execute(
                     "`{other:?}` is not a vector value"
                 ))),
             }
+        }
+        // `__lat_vec_data(v)`: the element block behind the handle — the
+        // base a slice view is taken over (D-123). A packed vector answers
+        // its block (still null on an empty vector; a zero-length view
+        // never dereferences it). An unpacked vector's elements are the
+        // runtime's values, not bytes in a block, so the block is
+        // materialised: each element encoded at the element type's stride
+        // into a fresh allocation the view reads. The snapshot is never
+        // freed — a slice value owns nothing to free it with — where the
+        // native view aliases the block, so the legs agree on the bytes a
+        // slice reads, not on what later mutation does to them. An
+        // element with no byte image (a `Str`/`Bytes`/`Agg` value) refuses
+        // honestly rather than viewing bytes that are not the elements.
+        "data" => {
+            require(args, 1, operation)?;
+            if let Value::Bytes(bytes) = &args[0] {
+                let ptr = host.arena_mut().alloc(bytes.len().max(1))?;
+                host.arena_mut().write(ptr, 0, bytes)?;
+                return Ok(DerivedResult::plain(Value::Ptr(ptr)));
+            }
+            let object = object_of(&args[0], operation)?;
+            let h = header(host, object)?;
+            if h.packed() {
+                return Ok(DerivedResult::plain(Value::Ptr(h.data)));
+            }
+            // The annotation is a borrow of the element, which erases to
+            // the element type itself for a scalar and to `Ptr` of it for
+            // an aggregate — the same decoding the native `at` emission
+            // spells (a `Ptr` to a non-aggregate *is* the element type).
+            let elem = match rets.first() {
+                Some(LirTy::Ptr { to, .. })
+                    if matches!(**to, LirTy::Struct { .. } | LirTy::Arr { .. }) =>
+                {
+                    (**to).clone()
+                }
+                Some(other) => other.clone(),
+                None => {
+                    return Err(Trap::Unsupported(
+                        "`__lat_vec_data` needs the element type (no result annotation)"
+                            .to_string(),
+                    ));
+                }
+            };
+            let size = elem.size().unwrap_or(0) as usize;
+            if size == 0 {
+                return Err(Trap::Unsupported(format!(
+                    "`__lat_vec_data` cannot materialise a zero-sized element ({elem:?})"
+                )));
+            }
+            let elements = host.vector_elements(object).clone();
+            let block = host.arena_mut().alloc(elements.len() * size)?;
+            for (i, element) in elements.iter().enumerate() {
+                let bytes = write_scalar(element, &elem, size).map_err(|e| {
+                    Trap::Unsupported(format!(
+                        "a slice of a table-backed vector cannot be materialised in the VM \
+                         (D-123): element {i} has no byte image: {e:?}"
+                    ))
+                })?;
+                host.arena_mut().write(block, i * size, &bytes)?;
+            }
+            Ok(DerivedResult::plain(Value::Ptr(block)))
         }
         // Order-preserving removal: the value leaves the table and the tail keeps
         // its order, which is what the native `memmove` does byte for byte.
