@@ -33,7 +33,8 @@
 use crate::walk::{visit_block, visit_expr};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
-    Block, CostDim, Expr, ExprKind, FnDecl, Item, ItemKind, Param, ParamKind,
+    CostDim, Expr, ExprKind, FnDecl, GenericParam, Item, ItemKind, Param, ParamKind, Type, TypeArg,
+    TypeKind,
 };
 use std::collections::BTreeSet;
 
@@ -64,7 +65,20 @@ pub fn check_items(items: &[Item]) -> Vec<Diagnostic> {
 }
 
 fn check_decl(decl: &FnDecl) -> Vec<Diagnostic> {
-    let params: BTreeSet<String> = param_names(&decl.params);
+    // Value parameters bound loops by appearing in the trip count; a
+    // const generic bounds a `step` by being the field's population, so
+    // it is a candidate here too (`docs/SIMULATION.md` §4.3).
+    let mut params: BTreeSet<String> = param_names(&decl.params);
+    let const_generics: BTreeSet<String> = decl
+        .generics
+        .params
+        .iter()
+        .filter_map(|g| match g {
+            GenericParam::Const(id, _) => Some(id.name.clone()),
+            _ => None,
+        })
+        .collect();
+    params.extend(const_generics.iter().cloned());
     if params.is_empty() {
         return Vec::new();
     }
@@ -75,7 +89,7 @@ fn check_decl(decl: &FnDecl) -> Vec<Diagnostic> {
         identifiers(clause, &mut contracted);
     }
     let mut loops = Vec::new();
-    collect_loops(&decl.body, &mut loops);
+    collect_loops(decl, &mut loops);
     if let Some(recursion) = recursion_params(decl, &params) {
         loops.push(recursion);
     }
@@ -177,10 +191,46 @@ fn recursion_params(decl: &FnDecl, params: &BTreeSet<String>) -> Option<Loop> {
     found
 }
 
-fn collect_loops(block: &Block, out: &mut Vec<Loop>) {
-    visit_block(block, &mut |e| {
+fn collect_loops(decl: &FnDecl, out: &mut Vec<Loop>) {
+    // A `step` has no trip-count expression: its count is the source
+    // field's population. When the source is a parameter of a generic
+    // field type, the const generics in that type are what the bound
+    // has to grow with; a concrete field trips a constant number of
+    // times and attributes nothing.
+    let const_generics: BTreeSet<String> = decl
+        .generics
+        .params
+        .iter()
+        .filter_map(|g| match g {
+            GenericParam::Const(id, _) => Some(id.name.clone()),
+            _ => None,
+        })
+        .collect();
+    let param_tys: std::collections::BTreeMap<String, &Type> = decl
+        .params
+        .iter()
+        .filter_map(|p| match &p.kind {
+            ParamKind::Named { name, ty, .. } => Some((name.name.clone(), ty)),
+            _ => None,
+        })
+        .collect();
+    visit_block(&decl.body, &mut |e| {
         // A declared measure is the trip count; without one, the condition
         // itself is what the parameter has to appear in.
+        if let ExprKind::Step { src, .. } = &e.kind {
+            if let Some(ty) = param_tys.get(&src.name) {
+                let mut ids = BTreeSet::new();
+                type_identifiers(ty, &mut ids);
+                let hits: Vec<String> = ids.intersection(&const_generics).cloned().collect();
+                if !hits.is_empty() {
+                    out.push(Loop {
+                        kind: "`step`",
+                        params: hits,
+                    });
+                }
+            }
+            return;
+        }
         let (kind, counted): (&'static str, Option<&Expr>) = match &e.kind {
             ExprKind::While { cond, meas, .. } => (
                 "`while` loop",
@@ -216,6 +266,58 @@ fn identifiers(e: &Expr, out: &mut BTreeSet<String>) {
             }
         }
     });
+}
+
+/// Identifiers a type mentions: path roots and const-generic arguments,
+/// recursively. For a `step` source of type `&Wave1D[N]` this finds `N`.
+fn type_identifiers(ty: &Type, out: &mut BTreeSet<String>) {
+    match &ty.kind {
+        TypeKind::Path { path, args } => {
+            if let Some(root) = path.segments.first() {
+                out.insert(root.name.clone());
+            }
+            for arg in args {
+                type_arg_identifiers(arg, out);
+            }
+        }
+        TypeKind::Own(inner) => type_identifiers(inner, out),
+        TypeKind::Borrow { inner, .. } => type_identifiers(inner, out),
+        TypeKind::Slice(inner) => type_identifiers(inner, out),
+        TypeKind::Tuple(items) => {
+            for item in items {
+                type_identifiers(item, out);
+            }
+        }
+        TypeKind::Exists { ty, body, .. } => {
+            type_identifiers(ty, out);
+            type_identifiers(body, out);
+        }
+        TypeKind::Impl(bounds) => {
+            for bound in bounds {
+                if let Some(root) = bound.path.segments.first() {
+                    out.insert(root.name.clone());
+                }
+                for arg in &bound.args {
+                    type_arg_identifiers(arg, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn type_arg_identifiers(arg: &TypeArg, out: &mut BTreeSet<String>) {
+    match arg {
+        TypeArg::Type(ty) => type_identifiers(ty, out),
+        TypeArg::Const(e) => identifiers(e, out),
+        TypeArg::Range(lo, hi) => {
+            identifiers(lo, out);
+            if let Some(hi) = hi {
+                identifiers(hi, out);
+            }
+        }
+        TypeArg::Lifetime(_) => {}
+    }
 }
 
 #[cfg(test)]

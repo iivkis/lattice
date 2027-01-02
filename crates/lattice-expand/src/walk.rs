@@ -112,6 +112,9 @@ fn walk_expr(e: &Expr, on_block: &mut impl FnMut(&Block), f: &mut impl FnMut(&Ex
                 walk_block(b, on_block, f);
             }
         }
+        ExprKind::Step { body, .. } => {
+            walk_block(body, on_block, f);
+        }
         ExprKind::Fold { meas, body, .. } => {
             if let Some((m, _)) = meas {
                 walk_expr(m, on_block, f);

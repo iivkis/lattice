@@ -666,6 +666,13 @@ impl Parser {
             TokenKind::Kw("type") => ItemKind::TypeAlias(self.parse_type_alias()?),
             TokenKind::Kw("const") => ItemKind::Const(self.parse_const()?),
             TokenKind::Kw("struct") => ItemKind::Struct(self.parse_struct()?),
+            // Soft keyword (`docs/SIMULATION.md` \u{a7}4.1): `field Name { ... }`
+            // at item position, never a reserved word.
+            TokenKind::Ident(s)
+                if s == "field" && matches!(self.nth(1).kind, TokenKind::Ident(_)) =>
+            {
+                ItemKind::Field(self.parse_field_decl()?)
+            }
             TokenKind::Kw("enum") => ItemKind::Enum(self.parse_enum()?),
             TokenKind::Kw("trait") => ItemKind::Trait(self.parse_trait()?),
             TokenKind::Kw("impl") => ItemKind::Impl(self.parse_impl()?),
@@ -2433,7 +2440,12 @@ impl Parser {
             TokenKind::Kw("for") => self.parse_for(),
             TokenKind::Kw("while") => self.parse_while(),
             TokenKind::Kw("fold") => self.parse_fold(),
+
             TokenKind::Kw("par") => self.parse_par(),
+            // Soft keyword (`docs/SIMULATION.md` \u{a7}4.3): `step src -> dst { ... }`
+            // in expression position; a variable or function named `step`
+            // (the stream-step idiom) is untouched.
+            TokenKind::Ident(ref s) if s == "step" && self.at_step_form() => self.parse_step(),
             TokenKind::Ident(ref s) if self.in_contract && (s == "forall" || s == "exists") => {
                 self.parse_contract_expr()
             }
@@ -2895,6 +2907,29 @@ impl Parser {
         )
     }
 
+    /// `step src -> dst { … }` (`docs/SIMULATION.md` §4.3): one
+    /// synchronous field step over the plain locals `src` (read) and
+    /// `dst` (written, rebound to the stepped value afterwards).
+    /// Is the cursor at `step IDENT ->`? The one lookahead that makes
+    /// the soft keyword `step` unambiguous.
+    fn at_step_form(&self) -> bool {
+        matches!(self.nth(1).kind, TokenKind::Ident(_))
+            && matches!(self.nth(2).kind, TokenKind::P(Punct::Arrow))
+    }
+
+    fn parse_step(&mut self) -> Expr {
+        let start = self.cur().span;
+        self.bump(); // `step`
+        let src = self.ident().unwrap_or_else(|| Ident::new("_", start));
+        self.expect(Punct::Arrow);
+        let dst = self.ident().unwrap_or_else(|| Ident::new("_", start));
+        let body = self.parse_block();
+        Expr::new(
+            ExprKind::Step { src, dst, body },
+            start.join(self.cur().span),
+        )
+    }
+
     fn parse_par(&mut self) -> Expr {
         let start = self.cur().span;
         self.bump();
@@ -3213,6 +3248,118 @@ impl Parser {
             name,
             generics,
             fields,
+        })
+    }
+
+    /// `field Name[generics] { col: Ty, …, edge: Tor | Clamp | Fixed(v),
+    /// nbr: Nbr1 }` (`docs/SIMULATION.md` §4.1): columns and the two
+    /// policy entries share one comma list; the entry name decides.
+    fn parse_field_decl(&mut self) -> Option<FieldDeclItem> {
+        let start = self.cur().span;
+        self.bump(); // `field`
+        let name = self.ident()?;
+        let generics = self.parse_generics();
+        self.expect(Punct::LBrace);
+        let mut columns = Vec::new();
+        let mut edge: Option<(FieldEdge, Span)> = None;
+        let mut radius: Option<(u64, Span)> = None;
+        while !self.at(Punct::RBrace) && !self.at_eof() {
+            let estart = self.cur().span;
+            let attrs = self.parse_attrs();
+            let vis = self.parse_vis();
+            let ename = match self.ident() {
+                Some(n) => n,
+                None => break,
+            };
+            self.expect(Punct::Colon);
+            if ename.name == "edge" {
+                if matches!(&self.cur().kind, TokenKind::Ident(s) if s == "Fixed") {
+                    self.bump();
+                    self.expect(Punct::LParen);
+                    let v = self.parse_expr();
+                    self.expect(Punct::RParen);
+                    if edge.is_some() {
+                        self.error(estart, "`field` declares `edge:` twice");
+                    }
+                    edge = Some((FieldEdge::Fixed(Box::new(v)), estart.join(self.cur().span)));
+                } else {
+                    let tag = self.ident()?;
+                    let fe = match tag.name.as_str() {
+                        "Tor" => FieldEdge::Tor,
+                        "Clamp" => FieldEdge::Clamp,
+                        other => {
+                            self.error(
+                                tag.span,
+                                format!(
+                                    "unknown field edge `{other}` (expected Tor, Clamp or Fixed(value))"
+                                ),
+                            );
+                            FieldEdge::Clamp
+                        }
+                    };
+                    if edge.is_some() {
+                        self.error(estart, "`field` declares `edge:` twice");
+                    }
+                    edge = Some((fe, estart.join(tag.span)));
+                }
+            } else if ename.name == "nbr" {
+                let tag = self.ident()?;
+                let r = match tag.name.as_str() {
+                    "Nbr1" => 1u64,
+                    other => {
+                        self.error(
+                            tag.span,
+                            format!("unknown neighbourhood `{other}` (expected Nbr1)"),
+                        );
+                        1u64
+                    }
+                };
+                if radius.is_some() {
+                    self.error(estart, "`field` declares `nbr:` twice");
+                }
+                radius = Some((r, estart.join(tag.span)));
+            } else {
+                let ty = self.parse_type();
+                columns.push(FieldDecl {
+                    attrs,
+                    vis,
+                    name: ename,
+                    ty,
+                    span: estart.join(self.cur().span),
+                });
+            }
+            if !self.eat(Punct::Comma) {
+                break;
+            }
+        }
+        self.expect(Punct::RBrace);
+        let span = start.join(self.cur().span);
+        let (edge, edge_span) = match edge {
+            Some(e) => e,
+            None => {
+                self.error(
+                    span,
+                    "`field` needs an `edge:` entry (Tor, Clamp or Fixed(value))",
+                );
+                (FieldEdge::Clamp, span)
+            }
+        };
+        let (radius, nbr_span) = match radius {
+            Some(r) => r,
+            None => {
+                self.error(span, "`field` needs an `nbr:` entry (Nbr1)");
+                (1, span)
+            }
+        };
+        Some(FieldDeclItem {
+            name,
+            generics,
+            columns,
+            edge,
+            edge_span,
+            radius,
+            nbr_span,
+            span,
         })
     }
 

@@ -204,6 +204,20 @@ impl FnSignature {
     }
 }
 
+/// What the `step` lowering needs to know about a `field` declaration
+/// (`docs/SIMULATION.md` §4.1, §4.3) after expansion has turned it into a
+/// struct of `Arr[T, N]` columns: the size parameter's name, the column
+/// names in declaration order, the edge policy and the neighbourhood
+/// radius. Keyed in [`TypeTable::field_infos`] by the same qualified name
+/// as `qualified_structs`.
+#[derive(Clone, Debug, Default)]
+pub struct FieldInfo {
+    pub size_param: String,
+    pub columns: Vec<String>,
+    pub edge: Option<lattice_ast::surface::FieldEdge>,
+    pub radius: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TypeTable {
     pub functions: BTreeMap<String, FnSignature>,
@@ -252,6 +266,11 @@ pub struct TypeTable {
     /// keep only root declarations and bare standard fallbacks, so two types
     /// that merely share a spelling are never one entry.
     pub qualified_structs: BTreeMap<String, StructInfo>,
+    /// `field` declarations by qualified name (`docs/SIMULATION.md` §4.1):
+    /// the edge policy and radius the `step` lowering reads. Filled by
+    /// `field_expand` right after the table is built, like
+    /// `cap_elaboration`.
+    pub field_infos: BTreeMap<String, FieldInfo>,
     pub qualified_enums: BTreeMap<String, EnumInfo>,
     pub aliases: BTreeMap<String, Type>,
     /// `#[foreign(...)]` predicates for opaque handles: (thread_safe, c_type)

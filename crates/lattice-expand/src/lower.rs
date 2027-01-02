@@ -160,6 +160,240 @@ impl Typed {
     }
 }
 
+/// One `field` column as the `step` lowering sees it (`docs/SIMULATION.md`
+/// §4.3): the element type, the whole column type and the linear form of
+/// its length — the same form the index obligations are stated over.
+#[derive(Clone)]
+struct StepCol {
+    name: String,
+    elem_ty: Type,
+    col_ty: Type,
+    len_lin: LinExpr,
+}
+
+/// An enclosing `step` whose body is being lowered (`docs/SIMULATION.md`
+/// §4.3): the source and destination buffers, the field's edge policy and
+/// radius, and the loop values (`i`, the population size) the
+/// neighbour-read rewriting needs. Pushed by `lower_step` for the duration
+/// of the body; the read/write hooks below consult the innermost one.
+#[derive(Clone)]
+struct StepCtx {
+    src: String,
+    dst: String,
+    cols: Vec<StepCol>,
+    edge: lattice_ast::surface::FieldEdge,
+    radius: i64,
+    iv: ValueId,
+    hi: ValueId,
+}
+
+fn note(found: &mut Option<Diagnostic>, d: Diagnostic) {
+    if found.is_none() {
+        *found = Some(d);
+    }
+}
+
+fn step_err(span: Span, sub: &'static str, msg: impl Into<String>) -> Diagnostic {
+    Diagnostic::new(ErrorCode::Type, span, msg.into()).with_subcode(sub)
+}
+
+/// Does this pattern bind `name` anywhere inside it?
+fn pattern_binds(pattern: &Pattern, name: &str) -> bool {
+    match pattern {
+        Pattern::Bind(id) | Pattern::Ref(id) | Pattern::Own(id) => id.name == name,
+        Pattern::Tuple(items, _) => items.iter().any(|p| pattern_binds(p, name)),
+        Pattern::Range { lo, hi, .. } => pattern_binds(lo, name) || pattern_binds(hi, name),
+        Pattern::Path {
+            args: Some(args), ..
+        } => args.iter().any(|p| pattern_binds(p, name)),
+        Pattern::Struct { fields, .. } => fields
+            .iter()
+            .any(|(_, p)| p.as_ref().is_some_and(|p| pattern_binds(p, name))),
+        _ => false,
+    }
+}
+
+/// The root binding name of a place-shaped expression (`dst.temp[i]` →
+/// `dst`), for the reads/writes a step body may or may not make.
+fn expr_root_name(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Path { path, .. } => path.segments.first().map(|s| s.name.clone()),
+        ExprKind::Field { recv, .. } => expr_root_name(recv),
+        ExprKind::Index { recv, .. } => expr_root_name(recv),
+        _ => None,
+    }
+}
+
+fn step_lit_int(e: &Expr) -> Option<i128> {
+    match &e.kind {
+        ExprKind::Lit(Lit::Int { value, .. }) => Some(*value),
+        _ => None,
+    }
+}
+
+/// The offset of a step-body index form (`i`, `i - 1`, `i + 1`, `1 + i`)
+/// relative to the step's own `i`; anything else is not a neighbourhood
+/// read this mechanism can boundary-adjust, and is refused rather than
+/// quietly lowered with an out-of-range trap at the seam.
+fn step_offset(index: &Expr, radius: i64, span: Span) -> Result<i64, Diagnostic> {
+    let is_i = |e: &Expr| match &e.kind {
+        ExprKind::Path { path, .. } => path.segments.len() == 1 && path.segments[0].name == "i",
+        _ => false,
+    };
+    let form_err = || {
+        step_err(
+            span,
+            "STEP_INDEX_FORM",
+            "a step body reads the source at `i`, `i - 1` or `i + 1` within the \
+             field's neighbourhood radius; other indices are not neighbour \
+             reads and cannot be boundary-adjusted (docs/SIMULATION.md \u{a7}4.3)",
+        )
+    };
+    let k: i128 = match &index.kind {
+        ExprKind::Path { .. } if is_i(index) => 0,
+        ExprKind::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+        } if is_i(lhs) => step_lit_int(rhs).ok_or_else(form_err)?,
+        ExprKind::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+        } if is_i(rhs) => step_lit_int(lhs).ok_or_else(form_err)?,
+        ExprKind::Binary {
+            op: BinOp::Sub,
+            lhs,
+            rhs,
+        } if is_i(lhs) => -step_lit_int(rhs).ok_or_else(form_err)?,
+        _ => return Err(form_err()),
+    };
+    if k < 0 {
+        if -k > radius as i128 {
+            return Err(step_err(
+                span,
+                "STEP_RADIUS",
+                format!(
+                    "neighbour offset {k} is outside this field's neighbourhood \
+                     (radius {radius}); reads past the seam are only defined \
+                     inside the declared radius"
+                ),
+            ));
+        }
+    } else if k > radius as i128 {
+        return Err(step_err(
+            span,
+            "STEP_RADIUS",
+            format!(
+                "neighbour offset {k} is outside this field's neighbourhood \
+                 (radius {radius}); reads past the seam are only defined \
+                 inside the declared radius"
+            ),
+        ));
+    }
+    Ok(k as i64)
+}
+
+/// The synthetic index expression `i`, `i + k` or `i - k` the boundary
+/// lowering feeds to the ordinary index machinery inside its in-range arm.
+fn step_index_expr(k: i64, span: Span) -> Expr {
+    let i_expr = Expr::new(
+        ExprKind::Path {
+            path: Path::single(Ident::new("i", span)),
+            args: Vec::new(),
+        },
+        span,
+    );
+    if k == 0 {
+        return i_expr;
+    }
+    let lit = Expr::new(
+        ExprKind::Lit(Lit::Int {
+            value: k.unsigned_abs() as i128,
+            suffix: None,
+        }),
+        span,
+    );
+    Expr::new(
+        ExprKind::Binary {
+            op: if k > 0 { BinOp::Add } else { BinOp::Sub },
+            lhs: Box::new(i_expr),
+            rhs: Box::new(lit),
+        },
+        span,
+    )
+}
+
+/// Is this index expression exactly the plain path `i`?
+fn is_plain_i(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Path { path, .. } => path.segments.len() == 1 && path.segments[0].name == "i",
+        _ => false,
+    }
+}
+
+/// Validate one assignment place against the step contract
+/// (`docs/SIMULATION.md` §4.3): the source is never written, and the
+/// destination is written only as `dst.<column>[i]` — the current cell,
+/// exactly once per column per step. Shared by the body scanner and by
+/// the place-assignment hook, so both state the same rule.
+fn validate_step_write(
+    place: &lattice_ast::surface::Place,
+    src: &str,
+    dst: &str,
+    columns: &[String],
+) -> Result<(), Diagnostic> {
+    use lattice_ast::surface::PlaceStep;
+    if place.root.name == src {
+        return Err(step_err(
+            place.root.span,
+            "STEP_WRITE_SRC",
+            format!(
+                "a step body never writes its source `{src}`: the source is \
+                 the previous frame every neighbour read sees, which is what \
+                 makes the update synchronous"
+            ),
+        ));
+    }
+    if place.root.name != dst {
+        return Ok(());
+    }
+    match place.steps.as_slice() {
+        [PlaceStep::Field(col), PlaceStep::Index(idx)] => {
+            if !columns.iter().any(|c| c == &col.name) {
+                return Err(step_err(
+                    col.span,
+                    "STEP_UNKNOWN_COLUMN",
+                    format!(
+                        "`{}` is not a column of this field; a step writes \
+                         the declared columns at the current cell",
+                        col.name
+                    ),
+                ));
+            }
+            if !is_plain_i(idx) {
+                return Err(step_err(
+                    idx.span,
+                    "STEP_WRITE_INDEX",
+                    "a step body writes the destination at `i` only: every \
+                     cell is written exactly once per step, at its own \
+                     index, so no cell of the new frame can be skipped or \
+                     written twice by a shifted store",
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(step_err(
+            place.root.span,
+            "STEP_WRITE_FORM",
+            format!(
+                "a step body writes the destination as `{dst}.<column>[i]`; \
+                 whole-column or partial writes are not a synchronous step"
+            ),
+        )),
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Bind {
     /// The type was written by the programmer (annotated `let`, parameter), so
@@ -2626,6 +2860,7 @@ fn collect_quantifier_candidates(e: &Expr, out: &mut Vec<Expr>) {
         | ExprKind::For { .. }
         | ExprKind::While { .. }
         | ExprKind::Fold { .. }
+        | ExprKind::Step { .. }
         | ExprKind::Par { .. }
         | ExprKind::Closure { .. }
         | ExprKind::MacroCall { .. }
@@ -3335,9 +3570,10 @@ fn assigned_names_in_expr(e: &Expr, leaves_root: LeavesRoot<'_>, out: &mut BTree
                 assigned_names(&arm.body, leaves_root, out);
             }
         }
-        ExprKind::For { body, .. } | ExprKind::While { body, .. } | ExprKind::Fold { body, .. } => {
-            assigned_names(body, leaves_root, out)
-        }
+        ExprKind::For { body, .. }
+        | ExprKind::While { body, .. }
+        | ExprKind::Fold { body, .. }
+        | ExprKind::Step { body, .. } => assigned_names(body, leaves_root, out),
         ExprKind::Tuple(items) => {
             for item in items {
                 assigned_names_in_expr(item, leaves_root, out);
@@ -4108,6 +4344,10 @@ pub struct Lowerer<'a> {
     loop_head: Option<RegionId>,
     loop_exit: Option<RegionId>,
     loop_state_args: Vec<ValueId>,
+    /// Enclosing `step` forms whose bodies are being lowered (innermost
+    /// last): the neighbour-read rewriting and the destination-write
+    /// contract consult this stack (`docs/SIMULATION.md` §4.3).
+    step_ctxs: Vec<StepCtx>,
     policy_notes: Vec<(String, String)>,
     par_discards: Vec<(Span, String)>,
     /// Closure bodies lowered as their own Core functions (D-93): a closure is
@@ -4244,6 +4484,7 @@ impl<'a> Lowerer<'a> {
             loop_head: None,
             loop_exit: None,
             loop_state_args: Vec::new(),
+            step_ctxs: Vec::new(),
             policy_notes: Vec::new(),
             par_discards: Vec::new(),
             closure_fns: Vec::new(),
@@ -10863,6 +11104,7 @@ impl<'a> Lowerer<'a> {
                 body,
                 e.span,
             ),
+            ExprKind::Step { src, dst, body } => self.lower_step(src, dst, body, e.span),
             ExprKind::Par { with, lanes } => {
                 self.lower_par(with.as_ref(), lanes, par_destination.as_ref(), e.span)
             }
@@ -12106,6 +12348,13 @@ impl<'a> Lowerer<'a> {
         value: &Expr,
         span: Span,
     ) -> Result<Typed, Diagnostic> {
+        // The step contract, re-checked at the one site every place
+        // store passes through (the body scanner already stated it):
+        // the source is never written, the destination only at `dst.col[i]`.
+        if let Some(ctx) = self.step_ctxs.last().cloned() {
+            let columns: Vec<String> = ctx.cols.iter().map(|c| c.name.clone()).collect();
+            validate_step_write(place, &ctx.src, &ctx.dst, &columns)?;
+        }
         let root = place.root.name.clone();
         let Some(binding) = self.lookup(&root).cloned() else {
             return Err(self.unknown_name(&root, place.root.span));
@@ -19329,6 +19578,12 @@ impl<'a> Lowerer<'a> {
         ty_arg: &Option<Type>,
         span: Span,
     ) -> Result<Typed, Diagnostic> {
+        // A neighbour read of the enclosing step's source is rewritten
+        // with the field's edge policy before the ordinary path sees it
+        // (`docs/SIMULATION.md` §4.3); everything else falls through.
+        if let Some(t) = self.try_step_read(recv, index, range_end, span)? {
+            return Ok(t);
+        }
         match self.lower_index_parts(recv, None, index, range_end, ty_arg, span)? {
             IndexPlace::Slice(t) => Ok(t),
             IndexPlace::Element {
@@ -20465,6 +20720,917 @@ impl<'a> Lowerer<'a> {
     }
 
     #[allow(clippy::too_many_arguments)] // the lowering context is passed explicitly
+    /// Structural scan of a step body before any of it is lowered
+    /// (`docs/SIMULATION.md` §4.3): the destination is never read, the
+    /// source is never written, no binding shadows the step's `i`, no
+    /// loop-control statement escapes the sweep, and every column is
+    /// written unconditionally at the top level — the properties that
+    /// make the generated loop a synchronous step rather than an
+    /// in-place sweep. The lowering hooks re-check the write/read forms
+    /// as a safety net for paths this walk does not model.
+    fn scan_step_body(
+        &self,
+        body: &Block,
+        src: &str,
+        dst: &str,
+        columns: &[String],
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let mut found: Option<Diagnostic> = None;
+        crate::walk::visit_block(body, &mut |e: &Expr| match &e.kind {
+            ExprKind::Path { path, .. } => {
+                if path.segments.first().is_some_and(|s| s.name == dst) {
+                    note(
+                        &mut found,
+                        step_err(
+                            e.span,
+                            "STEP_READ_DST",
+                            format!(
+                                "a step body never reads its destination `{dst}`: \
+                                 reads see the previous frame, so a read of the \
+                                 half-written destination would be a sequential \
+                                 sweep, not a synchronous step"
+                            ),
+                        ),
+                    );
+                }
+            }
+            ExprKind::Closure { .. } => {
+                note(
+                    &mut found,
+                    step_err(
+                        e.span,
+                        "STEP_CLOSURE",
+                        "closures inside a step body are not supported yet: a \
+                         closure would capture the buffers outside the \
+                         per-cell discipline this form checks",
+                    ),
+                );
+            }
+            ExprKind::Step { .. } => {
+                note(
+                    &mut found,
+                    step_err(
+                        e.span,
+                        "STEP_NESTED",
+                        "a step body does not contain another `step` in v1; \
+                         name the inner buffers and step them outside",
+                    ),
+                );
+            }
+            ExprKind::For { var, .. } if var.name == "i" => {
+                note(
+                    &mut found,
+                    step_err(
+                        var.span,
+                        "STEP_SHADOW_I",
+                        "a step body does not rebind `i`: it is the step's \
+                         own cell index, and neighbour reads are stated \
+                         over it",
+                    ),
+                );
+            }
+            ExprKind::Fold { state, .. } => {
+                for slot in state {
+                    if slot.name.name == "i" {
+                        note(
+                            &mut found,
+                            step_err(
+                                slot.name.span,
+                                "STEP_SHADOW_I",
+                                "a step body does not rebind `i`: it is the \
+                                 step's own cell index",
+                            ),
+                        );
+                    }
+                }
+            }
+            ExprKind::Match { arms, .. } => {
+                for arm in arms {
+                    if pattern_binds(&arm.pattern, "i") {
+                        note(
+                            &mut found,
+                            step_err(
+                                arm.pattern.span(),
+                                "STEP_SHADOW_I",
+                                "a step body does not rebind `i`: it is the \
+                                 step's own cell index",
+                            ),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        });
+        crate::walk::visit_blocks(body, &mut |b: &Block| {
+            for stmt in &b.stmts {
+                match stmt {
+                    Stmt::AssignPlace { place, .. } => {
+                        if found.is_none() {
+                            if let Err(d) = validate_step_write(place, src, dst, columns) {
+                                found = Some(d);
+                            }
+                        }
+                    }
+                    Stmt::Assign { name, .. } => {
+                        if name.name == src {
+                            note(
+                                &mut found,
+                                step_err(
+                                    name.span,
+                                    "STEP_WRITE_SRC",
+                                    format!("a step body never rebinds its source `{src}`"),
+                                ),
+                            );
+                        } else if name.name == dst {
+                            note(
+                                &mut found,
+                                step_err(
+                                    name.span,
+                                    "STEP_REBIND_DST",
+                                    format!(
+                                        "a step body writes the destination \
+                                     `{dst}` column-wise at `i`, it does not \
+                                     rebind the whole buffer"
+                                    ),
+                                ),
+                            );
+                        } else if name.name == "i" {
+                            note(
+                                &mut found,
+                                step_err(
+                                    name.span,
+                                    "STEP_ASSIGN_I",
+                                    "`i` is the step's cell index and is not assignable",
+                                ),
+                            );
+                        }
+                    }
+                    Stmt::Let { pattern, .. } if pattern_binds(pattern, "i") => {
+                        note(
+                            &mut found,
+                            step_err(
+                                pattern.span(),
+                                "STEP_SHADOW_I",
+                                "a step body does not rebind `i`: it is the \
+                             step's own cell index",
+                            ),
+                        );
+                    }
+                    Stmt::Break { .. } => note(
+                        &mut found,
+                        step_err(
+                            b.span,
+                            "STEP_CONTROL",
+                            "a step body has no `break`: the sweep runs over \
+                         every cell exactly once",
+                        ),
+                    ),
+                    Stmt::Continue { .. } => note(
+                        &mut found,
+                        step_err(
+                            b.span,
+                            "STEP_CONTROL",
+                            "a step body has no `continue`: skipping a cell \
+                         would leave part of the destination unwritten",
+                        ),
+                    ),
+                    Stmt::Next { .. } => note(
+                        &mut found,
+                        step_err(
+                            b.span,
+                            "STEP_CONTROL",
+                            "a step body has no `next`: it is not a fold",
+                        ),
+                    ),
+                    Stmt::Done { span: s, .. } | Stmt::Yield { span: s, .. } => {
+                        note(
+                            &mut found,
+                            step_err(
+                                *s,
+                                "STEP_CONTROL",
+                                "a step body has no `done`/`yield`: it is not a fold",
+                            ),
+                        );
+                    }
+                    Stmt::Stop { span: s, .. } => note(
+                        &mut found,
+                        step_err(
+                            *s,
+                            "STEP_CONTROL",
+                            "a step body has no `stop`: it is not a fold",
+                        ),
+                    ),
+                    Stmt::Return { span: s, .. } => note(
+                        &mut found,
+                        step_err(
+                            *s,
+                            "STEP_CONTROL",
+                            "a step body does not `return`: leaving mid-sweep \
+                         would discard a half-written destination; guard \
+                         the step instead",
+                        ),
+                    ),
+                    _ => {}
+                }
+            }
+        });
+        if let Some(d) = found {
+            return Err(d);
+        }
+        // Every column written unconditionally at the top level (through
+        // bare nested blocks): after the sweep no cell of the destination
+        // holds its caller-supplied initial value, so the destination's
+        // starting content is unobservable by construction.
+        let mut written: BTreeSet<String> = BTreeSet::new();
+        fn collect_top(block: &Block, dst: &str, out: &mut BTreeSet<String>) {
+            use lattice_ast::surface::PlaceStep;
+            for stmt in &block.stmts {
+                match stmt {
+                    Stmt::AssignPlace { place, .. } if place.root.name == dst => {
+                        if let [PlaceStep::Field(col), ..] = place.steps.as_slice() {
+                            out.insert(col.name.clone());
+                        }
+                    }
+                    Stmt::Expr(e) | Stmt::Value(e) => {
+                        if let ExprKind::Block(inner) = &e.kind {
+                            collect_top(inner, dst, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        collect_top(body, dst, &mut written);
+        let missing: Vec<&String> = columns.iter().filter(|c| !written.contains(*c)).collect();
+        if !missing.is_empty() {
+            return Err(step_err(
+                span,
+                "STEP_UNWRITTEN_COLUMN",
+                format!(
+                    "a step body writes every column of `{dst}` at `i` \
+                     unconditionally; {} not written at the top level. \
+                     Write it on every iteration (a conditional store \
+                     leaves the cell at its initial value, which a \
+                     synchronous step must not depend on)",
+                    missing
+                        .iter()
+                        .map(|c| format!("`{dst}.{c}[i]`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Generate the loop for `step src -> dst { … }`
+    /// (`docs/SIMULATION.md` §4.3), mirroring `lower_for`'s scaffolding:
+    /// a head region carrying `i` and the destination struct, a guard
+    /// `i < n` with `n` the source column length, the body with `i` and
+    /// `dst` declared, and a back edge. Neighbour reads of the source
+    /// never reach this loop's body lowering unadjusted — the index
+    /// hook rewrites them with the field's edge policy.
+    fn lower_step(
+        &mut self,
+        src_id: &Ident,
+        dst_id: &Ident,
+        body: &Block,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let src_name = src_id.name.clone();
+        let dst_name = dst_id.name.clone();
+        if src_name == dst_name {
+            return Err(step_err(
+                span,
+                "STEP_SAME_BUFFER",
+                format!(
+                    "`step {src_name} -> {dst_name}` would read and write \
+                     one buffer: a step is synchronous, so it needs a \
+                     second field buffer as destination — step into it, \
+                     then swap the two (the caller owns the buffers; the \
+                     step never allocates or copies)"
+                ),
+            ));
+        }
+        let src_bind = self
+            .lookup(&src_name)
+            .cloned()
+            .ok_or_else(|| self.unknown_name(&src_name, src_id.span))?;
+        let dst_bind = self
+            .lookup(&dst_name)
+            .cloned()
+            .ok_or_else(|| self.unknown_name(&dst_name, dst_id.span))?;
+        // The field type, seen through `own`/`&` on the source.
+        let mut field_ty = src_bind.ty.clone();
+        while let TypeKind::Borrow { inner, .. } | TypeKind::Own(inner) = &field_ty.kind {
+            field_ty = (**inner).clone();
+        }
+        let head = head_name(&field_ty);
+        let info = {
+            let qualified_key = if self.module.is_empty() {
+                head.clone()
+            } else {
+                format!("{}::{head}", self.module.join("::"))
+            };
+            self.table
+                .field_infos
+                .get(&qualified_key)
+                .or_else(|| self.table.field_infos.get(&head))
+                .cloned()
+        };
+        let Some(info) = info else {
+            return Err(step_err(
+                src_id.span,
+                "STEP_NOT_A_FIELD",
+                format!(
+                    "`{src_name}` has type `{}`: `step` steps fields, so \
+                     the source must have a `field` type",
+                    src_bind.ty.describe()
+                ),
+            ));
+        };
+        if matches!(dst_bind.ty.kind, TypeKind::Borrow { .. }) {
+            return Err(step_err(
+                dst_id.span,
+                "STEP_DST_BORROW",
+                format!(
+                    "step destination `{dst_name}` must be an owned local \
+                     of the field type (declared `mut`, or a parameter): \
+                     the sweep writes its columns cell by cell"
+                ),
+            ));
+        }
+        if !self.types_match(&dst_bind.ty, &field_ty) {
+            return Err(step_err(
+                dst_id.span,
+                "STEP_TYPE_MISMATCH",
+                format!(
+                    "step destination `{dst_name}` has type `{}`, source \
+                     `{src_name}` has type `{}`: a step keeps one field \
+                     type for the whole frame",
+                    dst_bind.ty.describe(),
+                    field_ty.describe()
+                ),
+            ));
+        }
+        if !dst_bind.mutable && !dst_bind.param {
+            return Err(step_err(
+                dst_id.span,
+                "STEP_DST_NOT_MUT",
+                format!(
+                    "step destination `{dst_name}` must be declared `mut`: \
+                     the sweep writes into it (§3.4)"
+                ),
+            ));
+        }
+        let sinfo = self
+            .table
+            .struct_for(&field_ty, &self.module)
+            .cloned()
+            .ok_or_else(|| {
+                step_err(
+                    src_id.span,
+                    "STEP_NOT_A_FIELD",
+                    format!("`{src_name}` is not a field type"),
+                )
+            })?;
+        self.scan_step_body(body, &src_name, &dst_name, &info.columns, span)?;
+        // Column shapes under the source's instantiation.
+        let subs: BTreeMap<String, TypeArg> = sinfo
+            .generic_arities
+            .iter()
+            .zip(type_args(&field_ty))
+            .map(|(n, a)| (n.clone(), a.clone()))
+            .collect();
+        let mut cols: Vec<StepCol> = Vec::new();
+        for cname in &info.columns {
+            let Some((_, fty)) = sinfo.fields.iter().find(|(n, _)| n == cname) else {
+                continue;
+            };
+            let col_ty = substitute(fty, &subs);
+            let elem_ty = elem_of(&col_ty).unwrap_or_else(|| path_type("u8", span));
+            let len_lin = bound_of(&col_ty)
+                .unwrap_or_else(|| LinExpr::var(format!("#len({src_name}.{cname})")));
+            cols.push(StepCol {
+                name: cname.clone(),
+                elem_ty,
+                col_ty,
+                len_lin,
+            });
+        }
+        if cols.is_empty() {
+            return Err(step_err(
+                src_id.span,
+                "STEP_NOT_A_FIELD",
+                format!("`{src_name}` is not a field type"),
+            ));
+        }
+        let index_ty = path_type("u64", span);
+        // The population size `n`, read off the first column once. The
+        // guard and every boundary computation use this one value, so a
+        // symbolic `N` and a concrete `N` take the same path (a closed
+        // column's length folds to its constant in erasure, D-136).
+        let src_typed = Typed {
+            op: src_bind.op.clone(),
+            ty: src_bind.ty.clone(),
+            label: src_bind.label,
+        };
+        let src_op = self.materialise(&src_typed);
+        let col0_pos = sinfo
+            .fields
+            .iter()
+            .position(|(n, _)| n == &cols[0].name)
+            .unwrap_or(0) as u32;
+        let col0_op = self.emit_typed(
+            Op::Field {
+                index: col0_pos,
+                ty: head.clone(),
+            },
+            vec![src_op],
+            vec![LitVal::Sym(cols[0].name.clone())],
+            cols[0].col_ty.clone(),
+        );
+        let hi_v = self.emit(Op::Len, vec![col0_op], vec![]);
+        let hi_lin = cols[0].len_lin.clone();
+        let dst_typed = Typed {
+            op: dst_bind.op.clone(),
+            ty: dst_bind.ty.clone(),
+            label: dst_bind.label,
+        };
+        let dst_init = self.materialise(&dst_typed);
+        let zero_v = self.materialise(&Typed::lit(LitVal::Int(0), index_ty.clone()));
+        let dst_home = self.binding_scope(&dst_name);
+        let head_r = self.new_region("step.head");
+        let body_r = self.new_region("step.body");
+        let exit = self.new_region("step.exit");
+        let pre_region = self.regions[self.cur].id;
+        self.set_term(
+            pre_region,
+            Terminator::Jmp {
+                target: head_r,
+                args: vec![zero_v, dst_init],
+            },
+        );
+        // Head parameters: `i` and the destination frame.
+        self.cur = self.index_of(head_r);
+        let iv = self.fresh_value();
+        self.regions[self.cur].params.push((iv, index_ty.clone()));
+        let dst_param = self.fresh_value();
+        self.regions[self.cur]
+            .params
+            .push((dst_param, field_ty.clone()));
+        let guard = self.emit_to(
+            head_r,
+            Op::Cmp(lattice_ast::core::CmpPred::Lt),
+            vec![iv, hi_v],
+            vec![],
+        );
+        self.set_term(
+            head_r,
+            Terminator::Br {
+                cond: guard,
+                then_args: vec![],
+                then_region: body_r,
+                else_args: vec![dst_param],
+                else_region: exit,
+            },
+        );
+        // Body: `0 <= i < n` are the hypotheses; `i` is not assignable
+        // and the destination is the carried frame.
+        let saved_hyps = self.hyps.clone();
+        let head_facts = vec![
+            sub_const(LinExpr::var(ghost_name("i")).sub(&hi_lin), -1),
+            LinExpr::var(ghost_name("i")).neg(),
+        ];
+        self.cur = self.index_of(body_r);
+        self.push_scope();
+        self.invalidate_value_facts(&dst_name);
+        self.declare(
+            "i",
+            index_ty.clone(),
+            Operand::Value(iv),
+            Label::Public,
+            false,
+        );
+        self.push_binding_facts("i", &index_ty);
+        self.declare(
+            &dst_name,
+            field_ty.clone(),
+            Operand::Value(dst_param),
+            Label::Public,
+            true,
+        );
+        self.mark_mutable(&dst_name, true);
+        self.push_binding_facts(&dst_name, &field_ty);
+        self.hyps.extend(head_facts);
+        self.capture_region_context(body_r);
+        self.fixed.push("i".to_string());
+        self.loop_state_args = vec![iv, dst_param];
+        self.step_ctxs.push(StepCtx {
+            src: src_name.clone(),
+            dst: dst_name.clone(),
+            cols: cols.clone(),
+            edge: info
+                .edge
+                .clone()
+                .unwrap_or(lattice_ast::surface::FieldEdge::Clamp),
+            radius: info.radius as i64,
+            iv,
+            hi: hi_v,
+        });
+        let body_result = self.lower_block(body);
+        let dst_after = self.snapshot_state(&[(dst_name.clone(), field_ty.clone())]);
+        self.step_ctxs.pop();
+        self.fixed.pop();
+        self.pop_scope();
+        let _ = body_result?;
+        self.hyps.assign(saved_hyps);
+        // Back edge: `i + 1` and the destination frame the body produced.
+        let one = self.emit(
+            Op::Ghost {
+                note: "const 1".into(),
+            },
+            vec![],
+            vec![LitVal::Int(1)],
+        );
+        self.value_ty.insert(one, path_type("u64", span));
+        let iv_next = self.emit(
+            Op::Arith {
+                kind: ArithKind::Add,
+                ty: PrimTy::U64,
+                mode: ArithMode::Wrap,
+            },
+            vec![iv, one],
+            vec![],
+        );
+        if !matches!(
+            self.current_term(),
+            Terminator::Ret(_, _)
+                | Terminator::Jmp { .. }
+                | Terminator::Stop(_)
+                | Terminator::Yield(_)
+        ) {
+            let cur = self.regions[self.cur].id;
+            self.set_term(
+                cur,
+                Terminator::Jmp {
+                    target: head_r,
+                    args: vec![iv_next, dst_after.into_iter().next().unwrap_or(dst_param)],
+                },
+            );
+        }
+        // Exit: the destination name denotes the stepped frame again.
+        self.cur = self.index_of(exit);
+        let dst_exit = self.fresh_value();
+        self.regions[self.cur]
+            .params
+            .push((dst_exit, field_ty.clone()));
+        self.rebind_carried(
+            &[dst_home],
+            &[(dst_name.clone(), field_ty.clone())],
+            &[dst_exit],
+        );
+        Ok(Typed::unit(span))
+    }
+
+    /// A neighbour read of the step source, rewritten with the field's
+    /// edge policy (`docs/SIMULATION.md` §4.3). Called from `lower_index`
+    /// before the ordinary path: `src.<col>[i]` (offset 0) and every
+    /// non-source index fall through; `src.<col>[i ± k]` becomes a guard
+    /// region — in range, the ordinary load at `i ± k` under the branch
+    /// fact that proves it in bounds; past the seam, the policy's value
+    /// (wrapped index, clamped index, or the declared fixed literal),
+    /// with the index obligations stated over the branch facts, so the
+    /// boundary logic is discharged by construction and never by an
+    /// SMT search over user-shaped arithmetic.
+    fn try_step_read(
+        &mut self,
+        recv: &Expr,
+        index: &Expr,
+        range_end: &Option<Option<Box<Expr>>>,
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        let Some(ctx) = self.step_ctxs.last().cloned() else {
+            return Ok(None);
+        };
+        if expr_root_name(recv).as_deref() == Some(ctx.dst.as_str()) {
+            return Err(step_err(
+                span,
+                "STEP_READ_DST",
+                format!(
+                    "a step body never reads its destination `{}`: reads \
+                     see the previous frame, so a read of the half-written \
+                     destination would be a sequential sweep, not a \
+                     synchronous step",
+                    ctx.dst
+                ),
+            ));
+        }
+        let ExprKind::Field {
+            recv: inner,
+            name: col,
+        } = &recv.kind
+        else {
+            return Ok(None);
+        };
+        let ExprKind::Path { path, .. } = &inner.kind else {
+            return Ok(None);
+        };
+        if path.segments.len() != 1 || path.segments[0].name != ctx.src {
+            return Ok(None);
+        }
+        let Some(colinfo) = ctx.cols.iter().find(|c| c.name == col.name).cloned() else {
+            return Ok(None);
+        };
+        if range_end.is_some() {
+            return Ok(None);
+        }
+        let k = step_offset(index, ctx.radius, span)?;
+        if k == 0 {
+            return Ok(None);
+        }
+        let i_is_ours = self
+            .lookup("i")
+            .is_some_and(|b| b.op == Operand::Value(ctx.iv));
+        if !i_is_ours {
+            return Err(step_err(
+                span,
+                "STEP_INDEX_FORM",
+                "this `i` is not the step's cell index (it was shadowed); \
+                 neighbour reads are stated over the step's own `i`",
+            ));
+        }
+        // The column projection, once, in the current region: both arms
+        // load from it.
+        let base_t = self.lower_expr(recv)?;
+        let base_op = self.materialise(&base_t);
+        let base_typed = Typed {
+            op: Operand::Value(base_op),
+            ty: base_t.ty.clone(),
+            label: base_t.label,
+        };
+        self.step_boundary_read(&ctx, &colinfo, recv, base_typed, k, span)
+            .map(Some)
+    }
+
+    /// The two-arm region pair for one neighbour read at offset `k`
+    /// (`k != 0`, `|k| <= radius`): in-range load vs. the edge policy.
+    fn step_boundary_read(
+        &mut self,
+        ctx: &StepCtx,
+        col: &StepCol,
+        recv: &Expr,
+        base_typed: Typed,
+        k: i64,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        use lattice_ast::surface::FieldEdge;
+        let index_ty = path_type("u64", span);
+        let gi = LinExpr::var(ghost_name("i"));
+        let len_lin = col.len_lin.clone();
+        let m = k.unsigned_abs() as i128;
+        let m_const = self.materialise(&Typed::lit(LitVal::Int(m), index_ty.clone()));
+        let (guard, then_facts, else_facts): (ValueId, Vec<LinExpr>, Vec<LinExpr>) = if k < 0 {
+            // `i - m`: in range iff `i >= m`.
+            let g = self.emit(
+                Op::Cmp(lattice_ast::core::CmpPred::Ge),
+                vec![ctx.iv, m_const],
+                vec![],
+            );
+            (
+                g,
+                vec![LinExpr::constant(m).sub(&gi)],
+                vec![gi.clone().sub(&LinExpr::constant(m - 1))],
+            )
+        } else {
+            // `i + k`: in range iff `i + k < n`.
+            let ivk = self.emit_typed(
+                Op::Arith {
+                    kind: ArithKind::Add,
+                    ty: PrimTy::U64,
+                    mode: ArithMode::Wrap,
+                },
+                vec![ctx.iv, m_const],
+                vec![],
+                index_ty.clone(),
+            );
+            let g = self.emit(
+                Op::Cmp(lattice_ast::core::CmpPred::Lt),
+                vec![ivk, ctx.hi],
+                vec![],
+            );
+            (
+                g,
+                vec![gi.clone().add(&LinExpr::constant(m + 1)).sub(&len_lin)],
+                vec![len_lin.clone().sub(&gi).sub(&LinExpr::constant(m))],
+            )
+        };
+        let saved_hyps = self.hyps.clone();
+        let saved_ranges = self.ranges.clone();
+        let then_r = self.new_region("step.read.in");
+        let else_r = self.new_region("step.read.out");
+        let join = self.new_region("step.read.join");
+        let join_idx = self.index_of(join);
+        let pv = self.fresh_value();
+        self.regions[join_idx]
+            .params
+            .push((pv, col.elem_ty.clone()));
+        let cur_id = self.regions[self.cur].id;
+        self.set_term(
+            cur_id,
+            Terminator::Br {
+                cond: guard,
+                then_args: vec![],
+                then_region: then_r,
+                else_args: vec![],
+                else_region: else_r,
+            },
+        );
+        // In-range arm: the ordinary index machinery at `i ± k`, under
+        // the branch fact that makes its obligations provable.
+        self.cur = self.index_of(then_r);
+        self.hyps.assign(saved_hyps.clone());
+        self.hyps.extend(then_facts);
+        self.capture_region_context(then_r);
+        let synth = step_index_expr(k, span);
+        let then_v = match self.lower_index_parts(
+            recv,
+            Some(base_typed.clone()),
+            &synth,
+            &None,
+            &None,
+            span,
+        )? {
+            IndexPlace::Element { base, index, .. } => self.emit_typed(
+                Op::Read {
+                    ty: type_key(&col.elem_ty),
+                },
+                vec![base, index],
+                vec![],
+                col.elem_ty.clone(),
+            ),
+            IndexPlace::Slice(_) => {
+                return Err(step_err(
+                    span,
+                    "STEP_INDEX_FORM",
+                    "a synthetic neighbour index unexpectedly took a slice",
+                ))
+            }
+        };
+        let then_end = self.regions[self.cur].id;
+        self.set_term(
+            then_end,
+            Terminator::Jmp {
+                target: join,
+                args: vec![then_v],
+            },
+        );
+        // Boundary arm: the edge policy, with its index obligations
+        // stated over the branch facts.
+        self.cur = self.index_of(else_r);
+        self.hyps.assign(saved_hyps.clone());
+        self.hyps.extend(else_facts);
+        self.capture_region_context(else_r);
+        let base_op = match base_typed.op {
+            Operand::Value(v) => v,
+            _ => unreachable!("base was materialised"),
+        };
+        let else_v = match &ctx.edge {
+            FieldEdge::Fixed(lit_expr) => {
+                let t = self.lower_expr_expected(lit_expr, Some(&col.elem_ty))?;
+                self.materialise(&t)
+            }
+            FieldEdge::Tor | FieldEdge::Clamp => {
+                let (idx_v, idx_lin): (ValueId, LinExpr) = if k < 0 {
+                    match &ctx.edge {
+                        FieldEdge::Tor => {
+                            let tmp = self.emit_typed(
+                                Op::Arith {
+                                    kind: ArithKind::Add,
+                                    ty: PrimTy::U64,
+                                    mode: ArithMode::Wrap,
+                                },
+                                vec![ctx.iv, ctx.hi],
+                                vec![],
+                                index_ty.clone(),
+                            );
+                            let v = self.emit_typed(
+                                Op::Arith {
+                                    kind: ArithKind::Sub,
+                                    ty: PrimTy::U64,
+                                    mode: ArithMode::Wrap,
+                                },
+                                vec![tmp, m_const],
+                                vec![],
+                                index_ty.clone(),
+                            );
+                            (v, gi.clone().add(&len_lin).sub(&LinExpr::constant(m)))
+                        }
+                        _ => (
+                            self.materialise(&Typed::lit(LitVal::Int(0), index_ty.clone())),
+                            LinExpr::constant(0),
+                        ),
+                    }
+                } else {
+                    match &ctx.edge {
+                        FieldEdge::Tor => {
+                            let ivk = self.emit_typed(
+                                Op::Arith {
+                                    kind: ArithKind::Add,
+                                    ty: PrimTy::U64,
+                                    mode: ArithMode::Wrap,
+                                },
+                                vec![ctx.iv, m_const],
+                                vec![],
+                                index_ty.clone(),
+                            );
+                            let v = self.emit_typed(
+                                Op::Arith {
+                                    kind: ArithKind::Sub,
+                                    ty: PrimTy::U64,
+                                    mode: ArithMode::Wrap,
+                                },
+                                vec![ivk, ctx.hi],
+                                vec![],
+                                index_ty.clone(),
+                            );
+                            (v, gi.clone().add(&LinExpr::constant(m)).sub(&len_lin))
+                        }
+                        _ => {
+                            let one =
+                                self.materialise(&Typed::lit(LitVal::Int(1), index_ty.clone()));
+                            let v = self.emit_typed(
+                                Op::Arith {
+                                    kind: ArithKind::Sub,
+                                    ty: PrimTy::U64,
+                                    mode: ArithMode::Wrap,
+                                },
+                                vec![ctx.hi, one],
+                                vec![],
+                                index_ty.clone(),
+                            );
+                            (v, len_lin.clone().sub(&LinExpr::constant(1)))
+                        }
+                    }
+                };
+                let before = self.regions[self.cur].instrs.len();
+                let conn = self.regions[self.cur].id;
+                let site = Some(CertSite {
+                    region: conn,
+                    instr: before,
+                });
+                self.obligation(
+                    ObligationKind::Index,
+                    self.make_goal(
+                        idx_lin.clone().neg(),
+                        &[],
+                        "step neighbour index is non-negative".to_string(),
+                    ),
+                    span,
+                    "lia",
+                    site,
+                );
+                self.obligation(
+                    ObligationKind::Index,
+                    self.make_goal(
+                        idx_lin.sub(&len_lin).add(&LinExpr::constant(1)),
+                        &[],
+                        "step neighbour index is within the field".to_string(),
+                    ),
+                    span,
+                    "lia",
+                    site,
+                );
+                self.emit_typed(
+                    Op::Read {
+                        ty: type_key(&col.elem_ty),
+                    },
+                    vec![base_op, idx_v],
+                    vec![],
+                    col.elem_ty.clone(),
+                )
+            }
+        };
+        let else_end = self.regions[self.cur].id;
+        self.set_term(
+            else_end,
+            Terminator::Jmp {
+                target: join,
+                args: vec![else_v],
+            },
+        );
+        self.cur = join_idx;
+        self.hyps.assign(saved_hyps);
+        self.ranges = saved_ranges;
+        self.capture_region_context(join);
+        Ok(Typed {
+            op: Operand::Value(pv),
+            ty: col.elem_ty.clone(),
+            label: base_typed.label,
+        })
+    }
+
     fn lower_for(
         &mut self,
         var: &Ident,

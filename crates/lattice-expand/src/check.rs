@@ -23,6 +23,7 @@ use crate::bind::{self, BindTable, Preflight};
 use crate::cfg::{self, TargetFacts};
 use crate::derive;
 use crate::effects;
+use crate::field_expand;
 use crate::gates::{self, CrateShape};
 use crate::lower::{self, Lowered};
 use crate::macros::MacroTable;
@@ -1014,6 +1015,17 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
     // 1b. `#[derive]` synthesis (§12.2): generated impls are ordinary items.
     let kept = derive::expand_derives(&kept, &mut ex.diagnostics);
 
+    // 1c. `field` expansion (`docs/SIMULATION.md` §4.1): a field becomes a
+    // struct of `Arr[T, N]` columns; its edge policy and radius are kept
+    // aside for the `step` lowering and attached to the type table below.
+    let mut field_infos: Vec<(String, crate::types::FieldInfo)> = Vec::new();
+    let kept = field_expand::expand_fields(
+        &kept,
+        &mut Vec::new(),
+        &mut ex.diagnostics,
+        &mut field_infos,
+    );
+
     // 2. Macro expansion (bounded, hygienic).
     let (macro_table, macro_diags) = MacroTable::collect(&kept);
     ex.diagnostics.extend(macro_diags);
@@ -1046,6 +1058,9 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
 
     // 4. Types, predicates and layout.
     let mut types = TypeTable::build(&expanded);
+    for (name, info) in field_infos {
+        types.field_infos.insert(name, info);
+    }
     // `Cap[k]` elaboration (`docs/TESTABILITY.md` §2, SPEC §4.4): the
     // roots' `provides` clauses decide, for this expansion, which concrete
     // type each `Cap[k]` *is*. Computed here, before any signature, effect

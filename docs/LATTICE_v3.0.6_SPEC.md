@@ -278,7 +278,7 @@ Resulting root manifest fragment: `[package] module = "github.com/me/vpncore"`, 
 ### 2.1 Tokens
 
 - **Comments:** `//` to end of line; ignored by `#H`. `///` doc comments (exactly three slashes, not followed by `/`) attach to the following item, are collected by `lat doc` (§13), and are ignored by `#H` like comments.
-- **Identifiers:** Unicode XID (`XID_Start (XID_Continue)*`); the ASCII subset is the portable subset guaranteed in `#H`-hashed identifiers. Hard keywords (§2.2) are reserved. *Soft keywords* (`requires`, `ensures`, `eff`, `cost`, `provides`, `state`, `inv`, `meas`, `init`, `with`, `cap`, `ref`, `own`, `forall`, `exists`, `scope`, `check`, `next`, `done`) are contextual: recognised only in the positions the grammar assigns them, usable as ordinary identifiers elsewhere. (3.0.4) `next` and `done` are terminators only as the first token of a statement inside a `fold` body; `Iterator::next` is an ordinary method, called `it.next()` or `Iterator::next(&mut it)` everywhere. `as`, `by`, `in`, `where` are hard keywords only (3.0.3 listed them in both lists). `own`/`ref` are soft only as the first token of a pattern/type occurrence.
+- **Identifiers:** Unicode XID (`XID_Start (XID_Continue)*`); the ASCII subset is the portable subset guaranteed in `#H`-hashed identifiers. Hard keywords (§2.2) are reserved. *Soft keywords* (`requires`, `ensures`, `eff`, `cost`, `provides`, `state`, `inv`, `meas`, `init`, `with`, `cap`, `ref`, `own`, `forall`, `exists`, `scope`, `check`, `next`, `done`, `field`, `step`) are contextual: recognised only in the positions the grammar assigns them, usable as ordinary identifiers elsewhere. (3.0.4) `next` and `done` are terminators only as the first token of a statement inside a `fold` body; `Iterator::next` is an ordinary method, called `it.next()` or `Iterator::next(&mut it)` everywhere. `as`, `by`, `in`, `where` are hard keywords only (3.0.3 listed them in both lists). `own`/`ref` are soft only as the first token of a pattern/type occurrence. `field` is soft only as an item head followed by `IDENT`; `step` is soft only as an expression head followed by `IDENT "->"` — a stream step function named `step` and a struct field named `field` are ordinary identifiers.
 - **Lifetimes and chars:** `'ident` and `'static` are lifetime tokens in type position. `'x'`, `'\n'`, `'\u{…}'` are char literals (type `char`, §4.1). Lexing is maximal-munch: `'a'` (closing quote) is a char, `'a` followed by a non-quote is a lifetime.
 - **Modes:** `own T`, `&T`, `&'a T`, `&mut T` (§3.1). `&mut` is a full borrow mode with the usual uniqueness rule — used by receivers, iterator state arguments in `std` traits (§12), and extern declarations; mutation through `&` remains impossible, mutation through `&mut` is scoped to the borrow (§4.2). (3.0.0 restricted `&mut` to extern/unsafe while its examples used it more broadly; Appendix D, R-02.)
 - **Numbers:** decimal/hex (`0x…`) integers, `_` separators, optional width suffix (`u8…u64`, `i8…i64`); floats with optional exponent and optional suffix (`f16|bf16|f32|f64`). Unsuffixed literals are *typing variables* solved by expected type, suffix, then operation constraints (index/length contexts → `u64`); if still unconstrained, integers default to `i64` and floats to `f64`. Unrepresentable in the solved type: `E1001/INT_LIT_RANGE|FLOAT_LIT_RANGE`. `1.`/`.5` are `E1001/LEX_FLOAT_FORM`. There are no textual coordinates in Surface (`1.5` is a float, always).
@@ -324,7 +324,7 @@ Tactic names from 2.3.7 (`dec`, `const`, `public`, `monoid`, `post`, `ext`, `rew
 
 ### 3.1 Normative grammar (EBNF; LL(1) over token-trees)
 
-> **Determinism (corrected claim).** The grammar is unambiguous and admits a deterministic recursive-descent parser with **one token of lookahead everywhere except three named points**, where the parser uses the following deterministic rules (3.0.0's claim of strict LL(1) with 0 conflicts was false; Appendix D, R-01): (a) *block items* — an item is parsed as an expression; a following `;` classifies it as a statement; a following `}` classifies it as the block tail (must be last); a block-like expression (`if`/`match`/`for`/`while`/`fold`/`par`/block/`unsafe` block) not followed by `;` is a statement whose type must be `()` or `!`; any other expression not followed by `;` or `}` is `E1002`; (b) *generic arguments* (`Arr[T, n]`, `xs[i]`) — parsed as a type when the declared parameter kind at that position is a type, as a constant expression when it is `const`, using the symbol table (the EBNF admits both; kinds, not tokens, disambiguate); (c) *macro invocations* — `IDENT "!" BalancedDelimiter` is recognised by two-token lookahead; (d) *for-heads* — after `for IDENT in <Expr>`, a following `..` selects the range form, otherwise the iterate form (the head-`Expr` grammar has no `..` operator at this level; slice ranges live inside `[…]`). Everything else is LL(1) (four decision points). Conflict/decision counts are generated artifacts (`lat mcp --mask --stats`).
+> **Determinism (corrected claim).** The grammar is unambiguous and admits a deterministic recursive-descent parser with **one token of lookahead everywhere except three named points**, where the parser uses the following deterministic rules (3.0.0's claim of strict LL(1) with 0 conflicts was false; Appendix D, R-01): (a) *block items* — an item is parsed as an expression; a following `;` classifies it as a statement; a following `}` classifies it as the block tail (must be last); a block-like expression (`if`/`match`/`for`/`while`/`fold`/`par`/block/`unsafe` block) not followed by `;` is a statement whose type must be `()` or `!`; any other expression not followed by `;` or `}` is `E1002`; (b) *generic arguments* (`Arr[T, n]`, `xs[i]`) — parsed as a type when the declared parameter kind at that position is a type, as a constant expression when it is `const`, using the symbol table (the EBNF admits both; kinds, not tokens, disambiguate); (c) *macro invocations* — `IDENT "!" BalancedDelimiter` is recognised by two-token lookahead; (d) *for-heads* — after `for IDENT in <Expr>`, a following `..` selects the range form, otherwise the iterate form (the head-`Expr` grammar has no `..` operator at this level; slice ranges live inside `[…]`); (e) *soft-keyword forms* — `field IDENT` at item position and `step IDENT ->` at expression position are recognised by lookahead, so the words stay usable as identifiers everywhere else. Everything else is LL(1) (five decision points). Conflict/decision counts are generated artifacts (`lat mcp --mask --stats`).
 > Blocks are expressions everywhere: a block in statement position must have type `()` (a tail, if present, must be `()`); a block in value position must have a tail. There is one `if` and one `match` production; statement/value is a typing distinction (§4.2). In the heads of `if`/`while`/`match`, a struct literal must be parenthesised (standard disambiguation against the following block).
 
 ```ebnf
@@ -342,7 +342,7 @@ CfgNot       ::= "!" CfgNot | CfgAtom ;
 CfgAtom      ::= IDENT ("=" STR_LIT)? | "(" CfgExpr ")" ;
 Vis          ::= "pub" ( "(" ("crate" | "mod") ")" )? ;
 
-ItemBody     ::= UseDecl | ModDecl | TypeDecl | ConstDecl | StructDecl | EnumDecl
+ItemBody     ::= UseDecl | ModDecl | TypeDecl | ConstDecl | StructDecl | FieldDecl | EnumDecl
                | OpaqueDecl | TraitDecl | ImplDecl | FnDecl | StreamDecl | ChorDecl
                | LemmaDecl | ExternBlock | SyntaxDecl | MacroDecl | MacroInvokeItem ;
 
@@ -353,6 +353,14 @@ ModDecl      ::= "mod" IDENT (";" | "{" Item+ "}") ;
 TypeDecl     ::= "type" IDENT GenParams? "=" Type ";" ;
 ConstDecl    ::= "const" IDENT ":" Type "=" Expr ";" ;
 StructDecl   ::= "struct" IDENT GenParams? "{" FieldDecl ("," FieldDecl)* ","? "}" ;
+FieldDecl    ::= "field" IDENT GenParams? "{" FieldEntry ("," FieldEntry)* ","? "}"
+                 (* soft keyword: the token is IDENT "field" recognised by
+                    one-token lookahead (IDENT follows), §2.2; expansion to a
+                    struct of Arr[T, N] columns + edge/radius metadata,
+                    docs/SIMULATION.md §4.1 *)
+FieldEntry   ::= IDENT ":" Type                 (* a column *)
+               | "edge" ":" ("Tor" | "Clamp" | "Fixed" "(" Expr ")")
+               | "nbr" ":" IDENT ;              (* neighbourhood: Nbr1 in v1 *)
 FieldDecl    ::= Attr* Vis? IDENT ":" Type ;            (* Attr*: only #[ser]/#[dbg] legal here, §12.2 *)
 EnumDecl     ::= "enum" IDENT GenParams? "{" VariantDecl ("," VariantDecl)* ","? "}" ;
 VariantDecl  ::= Attr* IDENT (("(" Type ("," Type)* ")") | ("{" FieldDecl ("," FieldDecl)* ","? "}"))? ;   (* struct payloads completed in 3.0.2: patterns already admitted them, declarations did not (R-21) *)
@@ -483,6 +491,10 @@ WhileExpr    ::= "while" ("(" Expr ")" | Expr) ("with" "(" StateInits ")")?
                  ("init" "by" Proof)? Block ("else" Block)? ;   (* bare condition: block-head restriction applies, §3.1 note; clause requirements §3.3 *)
 FoldExpr     ::= "fold" "(" StateInits ")" "meas" "(" Expr "," IDENT ")"
                  "inv" "(" ContractExpr ")" "init" "by" Proof Block ;
+StepExpr     ::= "step" IDENT "->" IDENT Block
+                 (* soft keyword: IDENT "step" recognised by two-token
+                    lookahead (IDENT "->" follows), decision point (e);
+                    the synchronous field step of docs/SIMULATION.md §4.3 *)
 StateInits   ::= StateInit ("," StateInit)* ;
 StateInit    ::= IDENT (":" Type)? "=" Expr ;
 ParExpr      ::= "par" ("with" IDENT)? "{" LetLane ("||" LetLane)+ "}" ;

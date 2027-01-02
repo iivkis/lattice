@@ -1024,7 +1024,15 @@ mod tests {
     #[test]
     fn going_over_budget_is_a_failure() {
         let t = clean_tree("budget");
-        let body: String = (0..1300)
+        // Sized from the budget itself, so doubling a budget (as the
+        // simulation mechanism required) does not silently retire this
+        // test: it always writes just past `lattice-runtime`'s limit.
+        let budget = BUDGETS
+            .iter()
+            .find(|(c, _, _)| *c == "lattice-runtime")
+            .map(|(_, n, _)| *n)
+            .unwrap();
+        let body: String = (0..budget + 100)
             .map(|i| format!("pub const V{i}: u32 = {i};\n"))
             .collect();
         t.crate_with(

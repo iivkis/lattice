@@ -211,7 +211,9 @@ fn walk_expr(
                 walk_body(eb, callees, binds, caps);
             }
         }
-        ExprKind::Fold { body, .. } => walk_body(body, callees, binds, caps),
+        ExprKind::Fold { body, .. } | ExprKind::Step { body, .. } => {
+            walk_body(body, callees, binds, caps)
+        }
         ExprKind::Par { lanes, .. } => {
             for l in lanes {
                 walk_expr(&l.value, callees, binds, caps);

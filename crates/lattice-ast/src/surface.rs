@@ -800,6 +800,17 @@ pub enum ExprKind {
         init_by: Option<Proof>,
         body: Block,
     },
+    /// `step src -> dst { ... }` (`docs/SIMULATION.md` §4.3): one
+    /// synchronous field step. The body assigns destination columns at
+    /// index `i` (`temp[i] = …`) and reads source columns at `i` and its
+    /// declared neighbours (`temp[i - 1]`); lowering generates the fold,
+    /// the boundary reads and the carried columns. Both names are plain
+    /// locals of the field type being stepped.
+    Step {
+        src: Ident,
+        dst: Ident,
+        body: Block,
+    },
     Par {
         with: Option<Ident>,
         lanes: Vec<Lane>,
@@ -977,6 +988,38 @@ pub struct StructDecl {
     pub name: Ident,
     pub generics: Generics,
     pub fields: Vec<FieldDecl>,
+}
+
+/// The edge policy of a [`FieldDeclItem`] (`docs/SIMULATION.md` §4.1):
+/// what a neighbourhood read sees past the edge of the field.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FieldEdge {
+    /// Periodic (torus): reads wrap around the seam.
+    Tor,
+    /// Neumann (zero flux): reads past the edge see the edge cell.
+    Clamp,
+    /// Dirichlet: reads past the edge see this fixed value (a literal
+    /// in the declaration), an explicit source/sink of the model.
+    Fixed(Box<Expr>),
+}
+
+/// A `field` declaration (`docs/SIMULATION.md` §4.1): a population of
+/// cells with one storage column per entry (`columns`), lowered by
+/// expansion to a struct of `Arr[T, n]` columns — struct-of-arrays by
+/// construction — plus the edge policy and neighbourhood radius the
+/// `step` lowering reads (`edge`, `radius`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldDeclItem {
+    pub name: Ident,
+    pub generics: Generics,
+    pub columns: Vec<FieldDecl>,
+    pub edge: FieldEdge,
+    pub edge_span: Span,
+    /// Neighbourhood radius from the `nbr:` entry (`Nbr1` → 1). Reads
+    /// at offsets beyond it are rejected by the step lowering.
+    pub radius: u64,
+    pub nbr_span: Span,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1201,6 +1244,7 @@ pub enum ItemKind {
     TypeAlias(TypeAliasDecl),
     Const(ConstDecl),
     Struct(StructDecl),
+    Field(FieldDeclItem),
     Enum(EnumDecl),
     Opaque(OpaqueDecl),
     Trait(TraitDecl),
@@ -1237,6 +1281,7 @@ impl Item {
             ItemKind::TypeAlias(t) => t.name.name.clone(),
             ItemKind::Const(c) => c.name.name.clone(),
             ItemKind::Struct(s) => s.name.name.clone(),
+            ItemKind::Field(f) => f.name.name.clone(),
             ItemKind::Enum(e) => e.name.name.clone(),
             ItemKind::Opaque(o) => o.name.name.clone(),
             ItemKind::Trait(t) => t.name.name.clone(),

@@ -184,6 +184,16 @@ fn collect_into(
                 item.span,
                 false,
             ),
+            ItemKind::Field(f) => add(
+                tree,
+                out,
+                module,
+                &f.name.name,
+                item.vis,
+                ItemClass::Struct,
+                item.span,
+                false,
+            ),
             ItemKind::Enum(e) => add(
                 tree,
                 out,

@@ -248,6 +248,15 @@ fn collect_expr(
                 collect_block(&arm.body, &mut inner, uses, in_contract);
             }
         }
+        ExprKind::Step { src, dst, body } => {
+            // One synchronous field step: both buffers are used, `i` is
+            // bound by the form itself (docs/SIMULATION.md §4.3).
+            note(uses, &src.name, UseKind::Read);
+            note(uses, &dst.name, UseKind::Read);
+            let mut inner = scope.clone();
+            inner.insert("i".to_string());
+            collect_block(body, &mut inner, uses, in_contract);
+        }
         ExprKind::For { .. } | ExprKind::While { .. } | ExprKind::Fold { .. } => {
             // loops: conservatively walk the body with the loop variables bound
             collect_loop(e, scope, uses, in_contract);
