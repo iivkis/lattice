@@ -12,7 +12,7 @@ use lattice_ast::core::{
     ArithKind, CallTarget, CoreFn, CoreInstr, CoreProgram, FloatTy, LitVal, Op, PrimTy, RegionId,
     Terminator,
 };
-use lattice_ast::surface::{Type, TypeKind};
+use lattice_ast::surface::{Type, TypeArg, TypeKind};
 use lattice_ast::{Diagnostic, ErrorCode, Hash, Span, ValueId};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -591,6 +591,30 @@ fn core_value_types(core: &CoreFn) -> BTreeMap<ValueId, Type> {
         }
     }
     out
+}
+
+/// The closed element count of a fixed `Arr`/`Bytes` type (§11.1 L5).
+///
+/// Lowering folds `len()` only when the bound is already a literal; a
+/// const-generic bound reaches erasure closed (L6 monomorphisation) but
+/// still as `Op::Len`, which every executor answers with the allocation's
+/// *byte* length — `len()` on a generic `Arr[f64, 4]` read back 32
+/// (D-136). Erasure is where L1–L6 are invariants, so the fold completes
+/// here: a closed `Arr`/`Bytes` operand becomes its constant element
+/// count, and slices/`Vec` keep the runtime `Len`.
+fn fixed_element_count(ty: &Type) -> Option<u64> {
+    let ty = strip_value_mode(ty);
+    let TypeKind::Path { path, args } = &ty.kind else {
+        return None;
+    };
+    let name = path.segments.last()?.name.as_str();
+    if !matches!(name, "Arr" | "Bytes") {
+        return None;
+    }
+    match args.get(1)? {
+        TypeArg::Const(e) => crate::layout::const_u32(e).map(u64::from),
+        _ => None,
+    }
 }
 
 fn strip_value_mode(ty: &Type) -> &Type {
@@ -1814,7 +1838,23 @@ fn translate(
             )
         }
         Free => (LirInstr::Free(a(ctx, 0)?), false),
-        Len => (LirInstr::Len(a(ctx, 0)?), true),
+        Len => {
+            // §11.1 L5, completed in erasure (D-136): a closed `Arr`/`Bytes`
+            // operand folds to its constant element count; anything else
+            // (slice, `Vec`, view) keeps the runtime byte-length `Len`.
+            let folded = ins
+                .operands
+                .first()
+                .and_then(|v| value_types.get(v))
+                .and_then(fixed_element_count);
+            match folded {
+                Some(n) => (
+                    LirInstr::Const(LitVal::Int(n as i128), LirTy::int(64, false)),
+                    true,
+                ),
+                None => (LirInstr::Len(a(ctx, 0)?), true),
+            }
+        }
         Read { ty } | PtrLoad { ty } | VolatileLoad { ty } => {
             let declared = ins
                 .result_ty
